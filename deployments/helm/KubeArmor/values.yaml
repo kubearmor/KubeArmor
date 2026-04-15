@@ -123,6 +123,13 @@ kubearmorConfigMap:
   maxAlertPerSec: 10
   throttleSec: 30
   matchArgs: true
+  enableAPIObserver: false
+  # API Observer: comma-separated :authority prefixes to block from API event stream.
+  # Example: "frontend,http-server.default.svc,my-internal-service"
+  apiBlockedAuthorities: ""
+  # API Observer: comma-separated ports to exclude from eBPF capture.
+  # Example: "6443,2379,10250,9090"
+  apiExcludedPorts: ""
 
 #volume mounts and volumes
 kubearmor:
@@ -185,6 +192,8 @@ kubearmor:
   - mountPath: /host/procfs
     name: proc-fs-mount
     readOnly: true
+  - mountPath: /sys/kernel/tracing
+    name: sys-kernel-tracing-path
 
   commonVolumes:
   - emptyDir: {}
@@ -193,6 +202,10 @@ kubearmor:
       path: /proc
       type: Directory
     name: proc-fs-mount
+  - hostPath:
+      path: /sys/kernel/tracing
+      type: DirectoryOrCreate
+    name: sys-kernel-tracing-path
 
   autoPilot:
     volumeMounts:
