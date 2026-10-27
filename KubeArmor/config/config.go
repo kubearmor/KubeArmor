@@ -198,7 +198,7 @@ func readCmdLineParams() {
 
 	coverageTestB := flag.Bool(ConfigCoverageTest, false, "enabling CoverageTest")
 
-	untrackedNs := flag.String(ConfigUntrackedNs, "kube-system,kubearmor,agents", "Namespaces which are not being tracked, default untracked:[kube-system, kubearmor, agents]")
+	untrackedNs := flag.String(ConfigUntrackedNs, "kube-system,kubearmor", "Namespaces which are not being tracked, default untracked:[kube-system, kubearmor]")
 
 	apiBlockedAuthorities := flag.String(ConfigApiBlockedAuthorities, "", "API Observer: comma-separated :authority prefixes to block (e.g. frontend,test-server.default.svc)")
 	apiExcludedPorts := flag.String(ConfigApiExcludedPorts, "", "API Observer: comma-separated ports to exclude (e.g. 6443,2379,10250)")
@@ -443,11 +443,33 @@ func LoadConfig() error {
 	GlobalCfg.PprofAddr = viper.GetString(ConfigPprofAddr)
 	GlobalCfg.EnableAPIObserver = viper.GetBool(ConfigEnableAPIObserver)
 
+	// API Observer namespace allow/block filters are startup-only (require restart to change).
+	GlobalCfg.ApiAllowNamespaces = viper.GetString(ConfigApiAllowNamespaces)
+	GlobalCfg.ApiBlockNamespaces = viper.GetString(ConfigApiBlockNamespaces)
+
 	LoadDynamicConfig()
 
 	kg.Printf("Final Configuration [%+v]", GlobalCfg)
 
 	return nil
+}
+
+// ParseCSVList splits a comma-separated config string, trims surrounding
+// whitespace from each item, and drops empty entries. Always returns a
+// non-nil slice so atomic.Value.Store never receives a nil value.
+func ParseCSVList(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return []string{}
+	}
+	raw := strings.Split(v, ",")
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // LoadDynamicConfig set dynamic configuration which can be updated at runtime without restarting kubearmor
@@ -492,16 +514,10 @@ func LoadDynamicConfig() {
 
 	GlobalCfg.NetworkPolicyEnforcer = viper.GetBool(ConfigNetworkPolicyEnforcer)
 
-	// API Observer: dynamically configurable filters.
-	if v := viper.GetString(ConfigApiBlockedAuthorities); v != "" {
-		GlobalCfg.ConfigApiBlockedAuthorities.Store(strings.Split(v, ","))
-	}
-	if v := viper.GetString(ConfigApiExcludedPorts); v != "" {
-		GlobalCfg.ConfigApiExcludedPorts.Store(strings.Split(v, ","))
-	}
-
-	GlobalCfg.ApiAllowNamespaces = viper.GetString(ConfigApiAllowNamespaces)
-	GlobalCfg.ApiBlockNamespaces = viper.GetString(ConfigApiBlockNamespaces)
+	// API Observer: dynamically configurable filters. Always store (including
+	// empty slice) so removing or clearing a setting takes effect immediately.
+	GlobalCfg.ConfigApiBlockedAuthorities.Store(ParseCSVList(viper.GetString(ConfigApiBlockedAuthorities)))
+	GlobalCfg.ConfigApiExcludedPorts.Store(ParseCSVList(viper.GetString(ConfigApiExcludedPorts)))
 
 	kg.Printf("Final Configuration [%+v]", GlobalCfg)
 }

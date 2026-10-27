@@ -11,8 +11,9 @@ import (
 
 // TLS chunk flag bits — must match BPF TLS_FLAGS_* in structs.h.
 const (
-	TlsFlagIsClient = 1 << 0
-	TlsFlagIsRead   = 1 << 1
+	TlsFlagIsClient  = 1 << 0
+	TlsFlagIsRead    = 1 << 1
+	TlsFlagTruncated = 1 << 2
 )
 
 // tlsChunkHeaderSize is the fixed-size header before data[].
@@ -138,86 +139,4 @@ func ParseTlsChunkEvent(data []byte) (*TlsChunkEvent, error) {
 	}
 
 	return e, nil
-}
-
-// ToDataEvent converts a TlsChunkEvent into the existing DataEvent format
-// used by the correlator pipeline. This bridges the kubeshark perf path
-// with our existing event processing infrastructure.
-func (e *TlsChunkEvent) ToDataEvent() *DataEvent {
-	// Determine direction: read = ingress, write = egress
-	direction := DirEgress
-	if e.IsRead() {
-		direction = DirIngress
-	}
-
-	srcIP := e.SrcIP4
-	dstIP := e.DstIP4
-
-	// AF_INET6 (family=10): k3s and dual-stack clusters use IPv6 sockets
-	// for all pod traffic. Addresses are stored as IPv4-mapped IPv6
-	// (::ffff:10.42.x.x) in SrcIP6/DstIP6, not in SrcIP4/DstIP4.
-	// Extract the IPv4 portion from bytes [12:16] of the IPv6 address.
-	if e.Family == 10 {
-		srcIP = ipv6MappedToIPv4(e.SrcIP6)
-		dstIP = ipv6MappedToIPv4(e.DstIP6)
-	}
-
-	// For client-side connections:
-	//   write (egress): src=local, dst=remote — addresses are already correct
-	//   read (ingress): swap so src=remote sender
-	// For server-side connections:
-	//   read (ingress): src=remote client — addresses are already correct
-	//   write (egress): swap so src=local
-	// The BPF code stores addresses from struct sock which has:
-	//   saddr = local, daddr = remote
-	// Our DataEvent convention: egress → src=local, dst=remote
-	//                           ingress → src=remote, dst=local (swap)
-	if direction == DirIngress {
-		srcIP, dstIP = dstIP, srcIP
-	}
-
-	ev := &DataEvent{
-		Timestamp: e.Timestamp,
-		PID:       e.PID,
-		TID:       e.TGID,
-		SrcIP:     srcIP,
-		DstIP:     dstIP,
-		SrcPort:   e.SrcPort,
-		DstPort:   e.DstPort,
-		DataLen:   e.Recorded,
-		Direction: direction,
-		Protocol:  ProtoUnknown, // Will be inferred by protocol_inference
-		Flags:     FlagIsSSL,    // Mark as SSL traffic
-		FD:        e.FD,
-		SockPtr:   0, // Not available from perf path
-		Payload:   e.Data,
-
-		// Propagate client/server role from BPF connect/accept tracepoints.
-		// This is ground-truth: connect() → client, accept() → server.
-		// The ConnectionTracker uses this instead of guessing from direction.
-		HasConnRole:  true,
-		IsClientConn: e.IsClient(),
-	}
-
-	if direction == DirIngress {
-		ev.SrcPort, ev.DstPort = ev.DstPort, ev.SrcPort
-	}
-
-	ev.ConnectionKey = ConnectionKey{
-		PID: e.PID,
-		FD:  e.FD,
-	}
-
-	return ev
-}
-
-// ipv6MappedToIPv4 extracts the IPv4 address from an IPv4-mapped IPv6
-// address (::ffff:a.b.c.d). If the address is not IPv4-mapped, returns
-// the last 4 bytes as a uint32 (best-effort for link-local/ULA).
-// Layout: [0:10]=0x00, [10:12]=0xFF 0xFF, [12:16]=IPv4 address.
-//
-// Returns little-endian uint32 to match uint32ToIP's expectation
-// (host byte order on x86/arm64).
-func ipv6MappedToIPv4(addr [16]byte) uint32 {
-	return binary.LittleEndian.Uint32(addr[12:16])
 }

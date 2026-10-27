@@ -116,7 +116,6 @@ func (dm *KubeArmorDaemon) handleContainerCreate(container types.Container) {
 	dm.Logger.Printf("Detected a container (added/%.12s/pidns=%d/mntns=%d)", container.ContainerID, container.PidNS, container.MntNS)
 
 	dm.ContainersLock.Lock()
-	defer dm.ContainersLock.Unlock()
 	if _, ok := dm.Containers[container.ContainerID]; !ok {
 		dm.Containers[container.ContainerID] = container
 	} else if dm.Containers[container.ContainerID].PidNS == 0 && dm.Containers[container.ContainerID].MntNS == 0 {
@@ -171,8 +170,10 @@ func (dm *KubeArmorDaemon) handleContainerCreate(container types.Container) {
 			}
 		}
 	}
+	dm.ContainersLock.Unlock()
 
 	// Notify API Observer of new container for namespace filtering.
+	// Called after releasing ContainersLock because OnContainerAdded scans procfs.
 	if dm.APIObserver != nil && container.PidNS > 0 {
 		dm.APIObserver.OnContainerAdded(container.ContainerID, container.NamespaceName, container.PidNS)
 	}

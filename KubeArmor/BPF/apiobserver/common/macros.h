@@ -114,10 +114,10 @@
  */
 #if defined(__TARGET_ARCH_x86) || defined(__x86_64__)
 
-#define SYSCALL_ARG1(regs) ((regs)->di)
-#define SYSCALL_ARG2(regs) ((regs)->si)
-#define SYSCALL_ARG3(regs) ((regs)->dx)
-#define SYSCALL_ARG4(regs) ((regs)->r10)
+#define SYSCALL_ARG1(regs) (__PT_REGS_CAST(regs)->di)
+#define SYSCALL_ARG2(regs) (__PT_REGS_CAST(regs)->si)
+#define SYSCALL_ARG3(regs) (__PT_REGS_CAST(regs)->dx)
+#define SYSCALL_ARG4(regs) (__PT_REGS_CAST(regs)->r10)
 
 #elif defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
 

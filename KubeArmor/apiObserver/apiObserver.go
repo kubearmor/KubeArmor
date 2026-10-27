@@ -18,18 +18,16 @@ import (
 	"syscall"
 	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
-	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	pb "github.com/kubearmor/api-events-proto/golang"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/cgroup"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/dissector"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/events"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/filter"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/goprobe"
-	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/grpcc"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/poller"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/procsocket"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/ssl"
@@ -39,7 +37,7 @@ import (
 	probe "github.com/kubearmor/KubeArmor/KubeArmor/utils/bpflsmprobe"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64,arm64 -cc clang apiObserver ../BPF/api_observer.bpf.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64,arm64 -cc clang apiObserver ../BPF/api_observer.bpf.c -- -I../BPF -I/usr/include -O2 -g
 
 // ServiceResolver maps a ClusterIP to a K8s service FQDN (e.g.
 // "cartservice.online-boutique.svc.cluster.local"). Returns empty
@@ -63,19 +61,24 @@ type APIObserver struct {
 	linksByInode   map[uint64][]io.Closer
 	linksByInodeMu sync.Mutex
 
-	// Unified /proc scanner — replaces the three independent 30s walkers.
+	// Unified /proc scanner for SSL + Go TLS uprobe attachment.
 	procWalker *UnifiedProcWalker
 
-	// execWatcher reads BPF ka_found_pid_events (sched_process_fork+sys_execve)
+	// execWatcher reads BPF ka_found_pid_events (kretprobe/sys_execve)
 	// and attaches SSL uprobes immediately when a new process exec's.
-	// Replaces the old 30s attachSSLUprobes polling goroutine.
 	execWatcher *ExecWatcher
 
-	// Dedup maps for scanner callbacks — prevent re-attaching uprobes
-	// to binaries already probed. attachedMu guards concurrent access.
-	attachedMu    sync.Mutex
-	goAttached    map[string]bool
-	grpcCAttached map[string]bool
+	// Probe bookkeeping guarded by attachedMu:
+	//   - goAttached: Go TLS uprobes attached per binary inode
+	//   - sslProbeState / sslOffsets: OpenSSL uprobes & offsets per library inode
+	//   - pidLibInodes / libInodeRefCount: per-PID shared library refcounts so
+	//     onPIDGone closes library uprobes only when the last PID using them exits.
+	attachedMu       sync.Mutex
+	goAttached       map[uint64]bool
+	sslProbeState    map[uint64]*sslProbeState
+	sslOffsets       map[uint64]sslOffsetsEntry
+	pidLibInodes     map[uint32]map[uint64]struct{}
+	libInodeRefCount map[uint64]int
 
 	// =======================================================================
 	// dual-path packet capture pipeline
@@ -99,23 +102,6 @@ type APIObserver struct {
 	cgroupCtrl *cgroup.Controller
 
 	// =======================================================================
-	// Go HTTP/2 / gRPC header uprobes (ring buffers)
-	// =======================================================================
-
-	// Go gRPC request events ring buffer.
-	goGRPCEvents  *ringbuf.Reader
-	goGRPCChannel chan *events.GoGRPCRequestEvent
-	grpccEvents   *ringbuf.Reader // ring buffer for gRPC-C header events
-	grpccChannel  chan []byte     // gRPC-C uses perf-style raw bytes (small volume)
-
-	goH2TransportEvents  *ringbuf.Reader
-	goH2TransportChannel chan *events.GoH2TransportEvent
-
-	// Per-field header events from hpack.WriteField / loopyWriter.writeHeader.
-	goH2SingleHeaderEvents  *ringbuf.Reader
-	goH2SingleHeaderChannel chan *events.GoH2SingleHeaderEvent
-
-	// =======================================================================
 	// Output and lifecycle
 	// =======================================================================
 
@@ -131,6 +117,10 @@ type APIObserver struct {
 	allowedNamespaces []string // K8s namespaces to trace (allowlist mode)
 	blockedNamespaces []string // K8s namespaces to block (blocklist mode)
 	nsCgroupCache     sync.Map // containerID → cgroupID (uint64) for removal cleanup
+
+	// Runtime-updated excluded ports set (mirrors BPF port_exclusion_map for
+	// userspace filtering on TLS connections whose ports came via /proc fallback).
+	excludedPorts atomic.Pointer[map[uint16]struct{}]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -169,8 +159,11 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 		resolveServiceFn: svcResolver,
 		resolvePodFn:     podResolver,
 		linksByInode:     make(map[uint64][]io.Closer),
-		goAttached:       make(map[string]bool),
-		grpcCAttached:    make(map[string]bool),
+		goAttached:       make(map[uint64]bool),
+		sslProbeState:    make(map[uint64]*sslProbeState),
+		sslOffsets:       make(map[uint64]sslOffsetsEntry),
+		pidLibInodes:     make(map[uint32]map[uint64]struct{}),
+		libInodeRefCount: make(map[uint64]int),
 		sockResolver:     procsocket.New(ctx),
 	}
 	ao.ctx, ao.cancel = ctx, cancel
@@ -200,7 +193,7 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	// =========================================================================
 	// Path A: plain traffic — cgroup_skb packet sniffer
 	// =========================================================================
-	// Attach FD resolution tracepoints, TCP kprobes, and connect/accept
+	// Attach FD resolution tracepoints, TCP kprobes, and connect/accept/close
 	// tracepoints. These are REQUIRED for SSL capture — without them,
 	// ks_ssl_info.fd stays at -1 and all SSL chunks are dropped.
 	if err = ao.attachKsFdTracepoints(); err != nil {
@@ -214,9 +207,9 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 		MaxBodySize: 16384,
 		NodeName:    ao.nodeName,
 	}
-	ao.dissect = dissector.New(func(evt *pb.APIEvent) {
+	ao.dissect = dissector.New(func(evt *pb.APIEvent, seqID uint64) {
 		atomic.AddInt64(&ao.dbgDissectorCalls, 1)
-		ao.filterAndEmitFromDissector(evt)
+		ao.filterAndEmitFromDissector(evt, seqID)
 	}, svcResolver, logger, dissectCfg)
 
 	// Initialize the PacketsPoller for plain traffic.
@@ -240,26 +233,31 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 		pktsPoller.Start()
 		ao.Logger.Print("PacketsPoller started (cgroup_skb plain traffic path)")
 		// Log poller stats every 30s to trace the pipeline.
-		go func() {
+		ao.wg.Go(func() {
 			t := time.NewTicker(30 * time.Second)
 			defer t.Stop()
-			for range t.C {
-				s := pktsPoller.Stats()
-				ao.Logger.Debugf("[STATS] PacketsPoller: chunks_got=%d chunks_handled=%d chunks_lost=%d packets_got=%d packets_err=%d",
-					s.ChunksGot, s.ChunksHandled, s.ChunksLost, s.PacketsGot, s.PacketsError)
-				ao.Logger.Debugf("[STATS] Pipeline: dissector_calls=%d filter_passed=%d buffered=%d flushed=%d",
-					atomic.LoadInt64(&ao.dbgDissectorCalls),
-					atomic.LoadInt64(&ao.dbgFilterPassed),
-					atomic.LoadInt64(&ao.dbgBuffered),
-					atomic.LoadInt64(&ao.dbgFlushed))
-				if ao.tlsPoller != nil {
-					ts := ao.tlsPoller.Stats()
-					ao.Logger.Debugf("[STATS] TlsPoller: chunks_got=%d chunks_handled=%d chunks_lost=%d (total_tls_chunks_received=%d)",
-						ts.ChunksGot, ts.ChunksHandled, ts.ChunksLost,
-						atomic.LoadInt64(&ao.dbgTlsChunks))
+			for {
+				select {
+				case <-t.C:
+					s := pktsPoller.Stats()
+					ao.Logger.Debugf("[STATS] PacketsPoller: chunks_got=%d chunks_handled=%d chunks_lost=%d packets_got=%d packets_err=%d",
+						s.ChunksGot, s.ChunksHandled, s.ChunksLost, s.PacketsGot, s.PacketsError)
+					ao.Logger.Debugf("[STATS] Pipeline: dissector_calls=%d filter_passed=%d buffered=%d flushed=%d",
+						atomic.LoadInt64(&ao.dbgDissectorCalls),
+						atomic.LoadInt64(&ao.dbgFilterPassed),
+						atomic.LoadInt64(&ao.dbgBuffered),
+						atomic.LoadInt64(&ao.dbgFlushed))
+					if ao.tlsPoller != nil {
+						ts := ao.tlsPoller.Stats()
+						ao.Logger.Debugf("[STATS] TlsPoller: chunks_got=%d chunks_handled=%d chunks_lost=%d (total_tls_chunks_received=%d)",
+							ts.ChunksGot, ts.ChunksHandled, ts.ChunksLost,
+							atomic.LoadInt64(&ao.dbgTlsChunks))
+					}
+				case <-ao.ctx.Done():
+					return
 				}
 			}
-		}()
+		})
 	}
 
 	// Initialize the CgroupController.
@@ -294,7 +292,6 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	// =========================================================================
 	// Path B: TLS traffic — ks_chunks_buffer TLS poller
 	// =========================================================================
-	// 16MB per-CPU perf buffer for TLS chunks.
 	var firstTlsChunkLogged int32
 	tlsPoller, err := poller.NewTlsPoller(
 		ao.objs.KsChunksBuffer,
@@ -304,7 +301,7 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 				ao.Logger.Debugf("[PIPELINE] First TLS chunk received! pid=%d fd=%d len=%d",
 					chunk.PID, chunk.FD, len(chunk.Data))
 			}
-			// Fix 3: If the BPF kprobe chain missed the address (family==0),
+			// If the BPF kprobe chain missed the address (family==0),
 			// resolve via /proc/<pid>/net/tcp[6] using the socket inode.
 			// This handles connections established before probe attachment
 			// and cases where tcp_recvmsg doesn't fire (TLS buffer reuse).
@@ -346,97 +343,45 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	// =========================================================================
 	ao.Logger.Debug("API Observer processing components initialized")
 
-	// =========================================================================
-	// Go HTTP/2 + gRPC header uprobe ring buffers
-	// =========================================================================
-	ao.goGRPCEvents, err = ringbuf.NewReader(ao.objs.GoHttp2Events)
-	if err != nil {
-		ao.Logger.Warnf("Go HTTP/2 header events ring buffer not available (uprobe headers disabled): %v", err)
-	} else {
-		ao.goGRPCChannel = make(chan *events.GoGRPCRequestEvent, 2048)
-		ao.Logger.Debug("Go GRPC events ring buffer created")
-	}
-	ao.goH2TransportEvents, err = ringbuf.NewReader(ao.objs.GoH2TransportEvents)
-	if err != nil {
-		ao.Logger.Warnf("Go HTTP/2 transport events ring buffer not available (operateHeaders disabled): %v", err)
-	} else {
-		ao.goH2TransportChannel = make(chan *events.GoH2TransportEvent, 2048)
-		ao.Logger.Debug("Go HTTP/2 transport events ring buffer created")
-	}
-
-	ao.goH2SingleHeaderEvents, err = ringbuf.NewReader(ao.objs.GoH2SingleHeaderEvents)
-	if err != nil {
-		ao.Logger.Warnf("Go HTTP/2 single-header events ring buffer not available (hpack probes disabled): %v", err)
-	} else {
-		ao.goH2SingleHeaderChannel = make(chan *events.GoH2SingleHeaderEvent, 4096)
-		ao.Logger.Debug("Go HTTP/2 single-header events ring buffer created")
-	}
-
-	go ao.flushLoop()
-
-	// Start drain goroutines for Go HTTP/2 uprobe events.
-	go ao.drainGoHeaderEvents()
-	go ao.drainGoH2TransportEvents()
-	go ao.drainGoH2SingleHeaderEvents()
-
-	ao.grpccEvents, err = ringbuf.NewReader(ao.objs.GrpccEvents)
-	if err != nil {
-		ao.Logger.Warnf("gRPC-C events ring buffer not available: %v", err)
-	} else {
-		ao.grpccChannel = make(chan []byte, 2048)
-		ao.Logger.Debug("gRPC-C events ring buffer created")
-	}
-	go ao.drainGRPCCEvents()
+	ao.wg.Go(ao.flushLoop)
 
 	// =========================================================================
-	// Unified /proc walker for uprobe attachment (SSL + Go HTTP/2 + gRPC-C)
+	// Unified /proc walker for uprobe attachment (OpenSSL + Go crypto/tls)
 	// =========================================================================
-	// sslScannerFunc is registered alongside the other scanners so all three
-	// run on every new PID in a single /proc walk. The walker does an
-	// immediate initial scan at startup (stagger=0) covering all currently
-	// running processes, then rescans every 20s for newly started pods.
 	ao.procWalker = NewUnifiedProcWalker(
 		20*time.Second,
 		[]ScannerFunc{
 			ao.sslScannerFunc,
-			ao.goHTTP2ScannerFunc,
-			ao.grpcCScannerFunc,
+			ao.goTLSScannerFunc,
 		},
 		ao.onPIDGone,
 	)
-	go ao.runProcWalker()
+	ao.wg.Go(ao.runProcWalker)
 
 	// =========================================================================
 	// SSL uprobe attachment — exec-triggered (complements the proc walker)
 	// =========================================================================
-	// The proc walker covers startup scan + 20s periodic rescan for long-lived
-	// processes. ExecWatcher covers ephemeral processes (curl, wget) that start
-	// and finish between walker ticks — it fires on every execve() via BPF.
-	//
-	// ExecWatcher calls sslScannerFunc directly so both paths share identical
-	// attachment logic, inode-based deduplication via appendLinkForInode,
-	// and symaddrs writing.
-
-	// Attach exec tracepoints (raw_tracepoint/sched_process_fork +
-	// kretprobe/sys_execve) so BPF starts emitting events immediately.
+	// Attach exec kretprobe so BPF starts emitting events immediately.
 	if err := ao.attachExecTracepoints(); err != nil {
 		ao.Logger.Warnf("exec tracepoints unavailable (ephemeral SSL capture degraded): %v", err)
 	} else {
-		ao.Logger.Print("exec tracepoints attached (sched_process_fork + sys_execve)")
+		ao.Logger.Print("exec tracepoint attached (kretprobe/sys_execve)")
 	}
 
 	// Build ExecWatcher — reads ka_found_pid_events perf ring.
 	if ao.objs.KaFoundPidEvents != nil {
 		ew, ewErr := NewExecWatcher(
 			ao.objs.KaFoundPidEvents,
-			ao.sslScannerFunc,
+			ao.scanSSLForExec,
 			ao.Logger,
 		)
 		if ewErr != nil {
 			ao.Logger.Warnf("ExecWatcher init failed (ephemeral SSL capture degraded): %v", ewErr)
 		} else {
 			ao.execWatcher = ew
-			go ao.execWatcher.Start(ao.ctx)
+			ao.wg.Go(func() {
+				ao.execWatcher.Start(ao.ctx)
+			})
 			ao.Logger.Print("ExecWatcher started (exec-triggered SSL uprobe attachment)")
 		}
 	} else {
@@ -486,9 +431,8 @@ func (ao *APIObserver) attachTracepointOrFallback(group, name string, prog *ebpf
 //     SSL_write/SSL_read internally calls write()/read(). Without these, all
 //     SSL chunks are dropped because info.fd == ks_invalid_fd.
 //
-//  2. Connect/accept tracepoints (ks_connect_tracepoints.h) — sys_enter/exit
-//     for connect and accept4. These populate the ks_connection_context map
-//     that tracks whether a connection is client or server side.
+//  2. Connect/accept/close tracepoints (ks_connect_tracepoints.h) — sys_enter/exit
+//     for connect, accept4, accept (x86_64), and sys_enter_close for FD cleanup.
 //
 //  3. TCP kprobes (ks_tcp_kprobes.h) — tcp_sendmsg/tcp_recvmsg. These populate
 //     the source/destination IP+port in ks_ssl_info from struct sock.
@@ -538,6 +482,10 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 			"syscalls", "sys_enter_readv", ao.objs.KsSysEnterReadv,
 			[]string{"__x64_sys_readv", "ksys_readv", "__arm64_sys_readv"},
 		},
+		{
+			"syscalls", "sys_enter_close", ao.objs.KsSysEnterClose,
+			[]string{"__x64_sys_close", "__arm64_sys_close"},
+		},
 	}
 
 	for _, tp := range fdEntryProbes {
@@ -562,6 +510,14 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 		{
 			"syscalls", "sys_exit_write", ao.objs.KsSysExitWrite,
 			[]string{"__x64_sys_write", "ksys_write", "__arm64_sys_write"},
+		},
+		{
+			"syscalls", "sys_exit_readv", ao.objs.KsSysExitReadv,
+			[]string{"__x64_sys_readv", "__arm64_sys_readv"},
+		},
+		{
+			"syscalls", "sys_exit_writev", ao.objs.KsSysExitWritev,
+			[]string{"__x64_sys_writev", "__arm64_sys_writev"},
 		},
 	}
 
@@ -624,6 +580,14 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 		}
 	}
 
+	// Plain accept() exists on x86_64 (arm64 only has accept4); attach best-effort.
+	if err := ao.attachTracepointOrFallback("syscalls", "sys_enter_accept", ao.objs.KsSysEnterAccept, []string{"__x64_sys_accept"}, false); err != nil {
+		ao.Logger.Debugf("optional sys_enter_accept unavailable (normal on arm64): %v", err)
+	}
+	if err := ao.attachTracepointOrFallback("syscalls", "sys_exit_accept", ao.objs.KsSysExitAccept, []string{"__x64_sys_accept"}, true); err != nil {
+		ao.Logger.Debugf("optional sys_exit_accept unavailable (normal on arm64): %v", err)
+	}
+
 	// TCP kprobes for address resolution (always kprobes, no tracepoint equivalent).
 	tcpKprobes := []struct {
 		name string
@@ -649,101 +613,37 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 	return firstErr
 }
 
-// Event loop
-// Event loop — replaced by PacketsPoller and TlsPoller goroutines.
-// This stub is kept for backwards compatibility with any external callers.
-// DEPRECATED: will be removed in a future cleanup pass.
-
-// drainGoGRPCEvents reads from the Go gRPC request events ring buffer
-// and processes completed events into the correlator.
-func (ao *APIObserver) drainGoHeaderEvents() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
-
-	if ao.goGRPCEvents == nil {
-		return
-	}
-
-	ao.Logger.Debug("Starting Go gRPC events reader")
-
-	// Ring buffer reader goroutine — uses ReadInto to avoid per-event allocs.
-	// Tracked in ao.wg so DestroyAPIObserver's ao.wg.Wait() blocks until it exits.
-	ao.wg.Add(1)
-	go func() {
-		defer ao.wg.Done()
-		var rec ringbuf.Record
-		for {
-			if err := ao.goGRPCEvents.ReadInto(&rec); err != nil {
-				if errors.Is(err, ringbuf.ErrClosed) {
-					return
-				}
-				ao.Logger.Warnf("Go header ringbuf read error: %v", err)
-				continue
-			}
-			ev, err := events.ParseGoGRPCRequestEvent(rec.RawSample)
-			if err != nil {
-				ao.Logger.Debugf("ParseGoGRPCRequestEvent error: %v", err)
-				continue
-			}
-			select {
-			case ao.goGRPCChannel <- ev:
-			case <-ao.ctx.Done():
-				return
-			default:
-				ao.Logger.Debug("Dropping Go gRPC event due to load")
-			}
-		}
-	}()
-
-	// Processing loop.
-	for {
-		select {
-		case <-ao.ctx.Done():
-			return
-		case ev := <-ao.goGRPCChannel:
-			ao.processGoGRPCEvent(ev)
-		}
-	}
-}
-
-// processGoGRPCEvent handles a complete gRPC request event from the BPF uprobe.
-func (ao *APIObserver) processGoGRPCEvent(ev *events.GoGRPCRequestEvent) {
-	if ev.Path == "" {
-		ao.Logger.Debugf("Go uprobe: ignoring event with empty path pid=%d type=%d", ev.PID, ev.EventType)
-		return
-	}
-
-	direction := "server"
-	if ev.EventType == events.GoGRPCEventClientRequest {
-		direction = "client"
-	}
-
-	// Go uprobe header events are consumed by the dissector's HTTP/2 handler
-	// via drainGoHeaderEvents. Since the correlator no longer exists, log only.
-	ao.Logger.Debugf("Go uprobe: gRPC %s event pid=%d path=%s status=%d latency=%dns",
-		direction, ev.PID, ev.Path, ev.Status, ev.LatencyNs())
-}
-
 // filterAndEmitFromDissector bridges pb.APIEvent objects produced by the
 // dissector pipeline into the existing filter + buffer pipeline.
 // It mirrors the final stages of the old enrichAndEmit without needing a
 // CorrelatedTrace or DataEvent (those are specific to the old stream pipeline).
-func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
+func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent, seqID uint64) {
 	if evt == nil {
 		return
 	}
 
-	// Loopback filter.
+	// Loopback and non-routable IP filter (consistent across plaintext & TLS).
 	srcIP := ""
 	dstIP := ""
+	srcPort := int32(0)
+	dstPort := int32(0)
 	if evt.Source != nil {
 		srcIP = evt.Source.Ip
+		srcPort = evt.Source.Port
 	}
 	if evt.Destination != nil {
 		dstIP = evt.Destination.Ip
+		dstPort = evt.Destination.Port
 	}
 	if ao.filterer.IsLoopbackTraffic(srcIP, dstIP) {
 		ao.Logger.Debugf("[FILTER] DROP loopback src=%s dst=%s", srcIP, dstIP)
+		return
+	}
+
+	// Userspace port exclusion (covers TLS connections whose ports were resolved
+	// via /proc fallback as well as runtime ConfigMap updates).
+	if ao.isPortExcluded(srcPort, dstPort) {
+		ao.Logger.Debugf("[FILTER] DROP excluded port src=%s:%d dst=%s:%d", srcIP, srcPort, dstIP, dstPort)
 		return
 	}
 
@@ -757,6 +657,9 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		path = req.Path
 		method = req.Method
 		ua = req.Headers["user-agent"]
+		if ua == "" {
+			ua = req.Headers["User-Agent"]
+		}
 		grpcService = req.GrpcService
 		authority = req.Headers[":authority"]
 	}
@@ -782,34 +685,6 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		return
 	}
 
-	// Deduplication.
-	respStatus := ""
-	if res := evt.GetResponse(); res != nil {
-		respStatus = strconv.FormatInt(int64(res.StatusCode), 10)
-	}
-	srcPort := int32(0)
-	dstPort := int32(0)
-	if evt.Source != nil {
-		srcPort = evt.Source.Port
-	}
-	if evt.Destination != nil {
-		dstPort = evt.Destination.Port
-	}
-	if ao.filterer.IsDuplicate(srcIP, dstIP, srcPort, dstPort, method, path, respStatus) {
-		ao.Logger.Debugf("[FILTER] DROP duplicate src=%s:%d dst=%s:%d method=%s path=%s status=%s",
-			srcIP, srcPort, dstIP, dstPort, method, path, respStatus)
-		return
-	}
-
-	// Ensure metadata is always set.
-	if evt.Metadata == nil {
-		evt.Metadata = &pb.Metadata{
-			Timestamp:    uint64(time.Now().Unix()),
-			NodeName:     ao.nodeName,
-			ReceiverName: "KubeArmor",
-		}
-	}
-
 	if evt.Source != nil && ao.resolvePodFn != nil {
 		ns, name := ao.resolvePodFn(evt.Source.Ip)
 		if ns != "" {
@@ -825,11 +700,118 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		}
 	}
 
-	ao.Logger.Debugf("[FILTER] PASS src=%s:%d dst=%s:%d method=%s path=%s status=%s protocol=%s",
-		srcIP, srcPort, dstIP, dstPort, method, path, respStatus, evt.Protocol)
+	srcNS, srcName := "", ""
+	if evt.Source != nil {
+		srcNS = evt.Source.Namespace
+		srcName = evt.Source.Name
+	}
+	dstNS, dstName := "", ""
+	if evt.Destination != nil {
+		dstNS = evt.Destination.Namespace
+		dstName = evt.Destination.Name
+	}
+
+	// Enforce KubeArmor's global untrackedNs list (default: kube-system, kubearmor)
+	// unless an endpoint is explicitly requested via apiAllowNamespaces.
+	explicitlyAllowed := ao.nsFilterMode == nsFilterAllowlist &&
+		((srcNS != "" && slices.Contains(ao.allowedNamespaces, srcNS)) ||
+			(dstNS != "" && slices.Contains(ao.allowedNamespaces, dstNS)))
+	if !explicitlyAllowed && !ao.filterer.ShouldTraceConnection(srcName, dstName, srcNS, dstNS) {
+		ao.Logger.Debugf("[FILTER] DROP untrackedNs srcNS=%q dstNS=%q src=%s dst=%s",
+			srcNS, dstNS, srcIP, dstIP)
+		return
+	}
+
+	// Userspace namespace allow/block enforcement (covers cross-namespace traffic
+	// where the peer's cgroup captured the packet or TLS chunk).
+	if ao.nsFilterMode != nsFilterDisabled {
+		nsDst := dstNS
+		if nsDst == "" && evt.Destination != nil {
+			nsDst = namespaceFromServiceFQDN(evt.Destination.Ip)
+		}
+		if ao.shouldDropByNamespace(srcNS, nsDst) {
+			ao.Logger.Debugf("[FILTER] DROP namespace srcNS=%q dstNS=%q mode=%d src=%s dst=%s",
+				srcNS, nsDst, ao.nsFilterMode, srcIP, dstIP)
+			return
+		}
+	}
+
+	// Deduplication.
+	respStatus := ""
+	if res := evt.GetResponse(); res != nil {
+		respStatus = strconv.FormatInt(int64(res.StatusCode), 10)
+	}
+	dedupMethod, dedupPath := method, path
+	if dnsReq := evt.GetDnsRequest(); dnsReq != nil {
+		dedupMethod = dnsReq.QueryType
+		dedupPath = dnsReq.QueryName
+		if dnsResp := evt.GetDnsResponse(); dnsResp != nil {
+			respStatus = "R:" + strconv.FormatInt(int64(dnsResp.Rcode), 10)
+		} else {
+			respStatus = "Q"
+		}
+	}
+	if ao.filterer.IsDuplicate(srcIP, dstIP, srcPort, dstPort, seqID, dedupMethod, dedupPath, respStatus) {
+		ao.Logger.Debugf("[FILTER] DROP duplicate src=%s:%d dst=%s:%d seq=%d method=%s path=%s status=%s",
+			srcIP, srcPort, dstIP, dstPort, seqID, dedupMethod, dedupPath, respStatus)
+		return
+	}
+
+	// Ensure metadata is always set.
+	if evt.Metadata == nil {
+		evt.Metadata = &pb.Metadata{
+			Timestamp:    uint64(time.Now().Unix()),
+			NodeName:     ao.nodeName,
+			ReceiverName: "KubeArmor",
+		}
+	}
+
+	ao.Logger.Debugf("[FILTER] PASS src=%s:%d dst=%s:%d seq=%d method=%s path=%s status=%s protocol=%s",
+		srcIP, srcPort, dstIP, dstPort, seqID, dedupMethod, dedupPath, respStatus, evt.Protocol)
 
 	atomic.AddInt64(&ao.dbgFilterPassed, 1)
 	ao.bufferEvent(evt)
+}
+
+// namespaceFromServiceFQDN extracts <ns> from "<svc>.<ns>.svc.cluster.local".
+func namespaceFromServiceFQDN(host string) string {
+	const suffix = ".svc.cluster.local"
+	if !strings.HasSuffix(host, suffix) {
+		return ""
+	}
+	trimmed := strings.TrimSuffix(host, suffix)
+	if idx := strings.LastIndexByte(trimmed, '.'); idx >= 0 && idx+1 < len(trimmed) {
+		return trimmed[idx+1:]
+	}
+	return ""
+}
+
+// shouldDropByNamespace evaluates userspace namespace allow/block rules against
+// the resolved source and destination namespaces.
+func (ao *APIObserver) shouldDropByNamespace(srcNS, dstNS string) bool {
+	switch ao.nsFilterMode {
+	case nsFilterBlocklist:
+		if srcNS != "" && slices.Contains(ao.blockedNamespaces, srcNS) {
+			return true
+		}
+		if dstNS != "" && slices.Contains(ao.blockedNamespaces, dstNS) {
+			return true
+		}
+		if srcNS == "" && dstNS == "" && slices.Contains(ao.blockedNamespaces, "host") {
+			return true
+		}
+		return false
+	case nsFilterAllowlist:
+		if srcNS != "" && slices.Contains(ao.allowedNamespaces, srcNS) {
+			return false
+		}
+		if dstNS != "" && slices.Contains(ao.allowedNamespaces, dstNS) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // Emit path
@@ -847,12 +829,21 @@ func sanitizeBody(s string) string {
 	if s == "" {
 		return ""
 	}
+	const truncSuffix = "... [truncated]"
+	truncated := strings.HasSuffix(s, truncSuffix)
+	raw := s
+	if truncated {
+		raw = s[:len(s)-len(truncSuffix)]
+	}
 	// Check if body has non-printable or high bytes (binary indicator).
 	// Control chars (< 0x20, excluding tab/LF/CR) or high bytes (>= 0x80)
 	// indicate binary content (protobuf, compressed data, etc.).
-	for _, b := range []byte(s) {
+	for _, b := range []byte(raw) {
 		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b >= 0x80 {
-			return fmt.Sprintf("[binary, %d bytes]", len(s))
+			if truncated {
+				return fmt.Sprintf("[binary, %d bytes, truncated]", len(raw))
+			}
+			return fmt.Sprintf("[binary, %d bytes]", len(raw))
 		}
 	}
 	return sanitizeUTF8(s)
@@ -930,6 +921,16 @@ func deepSanitizeEvent(ev *pb.APIEvent) {
 			r.Headers = clean
 		}
 	}
+	if dq := ev.DnsRequest; dq != nil {
+		dq.QueryName = sanitizeUTF8(dq.QueryName)
+		dq.QueryType = sanitizeUTF8(dq.QueryType)
+	}
+	if dr := ev.DnsResponse; dr != nil {
+		dr.RcodeName = sanitizeUTF8(dr.RcodeName)
+		for i, ip := range dr.ResolvedIps {
+			dr.ResolvedIps[i] = sanitizeUTF8(ip)
+		}
+	}
 	if ev.Source != nil {
 		ev.Source.Ip = sanitizeUTF8(ev.Source.Ip)
 	}
@@ -956,10 +957,8 @@ func (ao *APIObserver) flushEvents() {
 }
 
 // flushLoop periodically flushes buffered events every 5 seconds.
+// Launched via ao.wg.Go(ao.flushLoop).
 func (ao *APIObserver) flushLoop() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
-
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -996,26 +995,125 @@ func (ao *APIObserver) appendLinkForInode(inode uint64, l io.Closer) {
 // Unified proc walker: scanner callbacks + lifecycle
 // ---------------------------------------------------------------------------
 
-// runProcWalker starts the unified /proc walker as a goroutine.
-// Participates in the wg for graceful shutdown.
+// runProcWalker starts the unified /proc walker.
+// Launched via ao.wg.Go(ao.runProcWalker).
 func (ao *APIObserver) runProcWalker() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
 	ao.procWalker.Run(ao.ctx)
 }
 
+// sslProbeState tracks uprobe attachment for one SSL library inode.
+type sslProbeState struct {
+	attached bool // uprobes are live
+	busy     bool // an attach is in flight on another goroutine
+	attempts int  // failed attempts so far (capped to avoid retry storms)
+}
+
+// maxSSLAttachAttempts bounds retries for a library whose attach keeps failing.
+const maxSSLAttachAttempts = 3
+
+type sslOffsetsEntry struct {
+	offsets ssl.SymAddrs
+	err     error
+}
+
+// trackPIDLibInode records that pid maps shared library inode, incrementing
+// its reference count if this (pid, inode) pair was not already recorded.
+func (ao *APIObserver) trackPIDLibInode(pid uint32, libInode uint64) {
+	if libInode == 0 {
+		return
+	}
+	ao.attachedMu.Lock()
+	defer ao.attachedMu.Unlock()
+	libs := ao.pidLibInodes[pid]
+	if libs == nil {
+		libs = make(map[uint64]struct{})
+		ao.pidLibInodes[pid] = libs
+	}
+	if _, seen := libs[libInode]; !seen {
+		libs[libInode] = struct{}{}
+		ao.libInodeRefCount[libInode]++
+	}
+}
+
+// markTGIDTracked registers tgid in the BPF ks_tracked_tgids allowlist so
+// syscall FD tracepoints and TCP kprobes track its socket I/O.
+func (ao *APIObserver) markTGIDTracked(tgid uint32) {
+	if ao.objs.KsTrackedTgids == nil || tgid == 0 {
+		return
+	}
+	if err := ao.objs.KsTrackedTgids.Put(tgid, uint8(1)); err != nil {
+		ao.Logger.Debugf("Failed to add TGID %d to ks_tracked_tgids: %v", tgid, err)
+	}
+}
+
+// sslOffsetsForInode returns (and caches) the OpenSSL struct offsets for the
+// library identified by inode. The ELF .rodata scan runs once per library
+// instead of once per process.
+func (ao *APIObserver) sslOffsetsForInode(inode uint64, libPath string) (ssl.SymAddrs, error) {
+	ao.attachedMu.Lock()
+	if e, ok := ao.sslOffsets[inode]; ok {
+		ao.attachedMu.Unlock()
+		return e.offsets, e.err
+	}
+	ao.attachedMu.Unlock()
+
+	offsets, err := ssl.OffsetsForLib(libPath)
+
+	ao.attachedMu.Lock()
+	ao.sslOffsets[inode] = sslOffsetsEntry{offsets: offsets, err: err}
+	ao.attachedMu.Unlock()
+	return offsets, err
+}
+
+// claimSSLAttach reserves the right to attach uprobes for inode. It returns
+// false when the library is already probed, being probed by another goroutine
+// (walker and ExecWatcher workers run concurrently), or has failed too often.
+func (ao *APIObserver) claimSSLAttach(inode uint64) bool {
+	ao.attachedMu.Lock()
+	defer ao.attachedMu.Unlock()
+	st := ao.sslProbeState[inode]
+	if st == nil {
+		st = &sslProbeState{}
+		ao.sslProbeState[inode] = st
+	}
+	if st.attached || st.busy || st.attempts >= maxSSLAttachAttempts {
+		return false
+	}
+	st.busy = true
+	return true
+}
+
+func (ao *APIObserver) finishSSLAttach(inode uint64, ok bool) {
+	ao.attachedMu.Lock()
+	defer ao.attachedMu.Unlock()
+	if st := ao.sslProbeState[inode]; st != nil {
+		st.busy = false
+		if ok {
+			st.attached = true
+		} else {
+			st.attempts++
+		}
+	}
+}
+
 // sslScannerFunc is the unified walker callback for SSL uprobe attachment.
-// Called only for genuinely new PIDs (binary inode not seen before).
-// Reads /proc/<pid>/cgroup (container check) and /proc/<pid>/maps (SSL lib
-// discovery) only for new PIDs — not on every tick.
-//
-// IMPORTANT: ssl_symaddrs is keyed by TGID (per-process), so we MUST write
-// symaddrs for every container PID that uses an SSL library — even if the
-// uprobe links for that library's binary are already installed (from a
-// previously discovered PID sharing the same inode). Without this, the BPF
-// SSL entry handler cannot do the rbio→num FD walk for any process whose
-// TGID is not in ssl_symaddrs.
 func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
+	_, err := ao.scanSSLForPID(snap)
+	return err
+}
+
+// scanSSLForExec is the ExecWatcher callback. Returns done=true when no retry
+// is needed (process exited, non-container, or SSL libs already discovered).
+func (ao *APIObserver) scanSSLForExec(snap ProcSnapshot) (bool, error) {
+	return ao.scanSSLForPID(snap)
+}
+
+// scanSSLForPID scans a single PID for OpenSSL/BoringSSL libraries, writes
+// per-TGID symaddrs and tracked-TGID entries, and attaches uprobes once per
+// library inode. Returns done=false only when the PID is a live container
+// process with no SSL libraries mapped yet (so ExecWatcher can retry after
+// ld.so finishes mapping shared objects).
+func (ao *APIObserver) scanSSLForPID(snap ProcSnapshot) (bool, error) {
 	pid := int(snap.PID)
 
 	// Container check: read cgroup only for new PIDs.
@@ -1023,13 +1121,13 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 	data, err := os.ReadFile(cgroupPath) // #nosec G304 -- path is ProcRoot + validated integer PID
 	if err != nil {
 		ao.Logger.Debugf("[sslScanner] pid=%d: cgroup read failed (%v) — skipping", pid, err)
-		return nil // process may have exited
+		return true, nil // process exited
 	}
 	cgroup := string(data)
 	if !strings.Contains(cgroup, "kubepods") &&
 		!strings.Contains(cgroup, "docker") &&
 		!strings.Contains(cgroup, "containerd") {
-		return nil // not a container PID — skip silently
+		return true, nil // not a container PID — skip silently
 	}
 
 	ao.Logger.Debugf("[sslScanner] pid=%d: container cgroup detected — scanning for SSL libs", pid)
@@ -1037,10 +1135,8 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 	// Discover SSL libraries in this PID's address space.
 	matches := ssl.DiscoverSSLLibsForPID(pid)
 	if len(matches) == 0 {
-		// This is the KEY diagnostic: if nginx is here but has no SSL libs found,
-		// we know the problem is in /proc/<pid>/maps parsing, not in BPF.
 		ao.Logger.Debugf("[sslScanner] pid=%d (container) — no SSL libraries found in /proc/%d/maps", pid, pid)
-		return nil
+		return false, nil
 	}
 	ao.Logger.Debugf("[SSL] pid=%d — found %d SSL lib(s): %v", pid, len(matches),
 		func() []string {
@@ -1054,11 +1150,15 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 			return paths
 		}())
 
+	// Register this TGID in ks_tracked_tgids so FD tracepoints and TCP kprobes
+	// capture socket FDs and peer addresses for it.
+	ao.markTGIDTracked(uint32(pid))
+
 	for _, m := range matches {
 		// Allow fast exit during shutdown.
 		select {
 		case <-ao.ctx.Done():
-			return nil
+			return true, nil
 		default:
 		}
 
@@ -1068,16 +1168,17 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 			continue
 		}
 
+		// Record shared-library inode usage for per-inode refcounted cleanup in onPIDGone.
+		ao.trackPIDLibInode(uint32(pid), inode)
+
 		// Always write symaddrs for this PID — this MUST happen regardless of
 		// whether the uprobe was already installed. The ssl_symaddrs BPF map is
 		// keyed by TGID, so every process needs its own entry.
-		// Use CanonicalPath for version detection — LibSSLPath may be a
-		// map_files address-range that OffsetsForLib can't parse by filename.
 		offsetPath := m.CanonicalPath
 		if offsetPath == "" {
 			offsetPath = m.LibSSLPath
 		}
-		symAddrs, symErr := ssl.OffsetsForLib(offsetPath)
+		symAddrs, symErr := ao.sslOffsetsForInode(inode, offsetPath)
 		if symErr == nil {
 			type bpfSSLSymaddrs struct {
 				SSLRBIOOffset int32
@@ -1094,10 +1195,6 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 					pid, symAddrs.SSLRBIOOffset, symAddrs.BIONumOffset, offsetPath)
 			}
 		} else {
-			// Symaddr lookup failure is expected for MatchExecutable matchers
-			// (Node.js, Envoy) that use memory BIO (rbio→num = -1). The BPF
-			// uprobe gracefully falls back to syscall-based FD capture.
-			// Only WARN for dynamic shared libraries where offsets are required.
 			if m.Matcher.SearchType == ssl.MatchExecutable {
 				ao.Logger.Debugf("SSL: symaddrs not needed for %s (PID %d, memory-BIO path): %v", offsetPath, pid, symErr)
 			} else {
@@ -1105,113 +1202,87 @@ func (ao *APIObserver) sslScannerFunc(snap ProcSnapshot) error {
 			}
 		}
 
-		// Try to attach uprobe links. This will be a no-op (0 links) if the
-		// same library binary was already probed via a previously seen PID —
-		// that is fine. The uprobes fire for all processes using that binary.
+		// Uprobes are per-binary: attach once per library inode.
+		if !ao.claimSSLAttach(inode) {
+			ao.Logger.Debugf("SSL: %s (PID %d) — library already probed (no new uprobes needed)",
+				m.LibSSLPath, pid)
+			continue
+		}
 		links := ao.attachSSLProbesForMatch(m)
+		ao.finishSSLAttach(inode, len(links) > 0)
 		if len(links) > 0 {
 			for _, l := range links {
 				ao.appendLinkForInode(inode, l)
 			}
-			// Promoted from Debugf: visible in production logs to confirm uprobe attachment.
 			ao.Logger.Debugf("SSL uprobes attached to %s (PID %d, %d probes)",
 				m.LibSSLPath, pid, len(links))
-		} else {
-			ao.Logger.Debugf("SSL: %s (PID %d) — library already probed (no new uprobes needed)",
-				m.LibSSLPath, pid)
 		}
 	}
-	return nil
+	return true, nil
 }
 
-// goHTTP2ScannerFunc is the unified walker callback for Go HTTP/2 uprobe attachment.
-// Called only for genuinely new PIDs (binary inode not seen before).
-// Uses ScanBinary for O(1) cache lookup — no /proc walk.
-func (ao *APIObserver) goHTTP2ScannerFunc(snap ProcSnapshot) error {
-	// Use the snapshot's hostPath/inode directly — the walker already did the
-	// /proc walk for us. ScanBinary checks the inode cache and only parses
-	// ELF if this is a genuinely new binary.
+// goTLSScannerFunc is the unified walker callback for Go crypto/tls uprobe
+// attachment (entry uprobes + RET-offset uprobes feeding ks_chunks_buffer).
+// Deduplicates uprobe attachment by binary inode so multiple containers
+// running the same Go binary share one set of uprobes.
+func (ao *APIObserver) goTLSScannerFunc(snap ProcSnapshot) error {
 	target := goprobe.ScanBinary(uint32(snap.PID), snap.HostPath, snap.Inode)
-	if target == nil {
-		return nil // not a Go gRPC/HTTP2 binary
-	}
-
-	ao.attachedMu.Lock()
-	if ao.goAttached[target.BinaryPath] {
-		ao.attachedMu.Unlock()
-		// Already probed this binary — just ensure BPF maps are populated.
-		ao.populateGoBPFMaps(*target)
+	if target == nil || target.Inode == 0 {
 		return nil
 	}
-	ao.attachedMu.Unlock()
 
-	// Exclude Docker and Containerd from being uprobed to prevent crashes
-	// during initialization (hpack.init() / map init races with uprobe attach).
+	// Only attach if this binary actually has Go crypto/tls symbols.
+	_, hasWrite := target.Symbols["go_tls_write"]
+	_, hasRead := target.Symbols["go_tls_read"]
+	if !hasWrite && !hasRead {
+		return nil
+	}
+
+	// Exclude Docker and Containerd from being uprobed.
 	if strings.Contains(target.BinaryPath, "dockerd") || strings.Contains(target.BinaryPath, "containerd") {
 		return nil
 	}
 
-	// Populate BPF maps with offsets for this PID.
+	// Populate per-TGID BPF maps (ks_go_tls_fd_offsets + ks_tracked_tgids).
 	ao.populateGoBPFMaps(*target)
 
-	// Open the executable for uprobe attachment.
+	// Deduplicate uprobe attachment by binary inode (not per-PID path).
+	ao.attachedMu.Lock()
+	if ao.goAttached[target.Inode] {
+		ao.attachedMu.Unlock()
+		return nil
+	}
+	ao.attachedMu.Unlock()
+
 	ex, err := link.OpenExecutable(target.BinaryPath)
 	if err != nil {
 		ao.Logger.Warnf("Failed to open Go binary %s: %v", target.BinaryPath, err)
 		return nil
 	}
 
-	// probeMap maps uprobe short IDs → BPF programs.
-	probeMap := map[string]*ebpf.Program{
-		"server_handleStream":       ao.objs.KaUprobeServerHandleStream,
-		"server_handleStream_ret":   ao.objs.KaUretprobeServerHandleStream,
-		"transport_writeStatus":     ao.objs.KaUprobeTransportWriteStatus,
-		"ClientConn_Invoke":         ao.objs.KaUprobeClientConnInvoke,
-		"ClientConn_Invoke_ret":     ao.objs.KaUretprobeClientConnInvoke,
-		"ClientConn_NewStream":      ao.objs.KaUprobeClientConnNewStream,
-		"clientStream_RecvMsg_ret":  ao.objs.KaUretprobeClientStreamRecvMsg,
-		"operate_headers_server":    ao.objs.KaUprobeOperateHeadersServer,
-		"operate_headers_client":    ao.objs.KaUprobeOperateHeadersClient,
-		"net_http_processHeaders":   ao.objs.KaUprobeNetHttpProcessHeaders,
-		"loopy_writer_write_header": ao.objs.KaUprobeLoopyWriterWriteHeader,
-		"hpack_write_field":         ao.objs.KaUprobeHpackWriteField,
-		"http2_write_res_headers":   ao.objs.KaUprobeHttp2WriteResHeaders,
-		"go_tls_write":              ao.objs.KaUprobeGoTlsWrite,
-		"go_tls_read":               ao.objs.KaUprobeGoTlsRead,
+	tlsEntryProbes := map[string]*ebpf.Program{
+		"go_tls_write": ao.objs.KaUprobeGoTlsWrite,
+		"go_tls_read":  ao.objs.KaUprobeGoTlsRead,
 	}
 
 	probeCount := 0
-	for shortID, addr := range target.Symbols {
-		// Allow fast exit during shutdown.
+	for shortID, prog := range tlsEntryProbes {
+		addr, ok := target.Symbols[shortID]
+		if !ok {
+			continue
+		}
 		select {
 		case <-ao.ctx.Done():
 			return nil
 		default:
 		}
-
-		// Attach entry uprobe.
-		if prog, ok := probeMap[shortID]; ok {
-			l, err := attachUprobeWithFallback(ex, "", prog, addr)
-			if err != nil {
-				ao.Logger.Warnf("Failed to attach uprobe %s at 0x%x on %s: %v",
-					shortID, addr, target.BinaryPath, err)
-			} else {
-				ao.appendLinkForInode(target.Inode, l)
-				probeCount++
-			}
-		}
-
-		// Attach return uprobe (uretprobe) if it exists.
-		retKey := shortID + "_ret"
-		if retProg, ok := probeMap[retKey]; ok {
-			l, err := attachUprobeWithFallback(ex, "", retProg, addr)
-			if err != nil {
-				ao.Logger.Warnf("Failed to attach uretprobe %s at 0x%x on %s: %v",
-					retKey, addr, target.BinaryPath, err)
-			} else {
-				ao.appendLinkForInode(target.Inode, l)
-				probeCount++
-			}
+		l, err := attachUprobeWithFallback(ex, "", prog, addr)
+		if err != nil {
+			ao.Logger.Warnf("Failed to attach uprobe %s at 0x%x on %s: %v",
+				shortID, addr, target.BinaryPath, err)
+		} else {
+			ao.appendLinkForInode(target.Inode, l)
+			probeCount++
 		}
 	}
 
@@ -1222,155 +1293,108 @@ func (ao *APIObserver) goHTTP2ScannerFunc(snap ProcSnapshot) error {
 
 	if probeCount > 0 {
 		ao.attachedMu.Lock()
-		ao.goAttached[target.BinaryPath] = true
+		ao.goAttached[target.Inode] = true
 		ao.attachedMu.Unlock()
-		ao.Logger.Debugf("Attached %d Go HTTP/2 uprobes on %s (PID %d)",
-			probeCount, target.BinaryPath, target.PID)
+		ao.Logger.Debugf("Attached %d Go TLS uprobes on %s (PID %d, inode %d)",
+			probeCount, target.BinaryPath, target.PID, target.Inode)
 	}
 	return nil
 }
 
-// grpcCScannerFunc is the unified walker callback for gRPC-C uprobe attachment.
-// Called only for genuinely new PIDs (binary inode not seen before).
-func (ao *APIObserver) grpcCScannerFunc(snap ProcSnapshot) error {
-	targets, err := grpcc.ScanProc()
-	if err != nil {
-		ao.Logger.Warnf("gRPC-C proc scan error: %v", err)
-		return nil
-	}
-
-	for _, target := range targets {
-		// Allow fast exit during shutdown.
-		select {
-		case <-ao.ctx.Done():
-			return nil
-		default:
-		}
-
-		ao.attachedMu.Lock()
-		if ao.grpcCAttached[target.LibPath] {
-			ao.attachedMu.Unlock()
-			continue
-		}
-		ao.attachedMu.Unlock()
-
-		offsets, err := grpcc.OffsetsForLib(target.LibPath)
-		if err != nil {
-			ao.Logger.Warnf("gRPC-C: %v", err)
-			continue
-		}
-		// Array map (max_entries=1) — key is always 0.
-		if err := ao.objs.GrpccSymaddrsMap.Put(uint32(0), offsets); err != nil {
-			ao.Logger.Warnf("gRPC-C: failed to write symaddrs for %s: %v", target.LibPath, err)
-			continue
-		}
-		ex, err := link.OpenExecutable(target.LibPath)
-		if err != nil {
-			ao.Logger.Warnf("gRPC-C: failed to open %s: %v", target.LibPath, err)
-			continue
-		}
-		l, err := ex.Uprobe(
-			"grpc_chttp2_maybe_complete_recv_initial_metadata",
-			ao.objs.KaUprobeGrpcC_recvInitialMetadataEntry,
-			nil,
-		)
-		if err != nil {
-			ao.Logger.Warnf("gRPC-C: uprobe attach failed on %s: %v", target.LibPath, err)
-			continue
-		}
-
-		// Resolve inode for lifecycle tracking.
-		inode := ao.getFileInode(target.LibPath)
-		if inode != 0 {
-			ao.appendLinkForInode(inode, l)
-		} else {
-			ao.appendLink(l) // fallback: no inode, use lifecycle-level links
-		}
-		ao.attachedMu.Lock()
-		ao.grpcCAttached[target.LibPath] = true
-		ao.attachedMu.Unlock()
-		ao.Logger.Debugf("gRPC-C uprobe attached to %s (PID %d)", target.LibPath, target.PID)
-	}
-	return nil
-}
-
-// onPIDGone is called by the unified proc walker when a previously cached PID
-// no longer exists (container exited). Closes uprobe links for that PID's
-// binary inode and removes the BPF map entry.
-func (ao *APIObserver) onPIDGone(pid uint32, snap ProcSnapshot) {
-	// Close uprobe links associated with this binary inode.
+// closeLinksForInode removes and closes all uprobe links associated with inode.
+func (ao *APIObserver) closeLinksForInode(pid uint32, inode uint64) {
 	ao.linksByInodeMu.Lock()
-	links := ao.linksByInode[snap.Inode]
-	delete(ao.linksByInode, snap.Inode)
+	links := ao.linksByInode[inode]
+	delete(ao.linksByInode, inode)
 	ao.linksByInodeMu.Unlock()
 
 	for _, l := range links {
 		if err := l.Close(); err != nil {
 			ao.Logger.Warnf("onPIDGone: failed to close link for PID %d inode %d: %v",
-				pid, snap.Inode, err)
+				pid, inode, err)
 		}
 	}
-
-	// Remove per-TGID BPF map entries.
-	_ = ao.objs.SslSymaddrs.Delete(pid)
-	// Also remove Go TLS FD offsets written by populateGoBPFMaps to prevent
-	// stale entries accumulating as processes come and go.
-	_ = ao.objs.KsGoTlsFdOffsets.Delete(pid)
-
 	if len(links) > 0 {
 		ao.Logger.Debugf("onPIDGone: cleaned up %d links for PID %d (inode %d)",
-			len(links), pid, snap.Inode)
+			len(links), pid, inode)
 	}
 }
 
-// attachExecTracepoints attaches the two BPF programs from exec_trace.h:
-//   - raw_tracepoint/sched_process_fork  (ka_sched_process_fork)
-//   - kretprobe/sys_execve               (ka_kretprobe_sys_execve)
-//
-// These fire when any process exec's on the host and emit a ka_found_pid_events
-// record so ExecWatcher can immediately attach SSL uprobes.
-func (ao *APIObserver) attachExecTracepoints() error {
-	var firstErr error
+// onPIDGone is called by the unified proc walker when a previously cached PID
+// no longer exists (or re-exec'd with a new inode). Drops per-TGID BPF entries
+// and closes uprobe links for any executable or shared-library inode whose
+// last process just exited.
+func (ao *APIObserver) onPIDGone(pid uint32, snap ProcSnapshot) {
+	// Always drop per-TGID BPF map entries for the exited process.
+	defer func() {
+		_ = ao.objs.SslSymaddrs.Delete(pid)
+		_ = ao.objs.KsGoTlsFdOffsets.Delete(pid)
+		if ao.objs.KsTrackedTgids != nil {
+			_ = ao.objs.KsTrackedTgids.Delete(pid)
+		}
+	}()
 
-	// raw_tracepoint/sched_process_fork — no tracepoint fallback needed;
-	// raw tracepoints are available on all kernels ≥ 4.17.
-	if l, err := link.AttachRawTracepoint(link.RawTracepointOptions{
-		Name:    "sched_process_fork",
-		Program: ao.objs.KaSchedProcessFork,
-	}); err != nil {
-		ao.Logger.Warnf("exec: raw_tracepoint/sched_process_fork failed: %v", err)
-		firstErr = err
-	} else {
-		ao.links = append(ao.links, l)
-		ao.Logger.Debugf("exec: raw_tracepoint/sched_process_fork attached")
+	// 1. Release shared-library inode references held by this PID.
+	var deadLibInodes []uint64
+	ao.attachedMu.Lock()
+	if libs, ok := ao.pidLibInodes[pid]; ok {
+		delete(ao.pidLibInodes, pid)
+		for libInode := range libs {
+			ao.libInodeRefCount[libInode]--
+			if ao.libInodeRefCount[libInode] <= 0 {
+				delete(ao.libInodeRefCount, libInode)
+				delete(ao.sslProbeState, libInode)
+				delete(ao.sslOffsets, libInode)
+				deadLibInodes = append(deadLibInodes, libInode)
+			}
+		}
+	}
+	ao.attachedMu.Unlock()
+
+	for _, libInode := range deadLibInodes {
+		ao.closeLinksForInode(pid, libInode)
 	}
 
-	// kretprobe/sys_execve — try arch-specific syscall wrapper names.
+	// 2. Release executable-inode uprobes (Go TLS, statically-linked SSL) only
+	// when no other cached PID is still running the same binary inode.
+	if snap.Inode == 0 {
+		return
+	}
+	if ao.procWalker != nil && ao.procWalker.Cache().InodeInUse(snap.Inode) {
+		return
+	}
+
+	ao.attachedMu.Lock()
+	delete(ao.goAttached, snap.Inode)
+	delete(ao.sslProbeState, snap.Inode)
+	delete(ao.sslOffsets, snap.Inode)
+	ao.attachedMu.Unlock()
+
+	ao.closeLinksForInode(pid, snap.Inode)
+}
+
+// attachExecTracepoints attaches kretprobe/sys_execve from exec_trace.h.
+// Fires on every successful execve() and emits ka_found_pid_events so
+// ExecWatcher can immediately attach SSL uprobes to short-lived processes.
+func (ao *APIObserver) attachExecTracepoints() error {
 	execveKretprobeNames := []string{
 		"__x64_sys_execve",   // x86_64
 		"__arm64_sys_execve", // aarch64
 		"sys_execve",         // generic fallback
 	}
-	attached := false
 	for _, name := range execveKretprobeNames {
 		l, err := link.Kretprobe(name, ao.objs.KaKretprobeSysExecve, nil)
 		if err == nil {
 			ao.links = append(ao.links, l)
 			ao.Logger.Debugf("exec: kretprobe/%s attached", name)
-			attached = true
-			break
+			return nil
 		}
 		ao.Logger.Debugf("exec: kretprobe/%s failed: %v", name, err)
 	}
-	if !attached {
-		err := fmt.Errorf("kretprobe/sys_execve: all arch names failed")
-		ao.Logger.Warnf("exec: %v", err)
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
 
-	return firstErr
+	err := fmt.Errorf("kretprobe/sys_execve: all arch names failed")
+	ao.Logger.Warnf("exec: %v", err)
+	return err
 }
 
 // attachSSLProbesForMatch attaches the appropriate SSL uprobe/uretprobe pairs
@@ -1390,60 +1414,40 @@ func (ao *APIObserver) attachSSLProbesForMatch(m ssl.SSLLibMatch) []link.Link {
 	// names that cilium/ebpf can resolve via .dynsym.
 	resolveAddr := isStaticSSL || m.Matcher.SocketFDAccess == ssl.SSLFDUserSpaceOffsets
 
-	// Populate per-TGID ssl_symaddrs so the BPF entry handler can attempt
-	// the ssl->rbio->num struct walk to extract FD directly from the SSL struct.
-	// This works for standard OpenSSL with SSL_set_fd (rbio->num holds the fd).
-	// For memory BIO apps (Node.js, Python asyncio), rbio->num is -1 and the
-	// BPF code gracefully falls through to the syscall/cache fallback path.
-	if m.PID > 0 {
-		// Use CanonicalPath for version detection — LibSSLPath may be a
-		// /proc/<pid>/map_files/<range> path whose basename is an address range,
-		// not a recognizable library filename.
-		offsetPath := m.CanonicalPath
-		if offsetPath == "" {
-			offsetPath = m.LibSSLPath
-		}
-		offsets, err := ssl.OffsetsForLib(offsetPath)
-		if err != nil {
-			ao.Logger.Debugf("SSL symaddrs: cannot determine offsets for %s: %v", offsetPath, err)
-		} else {
-			tgid := uint32(m.PID)
-			// The BPF struct ssl_symaddrs must match ssl.SymAddrs layout.
-			type bpfSSLSymaddrs struct {
-				SSLRBIOOffset int32
-				BIONumOffset  int32
-			}
-			bpfOffsets := bpfSSLSymaddrs{
-				SSLRBIOOffset: offsets.SSLRBIOOffset,
-				BIONumOffset:  offsets.BIONumOffset,
-			}
-			if err := ao.objs.SslSymaddrs.Put(tgid, bpfOffsets); err != nil {
-				ao.Logger.Warnf("SSL symaddrs: failed to write ssl_symaddrs[%d]: %v", tgid, err)
-			} else {
-				ao.Logger.Debugf("SSL symaddrs: populated ssl_symaddrs[%d] rbio=0x%x num=0x%x for %s",
-					tgid, offsets.SSLRBIOOffset, offsets.BIONumOffset, offsetPath)
-			}
-		}
-	}
+	// One lazily-parsed symbol table shared by every probe pair below.
+	syms := ssl.NewSymbolTable(m.LibSSLPath)
 
-	// clean entry/return pattern with FD resolution
-	// via syscalltracepoints + address via tcp kprobes.
-	links = append(links, ao.attachSSLProbePair(ex, m.LibSSLPath,
+	links = append(links, ao.attachSSLProbePair(ex, syms,
 		"SSL_write", ao.objs.KsSslWrite, ao.objs.KsSslRetWrite, resolveAddr)...)
-	links = append(links, ao.attachSSLProbePair(ex, m.LibSSLPath,
+	links = append(links, ao.attachSSLProbePair(ex, syms,
 		"SSL_read", ao.objs.KsSslRead, ao.objs.KsSslRetRead, resolveAddr)...)
-	links = append(links, ao.attachSSLProbePair(ex, m.LibSSLPath,
+	links = append(links, ao.attachSSLProbePair(ex, syms,
 		"SSL_write_ex", ao.objs.KsSslWriteEx, ao.objs.KsSslRetWriteEx, resolveAddr)...)
-	links = append(links, ao.attachSSLProbePair(ex, m.LibSSLPath,
+	links = append(links, ao.attachSSLProbePair(ex, syms,
 		"SSL_read_ex", ao.objs.KsSslReadEx, ao.objs.KsSslRetReadEx, resolveAddr)...)
 
 	// SSL_pending — proactive context capture for double-read pattern.
-	if l, err := attachUprobeWithFallback(ex, "SSL_pending", ao.objs.KsSslPending, 0); err == nil {
-		links = append(links, l)
-	} else if isStaticSSL {
-		if addr, ok := ssl.ELFSymbolAddress(m.LibSSLPath, "SSL_pending"); ok {
-			if l, err := ex.Uprobe("", ao.objs.KsSslPending, &link.UprobeOptions{Address: addr}); err == nil {
-				links = append(links, l)
+	// SSL_do_handshake — binds SSL* -> FD on read(ServerHello/ClientHello) before first SSL_write.
+	// SSL_free — removes SSL* -> FD binding immediately on free to prevent heap-reuse collision.
+	singleProbes := []struct {
+		sym  string
+		prog *ebpf.Program
+	}{
+		{"SSL_pending", ao.objs.KsSslPending},
+		{"SSL_do_handshake", ao.objs.KsSslDoHandshake},
+		{"SSL_free", ao.objs.KsSslFree},
+	}
+	for _, sp := range singleProbes {
+		if sp.prog == nil {
+			continue
+		}
+		if l, err := attachUprobeWithFallback(ex, sp.sym, sp.prog, 0); err == nil {
+			links = append(links, l)
+		} else if isStaticSSL {
+			if addr, ok := syms.Address(sp.sym); ok {
+				if l, err := ex.Uprobe("", sp.prog, &link.UprobeOptions{Address: addr}); err == nil {
+					links = append(links, l)
+				}
 			}
 		}
 	}
@@ -1457,7 +1461,7 @@ func (ao *APIObserver) attachSSLProbesForMatch(m ssl.SSLLibMatch) []link.Link {
 // symbols by name.
 // Returns attached links (0-2). Failures are logged but not fatal.
 func (ao *APIObserver) attachSSLProbePair(
-	ex *link.Executable, libPath, sym string,
+	ex *link.Executable, syms *ssl.SymbolTable, sym string,
 	entryProg, retProg *ebpf.Program,
 	resolveAddr bool,
 ) []link.Link {
@@ -1467,17 +1471,16 @@ func (ao *APIObserver) attachSSLProbePair(
 		if l, err := attachUprobeWithFallback(ex, sym, entryProg, 0); err == nil {
 			links = append(links, l)
 		} else if resolveAddr {
-			// Try address-based attachment for static symbols
-			if addr, ok := ssl.ELFSymbolAddress(libPath, sym); ok {
+			if addr, ok := syms.Address(sym); ok {
 				if l, err := ex.Uprobe("", entryProg, &link.UprobeOptions{Address: addr}); err == nil {
 					links = append(links, l)
-					ao.Logger.Debugf("SSL: uprobe/%s on %s via address 0x%x", sym, libPath, addr)
+					ao.Logger.Debugf("SSL: uprobe/%s on %s via address 0x%x", sym, syms.Path(), addr)
 				} else {
-					ao.Logger.Debugf("SSL: uprobe/%s on %s via address 0x%x failed: %v", sym, libPath, addr, err)
+					ao.Logger.Debugf("SSL: uprobe/%s on %s via address 0x%x failed: %v", sym, syms.Path(), addr, err)
 				}
 			}
 		} else {
-			ao.Logger.Debugf("SSL: uprobe/%s on %s: %v", sym, libPath, err)
+			ao.Logger.Debugf("SSL: uprobe/%s on %s: %v", sym, syms.Path(), err)
 		}
 	}
 	if retProg != nil {
@@ -1485,17 +1488,16 @@ func (ao *APIObserver) attachSSLProbePair(
 		if err == nil {
 			links = append(links, l)
 		} else if resolveAddr {
-			// Try address-based uretprobe for static symbols
-			if addr, ok := ssl.ELFSymbolAddress(libPath, sym); ok {
+			if addr, ok := syms.Address(sym); ok {
 				if l, err := ex.Uretprobe("", retProg, &link.UprobeOptions{Address: addr}); err == nil {
 					links = append(links, l)
-					ao.Logger.Debugf("SSL: uretprobe/%s on %s via address 0x%x", sym, libPath, addr)
+					ao.Logger.Debugf("SSL: uretprobe/%s on %s via address 0x%x", sym, syms.Path(), addr)
 				} else {
-					ao.Logger.Debugf("SSL: uretprobe/%s on %s via address 0x%x failed: %v", sym, libPath, addr, err)
+					ao.Logger.Debugf("SSL: uretprobe/%s on %s via address 0x%x failed: %v", sym, syms.Path(), addr, err)
 				}
 			}
 		} else {
-			ao.Logger.Debugf("SSL: uretprobe/%s on %s: %v", sym, libPath, err)
+			ao.Logger.Debugf("SSL: uretprobe/%s on %s: %v", sym, syms.Path(), err)
 		}
 	}
 
@@ -1511,14 +1513,10 @@ func (ao *APIObserver) getFileInode(path string) uint64 {
 	return stat.Ino
 }
 
-// attachGoHTTP2Uprobes, attachGRPCCUprobes, and scanAndAttachGRPCC were
-// removed. Their logic is now handled by goHTTP2ScannerFunc and
-// grpcCScannerFunc via the unified UnifiedProcWalker.
-
 // attachGoTlsRetProbes attaches uprobe-at-ret probes for Go crypto/tls.
 // For each ret instruction offset found by go_tls_offsets.go, a regular
-// uprobe is placed using the _ex BPF programs. This avoids the uretprobe
-// crash that occurs when Go relocates a goroutine's stack.
+// uprobe is placed using the _ex BPF programs. Links are tracked per binary
+// inode so onPIDGone cleans them up when the last matching process exits.
 func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.GoUProbeTarget) int {
 	offsets := target.GoTlsOffsets
 	if offsets == nil {
@@ -1535,7 +1533,7 @@ func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.
 				ao.Logger.Warnf("Go TLS write_ex at 0x%x on %s: %v", exitOff, target.BinaryPath, err)
 				continue
 			}
-			ao.appendLink(l)
+			ao.appendLinkForInode(target.Inode, l)
 			probeCount++
 		}
 		ao.Logger.Debugf("Go TLS write_ex: %d ret probes attached", probeCount)
@@ -1550,7 +1548,7 @@ func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.
 				ao.Logger.Warnf("Go TLS read_ex at 0x%x on %s: %v", exitOff, target.BinaryPath, err)
 				continue
 			}
-			ao.appendLink(l)
+			ao.appendLinkForInode(target.Inode, l)
 			readCount++
 		}
 		ao.Logger.Debugf("Go TLS read_ex: %d ret probes attached", readCount)
@@ -1559,208 +1557,14 @@ func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.
 	return probeCount + readCount
 }
 
-// drainTlsChunks reads the TLS chunk perf buffer.
-// Each chunk contains decrypted plaintext data + source/dest addresses.
-// Chunks are parsed into DataEvents and fed into the correlator pipeline.
-// drainTlsChunks — REMOVED.
-// TLS chunk processing is now handled by TlsPoller, which is initialized
-// in NewAPIObserver and delivers TlsChunkEvents directly to the Dissector.
-
-// drainGRPCCEvents reads the gRPC-C ring buffer and processes path events.
-func (ao *APIObserver) drainGRPCCEvents() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
-
-	if ao.grpccEvents == nil {
-		return
-	}
-
-	// Ring buffer reader goroutine — tracked in ao.wg.
-	ao.wg.Add(1)
-	go func() {
-		defer ao.wg.Done()
-		var rec ringbuf.Record
-		for {
-			if err := ao.grpccEvents.ReadInto(&rec); err != nil {
-				if errors.Is(err, ringbuf.ErrClosed) {
-					return
-				}
-				continue
-			}
-			// Copy raw sample — ReadInto reuses buffer.
-			raw := make([]byte, len(rec.RawSample))
-			copy(raw, rec.RawSample)
-			select {
-			case ao.grpccChannel <- raw:
-			case <-ao.ctx.Done():
-				return
-			}
-		}
-	}()
-
-	// Outer processing loop — tracked in wg; exits on ctx.Done().
-	for {
-		select {
-		case <-ao.ctx.Done():
-			return
-		case raw := <-ao.grpccChannel:
-			ao.processGRPCCEvent(raw)
-		}
-	}
-}
-
-// drainGoH2TransportEvents reads transport-level header events from the
-// operateHeaders uprobes and injects them into the correlator staging map.
-// These events carry post-HPACK decoded headers and arrive BEFORE the
-// matching kprobe syscall event, allowing AddHTTP2Request to merge them.
-func (ao *APIObserver) drainGoH2TransportEvents() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
-
-	if ao.goH2TransportEvents == nil {
-		return
-	}
-
-	ao.Logger.Print("Starting Go HTTP/2 transport events reader")
-
-	// Ring buffer reader goroutine — tracked in ao.wg.
-	ao.wg.Add(1)
-	go func() {
-		defer ao.wg.Done()
-		var rec ringbuf.Record
-		for {
-			if err := ao.goH2TransportEvents.ReadInto(&rec); err != nil {
-				if errors.Is(err, ringbuf.ErrClosed) {
-					return
-				}
-				ao.Logger.Warnf("Go H2 transport ringbuf read error: %v", err)
-				continue
-			}
-			ev, err := events.ParseGoH2TransportEvent(rec.RawSample)
-			if err != nil {
-				ao.Logger.Debugf("ParseGoH2TransportEvent error: %v", err)
-				continue
-			}
-			select {
-			case ao.goH2TransportChannel <- ev:
-			case <-ao.ctx.Done():
-				return
-			default:
-				ao.Logger.Debug("Dropping Go H2 transport event due to load")
-			}
-		}
-	}()
-
-	for {
-		select {
-		case <-ao.ctx.Done():
-			return
-		case ev := <-ao.goH2TransportChannel:
-			ao.Logger.Debugf("Go H2 transport headers: pid=%d stream=%d method=%q path=%q (correlator removed)",
-				ev.PID, ev.StreamID, ev.Headers()[":method"], ev.Headers()[":path"])
-		}
-	}
-}
-
-// drainGoH2SingleHeaderEvents reads per-field header events emitted by
-// hpack.WriteField and loopyWriter.writeHeader probes, and accumulates
-// them into the correlator's transport header staging map.
-func (ao *APIObserver) drainGoH2SingleHeaderEvents() {
-	ao.wg.Add(1)
-	defer ao.wg.Done()
-
-	if ao.goH2SingleHeaderEvents == nil {
-		return
-	}
-
-	ao.Logger.Debug("Starting Go HTTP/2 single-header events reader")
-
-	// Ring buffer reader goroutine — tracked in ao.wg.
-	ao.wg.Add(1)
-	go func() {
-		defer ao.wg.Done()
-		var rec ringbuf.Record
-		for {
-			if err := ao.goH2SingleHeaderEvents.ReadInto(&rec); err != nil {
-				if errors.Is(err, ringbuf.ErrClosed) {
-					return
-				}
-				ao.Logger.Warnf("Go H2 single-header ringbuf read error: %v", err)
-				continue
-			}
-			ev, err := events.ParseGoH2SingleHeaderEvent(rec.RawSample)
-			if err != nil {
-				ao.Logger.Debugf("ParseGoH2SingleHeaderEvent error: %v", err)
-				continue
-			}
-			select {
-			case ao.goH2SingleHeaderChannel <- ev:
-			case <-ao.ctx.Done():
-				return
-			default:
-				ao.Logger.Debug("Dropping Go H2 single-header event due to load")
-			}
-		}
-	}()
-
-	for {
-		select {
-		case <-ao.ctx.Done():
-			return
-		case ev := <-ao.goH2SingleHeaderChannel:
-			name := ev.HeaderName()
-			value := ev.HeaderValue()
-			if name == "" {
-				continue
-			}
-			ao.Logger.Debugf("Go H2 single-header: pid=%d stream_id=%d %s=%s (correlator removed)",
-				ev.PID, ev.StreamID, name, value)
-		}
-	}
-}
-
-// processGRPCCEvent decodes one ring-buffer sample and injects the
-// captured gRPC-C method path into the correlator.
-func (ao *APIObserver) processGRPCCEvent(raw []byte) {
-	ev, err := events.ParseGRPCCHeaderEvent(raw)
-	if err != nil {
-		ao.Logger.Debugf("ParseGRPCCHeaderEvent error: %v", err)
-		return
-	}
-	path := ev.PathString()
-	if path == "" {
-		ao.Logger.Debugf("gRPC-C uprobe: ignoring event with empty method pid=%d", ev.PID)
-		return
-	}
-	ao.Logger.Debugf("gRPC-C uprobe: method path=%s pid=%d fd=%d stream_id=%d (correlator removed)",
-		path, ev.PID, ev.FD, ev.StreamID)
-}
-
-// populateGoBPFMaps writes the offset table and Go TLS FD offsets into the
-// BPF maps for a given target binary.
-//
-// Two maps are written:
-//  1. go_offsets_map[inode] — gRPC/HTTP2 struct field offsets used by
-//     the header uprobes.
-//  2. ks_go_tls_fd_offsets[tgid] — per-process Go TLS conn layout offsets
-//     used by go_tls_get_fd() to extract the socket FD from *tls.Conn.
-//     The standard Go stdlib values are used as defaults (correct for all
-//     Go >= 1.17); future DWARF-derived values can be placed here.
+// populateGoBPFMaps writes the Go TLS FD offsets and tracked-TGID entry into
+// BPF maps for a given target process.
 func (ao *APIObserver) populateGoBPFMaps(target goprobe.GoUProbeTarget) {
 	if target.Inode == 0 {
 		ao.Logger.Warnf("populateGoBPFMaps: no inode for %s, skipping", target.BinaryPath)
 		return
 	}
 
-	ao.Logger.Debugf("populateGoBPFMaps: pushing offset table for inode %d (binary %s)",
-		target.Inode, target.BinaryPath)
-
-	// Map 1: gRPC/HTTP2 offset table (keyed by binary inode).
-	if err := ao.objs.GoOffsetsMap.Put(target.Inode, target.OffsetTable); err != nil {
-		ao.Logger.Warnf("Failed to update go_offsets_map for inode %d: %v", target.Inode, err)
-	}
-
-	// Map 2: Go TLS FD offsets (keyed by TGID = pid).
 	// BPF struct ks_go_tls_symaddrs { u64 conn_data_offset; u64 netfd_sysfd_offset; }
 	// Standard Go stdlib layout (all Go >= 1.17):
 	//   tls.Conn.conn data pointer: offset 8 (iface second word)
@@ -1774,6 +1578,7 @@ func (ao *APIObserver) populateGoBPFMaps(target goprobe.GoUProbeTarget) {
 		NetfdSysFdOffset: 16, // netFD.pfd.Sysfd at +0x10
 	}
 	tgid := uint32(target.PID)
+	ao.markTGIDTracked(tgid)
 	if err := ao.objs.KsGoTlsFdOffsets.Put(tgid, tlsOffsets); err != nil {
 		ao.Logger.Warnf("Failed to update ks_go_tls_fd_offsets for TGID %d: %v", tgid, err)
 	} else {
@@ -1781,12 +1586,34 @@ func (ao *APIObserver) populateGoBPFMaps(target goprobe.GoUProbeTarget) {
 	}
 }
 
+// isPortExcluded returns true if either srcPort or dstPort is present in the
+// runtime excluded-ports set.
+func (ao *APIObserver) isPortExcluded(srcPort, dstPort int32) bool {
+	ports := ao.excludedPorts.Load()
+	if ports == nil || len(*ports) == 0 {
+		return false
+	}
+	if srcPort > 0 && srcPort <= 65535 {
+		if _, ok := (*ports)[uint16(srcPort)]; ok {
+			return true
+		}
+	}
+	if dstPort > 0 && dstPort <= 65535 {
+		if _, ok := (*ports)[uint16(dstPort)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // populatePortExclusions writes user-configured excluded ports into the BPF
-// port_exclusion_map. By default no ports are excluded — only ports explicitly
-// passed via the apiExcludedPorts flag/config are filtered.
+// port_exclusion_map and mirrors them into ao.excludedPorts for userspace
+// enforcement on the TLS uprobe path. By default no ports are excluded — only
+// ports explicitly passed via the apiExcludedPorts flag/config are filtered.
 func (ao *APIObserver) populatePortExclusions() {
 	excluded := uint8(1)
 	count := 0
+	portSet := make(map[uint16]struct{})
 
 	if extra := cfg.GlobalCfg.ConfigApiExcludedPorts.Load(); extra != nil {
 		if list, ok := extra.([]string); ok {
@@ -1800,15 +1627,20 @@ func (ao *APIObserver) populatePortExclusions() {
 					ao.Logger.Warnf("Invalid port in apiExcludedPorts: %q", s)
 					continue
 				}
-				if err := ao.objs.PortExclusionMap.Put(uint16(port), excluded); err != nil {
-					ao.Logger.Warnf("Failed to set port_exclusion_map[%d]: %v", port, err)
-				} else {
-					count++
+				p16 := uint16(port)
+				portSet[p16] = struct{}{}
+				if ao.objs.PortExclusionMap != nil {
+					if err := ao.objs.PortExclusionMap.Put(p16, excluded); err != nil {
+						ao.Logger.Warnf("Failed to set port_exclusion_map[%d]: %v", port, err)
+						continue
+					}
 				}
+				count++
 			}
 		}
 	}
 
+	ao.excludedPorts.Store(&portSet)
 	ao.Logger.Printf("Port exclusion map populated: %d ports excluded", count)
 }
 
@@ -2103,25 +1935,15 @@ func (ao *APIObserver) DestroyAPIObserver() error {
 		ao.cgroupCtrl.Close()
 	}
 
-	// 3. Close ring buffer readers — unblocks drain goroutines.
-	for _, rb := range []*ringbuf.Reader{
-		ao.goGRPCEvents,
-		ao.goH2TransportEvents,
-		ao.goH2SingleHeaderEvents,
-		ao.grpccEvents,
-	} {
-		if rb != nil {
-			if err := rb.Close(); err != nil {
-				ao.Logger.Err(err.Error())
-				cleanupErr = errors.Join(cleanupErr, err)
-			}
-		}
+	// 3. Stop dissector (and its TlsStreamAssembler flush/gc loops) and ExecWatcher.
+	if ao.dissect != nil {
+		ao.dissect.Close()
+	}
+	if ao.execWatcher != nil {
+		_ = ao.execWatcher.Stop()
 	}
 
-	// Since KubeArmor relies on DaemonSet restarts for API Observability toggling,
-	// we do not need to manually close every BPF link (the Linux kernel will
-	// automatically detach eBPF programs when the process exits). We DO need to
-	// wait for all ao.wg goroutines to drain so that they stop accessing feeder
+	// Wait for all ao.wg goroutines to drain so that they stop accessing feeder
 	// state before DestroyFeeder is called by the caller.
 	ao.wg.Wait()
 

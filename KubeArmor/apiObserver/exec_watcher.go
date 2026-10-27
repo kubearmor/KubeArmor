@@ -4,7 +4,7 @@
 // exec_watcher.go — Exec-triggered SSL uprobe attachment.
 //
 // ExecWatcher reads ka_found_pid_events from the BPF perf ring (produced by
-// ka_sched_process_fork + ka_kretprobe_sys_execve in exec_trace.h). For each
+// ka_kretprobe_sys_execve in exec_trace.h). For each
 // event it immediately calls sslScannerFunc for the newly exec'd process —
 // the same function the UnifiedProcWalker uses on its 20s ticks.
 //
@@ -20,13 +20,21 @@ package apiobserver
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
 
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/ssl"
 	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
 )
+
+// ExecScanFunc scans a newly exec'd PID for SSL libraries.
+// Returns done=true when no further retries are needed (either not a container,
+// process exited, or SSL libraries were already discovered and attached).
+type ExecScanFunc func(snap ProcSnapshot) (done bool, err error)
 
 // kaFoundPid mirrors BPF struct ka_found_pid (exec_trace.h).
 // Field layout must match the C struct exactly.
@@ -38,22 +46,21 @@ type kaFoundPid struct {
 	_        uint32 // __pad — not used in Go
 }
 
-// ExecWatcher reads BPF exec events and calls sslScannerFunc immediately
-// when a new process exec's. A bounded worker pool (numWorkers goroutines)
-// processes events so a fork-bomb cannot spawn unbounded goroutines.
+// ExecWatcher reads BPF exec events and scans newly exec'd processes for SSL
+// libraries. A bounded worker pool processes events so a fork-bomb cannot
+// spawn unbounded goroutines.
 type ExecWatcher struct {
 	perfReader  *perf.Reader
-	scannerFunc ScannerFunc // ao.sslScannerFunc
+	scannerFunc ExecScanFunc
 	logger      *fd.Feeder
 	jobs        chan uint32 // bounded job queue (capacity 256)
 	wg          sync.WaitGroup
 }
 
 // NewExecWatcher creates an ExecWatcher backed by the ka_found_pid_events BPF map.
-// scannerFunc should be ao.sslScannerFunc — the same callback used by the proc walker.
 func NewExecWatcher(
 	perfMap *ebpf.Map,
-	scannerFunc ScannerFunc,
+	scannerFunc ExecScanFunc,
 	logger *fd.Feeder,
 ) (*ExecWatcher, error) {
 	pr, err := perf.NewReader(perfMap, 256*1024) // 256 KB per-CPU ring
@@ -76,7 +83,6 @@ func (w *ExecWatcher) Stop() error {
 // Start reads exec events from the BPF perf ring until ctx is cancelled or
 // the reader is closed. Uses a bounded worker pool to prevent unbounded
 // goroutine creation during container restart storms.
-// Run as a goroutine: go w.Start(ctx)
 func (w *ExecWatcher) Start(ctx context.Context) {
 	// Close the perf reader when context is cancelled to unblock Read().
 	go func() {
@@ -100,8 +106,11 @@ func (w *ExecWatcher) Start(ctx context.Context) {
 	for {
 		rec, err := w.perfReader.Read()
 		if err != nil {
-			// perf.ErrClosed is the normal shutdown path.
-			break
+			if errors.Is(err, perf.ErrClosed) || ctx.Err() != nil {
+				break
+			}
+			w.logger.Warnf("[ExecWatcher] perf read error (retrying): %v", err)
+			continue
 		}
 		if len(rec.RawSample) < 12 {
 			continue
@@ -126,18 +135,39 @@ func (w *ExecWatcher) Start(ctx context.Context) {
 	w.wg.Wait()
 }
 
-// handleExec calls sslScannerFunc for the newly exec'd PID — identical to what
-// the UnifiedProcWalker does, just triggered immediately instead of after up to 20s.
-func (w *ExecWatcher) handleExec(ctx context.Context, pid uint32) {
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
+// execRetryBackoffs are the short delays used after kretprobe/sys_execve fires.
+// sys_execve returns before ld.so has finished mapping shared libraries (like
+// libssl.so), so a single immediate /proc/<pid>/maps scan often misses them.
+var execRetryBackoffs = []time.Duration{
+	2 * time.Millisecond,
+	10 * time.Millisecond,
+	50 * time.Millisecond,
+}
 
-	// Build a minimal ProcSnapshot — sslScannerFunc only uses snap.PID.
+// handleExec scans the newly exec'd PID, retrying briefly for container
+// processes while ld.so finishes mapping shared libraries.
+func (w *ExecWatcher) handleExec(ctx context.Context, pid uint32) {
 	snap := ProcSnapshot{PID: pid}
-	if err := w.scannerFunc(snap); err != nil {
-		w.logger.Warnf("[ExecWatcher] pid=%d: sslScannerFunc error: %v", pid, err)
+
+	for attempt := 0; attempt <= len(execRetryBackoffs); attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		done, err := w.scannerFunc(snap)
+		if err != nil {
+			w.logger.Debugf("[ExecWatcher] scan error for PID %d: %v", pid, err)
+			return
+		}
+		if done || attempt == len(execRetryBackoffs) || !ssl.PidExists(int(pid)) {
+			return
+		}
+
+		timer := time.NewTimer(execRetryBackoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }

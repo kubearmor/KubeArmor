@@ -2,17 +2,8 @@
 // Copyright 2026 Authors of KubeArmor
 
 // Package feeder: apiObserverService.go implements the gRPC streaming
-// service for API observability events.  It mirrors logServer.go's pattern
-// (replacing pb.Log with pb.APIEvent) and is owned by the Feeder, not by
-// the APIObserver.
-//
-// Data flow (Pixie sockettraceconnector.cc → data table export):
-//
-//	APIObserver.processMessage()
-//	  → feeder.PushAPIEvent(pb.APIEvent)           [handoff point]
-//	    → APIObserverService.PublishEvent()         [fan-out]
-//	      → subscriber.ch (buffered)
-//	        → stream.Send()                         [gRPC to client]
+// service for API observability events.
+
 package feeder
 
 import (
@@ -21,20 +12,184 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
 	"github.com/google/uuid"
+	pb "github.com/kubearmor/api-events-proto/golang"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	kl "github.com/kubearmor/KubeArmor/KubeArmor/common"
 	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 )
 
 // ═══════════════════════════════════════════════════════════════════════════
-// APIObserverService — gRPC service + internal event bus
+// APIObserverService — gRPC service + internal event bus + bounded metrics
 // ═══════════════════════════════════════════════════════════════════════════
+
+const (
+	dropLogInterval     = 10 * time.Second
+	maxTrackedEndpoints = 1024
+	latencySampleCap    = 256
+	topEndpointsLimit   = 20
+)
+
+type endpointStats struct {
+	method      string
+	path        string
+	count       uint64
+	latencySum  uint64
+	samples     [latencySampleCap]uint32
+	sampleCount int
+	sampleIdx   int
+}
+
+func (e *endpointStats) record(latencyMs uint32) {
+	e.count++
+	e.latencySum += uint64(latencyMs)
+	e.samples[e.sampleIdx] = latencyMs
+	e.sampleIdx = (e.sampleIdx + 1) % latencySampleCap
+	if e.sampleCount < latencySampleCap {
+		e.sampleCount++
+	}
+}
+
+func (e *endpointStats) avgP95P99() (avg, p95, p99 float64) {
+	if e.count == 0 {
+		return 0, 0, 0
+	}
+	avg = float64(e.latencySum) / float64(e.count)
+	if e.sampleCount == 0 {
+		return avg, 0, 0
+	}
+	cp := make([]uint32, e.sampleCount)
+	copy(cp, e.samples[:e.sampleCount])
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	p95Idx := int(float64(len(cp)-1) * 0.95)
+	p99Idx := int(float64(len(cp)-1) * 0.99)
+	return avg, float64(cp[p95Idx]), float64(cp[p99Idx])
+}
+
+type apiMetricsAggregator struct {
+	mu               sync.Mutex
+	totalEvents      uint64
+	errorEvents      uint64
+	eventsByProtocol map[string]uint64
+	eventsByStatus   map[string]uint64
+	endpoints        map[string]*endpointStats
+}
+
+func newAPIMetricsAggregator() *apiMetricsAggregator {
+	return &apiMetricsAggregator{
+		eventsByProtocol: make(map[string]uint64),
+		eventsByStatus:   make(map[string]uint64),
+		endpoints:        make(map[string]*endpointStats),
+	}
+}
+
+func (m *apiMetricsAggregator) record(event *pb.APIEvent) {
+	if event == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.totalEvents++
+	if event.Protocol != "" {
+		m.eventsByProtocol[event.Protocol]++
+	}
+
+	if res := event.GetResponse(); res != nil && res.StatusCode > 0 {
+		statusKey := fmt.Sprintf("%dxx", res.StatusCode/100)
+		m.eventsByStatus[statusKey]++
+		if res.StatusCode >= 400 || res.GrpcStatusCode != 0 {
+			m.errorEvents++
+		}
+	} else if dnsResp := event.GetDnsResponse(); dnsResp != nil {
+		statusKey := dnsResp.RcodeName
+		if statusKey == "" {
+			statusKey = fmt.Sprintf("rcode_%d", dnsResp.Rcode)
+		}
+		m.eventsByStatus[statusKey]++
+		if dnsResp.Rcode != 0 {
+			m.errorEvents++
+		}
+	}
+
+	var method, path string
+	if req := event.GetRequest(); req != nil {
+		method = req.Method
+		path = req.Path
+	} else if dnsReq := event.GetDnsRequest(); dnsReq != nil {
+		method = dnsReq.QueryType
+		path = dnsReq.QueryName
+	}
+	if method != "" || path != "" {
+		key := method + " " + path
+		es, ok := m.endpoints[key]
+		if !ok && len(m.endpoints) < maxTrackedEndpoints {
+			es = &endpointStats{method: method, path: path}
+			m.endpoints[key] = es
+		}
+		if es != nil {
+			es.record(event.LatencyMs)
+		}
+	}
+}
+
+func (m *apiMetricsAggregator) snapshot() *pb.APIObserverMetrics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	byProto := make(map[string]uint64, len(m.eventsByProtocol))
+	for k, v := range m.eventsByProtocol {
+		byProto[k] = v
+	}
+	byStatus := make(map[string]uint64, len(m.eventsByStatus))
+	for k, v := range m.eventsByStatus {
+		byStatus[k] = v
+	}
+
+	allEndpoints := make([]*pb.EndpointMetric, 0, len(m.endpoints))
+	avgByEndpoint := make(map[string]float64, len(m.endpoints))
+	for key, es := range m.endpoints {
+		avg, p95, p99 := es.avgP95P99()
+		avgByEndpoint[key] = avg
+		allEndpoints = append(allEndpoints, &pb.EndpointMetric{
+			Method:       es.method,
+			Path:         es.path,
+			RequestCount: es.count,
+			AvgLatencyMs: avg,
+			P95LatencyMs: p95,
+			P99LatencyMs: p99,
+		})
+	}
+	sort.Slice(allEndpoints, func(i, j int) bool {
+		if allEndpoints[i].RequestCount != allEndpoints[j].RequestCount {
+			return allEndpoints[i].RequestCount > allEndpoints[j].RequestCount
+		}
+		return allEndpoints[i].Path < allEndpoints[j].Path
+	})
+	if len(allEndpoints) > topEndpointsLimit {
+		allEndpoints = allEndpoints[:topEndpointsLimit]
+	}
+
+	var errRate float64
+	if m.totalEvents > 0 {
+		errRate = float64(m.errorEvents) / float64(m.totalEvents)
+	}
+
+	return &pb.APIObserverMetrics{
+		Timestamp:            time.Now().UTC().Format(time.RFC3339),
+		TotalEvents:          m.totalEvents,
+		EventsByProtocol:     byProto,
+		EventsByStatus:       byStatus,
+		TopEndpoints:         allEndpoints,
+		AvgLatencyByEndpoint: avgByEndpoint,
+		ErrorRate:            errRate,
+	}
+}
 
 type APIObserverService struct {
 	pb.UnimplementedAPIObserverServiceServer
@@ -42,46 +197,65 @@ type APIObserverService struct {
 	subscribers   map[string]*apiEventSubscriber
 	subscribersMu sync.RWMutex
 
-	metrics metricsAggregator
-	running bool
+	metrics *apiMetricsAggregator
+
+	// running is a pointer to the feeder's atomic Running flag so that
+	// GetAPIEvents sees the live value set by DestroyFeeder.
+	running *atomic.Bool
+
+	// enabled tracks whether the API Observer subsystem is enabled.
+	// When false, GetAPIEvents and GetAPIMetrics return Unavailable immediately
+	// instead of hanging forever.
+	enabled atomic.Bool
 }
 
 type apiEventSubscriber struct {
-	id     string
-	filter *pb.APIEventFilter
-	ch     chan *pb.APIEvent
-	ctx    context.Context
-	cancel context.CancelFunc
+	id          string
+	filter      *pb.APIEventFilter
+	ch          chan *pb.APIEvent
+	ctx         context.Context
+	cancel      context.CancelFunc
+	dropped     atomic.Uint64
+	lastDropLog atomic.Int64 // unix nanos of last drop warning
 }
 
-type metricsAggregator struct {
-	mu                sync.RWMutex
-	totalEvents       uint64
-	eventsByProtocol  map[string]uint64
-	eventsByStatus    map[string]uint64
-	endpointCounts    map[string]uint64
-	endpointLatencies map[string][]int64
-}
-
-func NewAPIObserverService(running bool) *APIObserverService {
-	return &APIObserverService{
+func NewAPIObserverService(running *atomic.Bool) *APIObserverService {
+	svc := &APIObserverService{
 		subscribers: make(map[string]*apiEventSubscriber),
-		metrics: metricsAggregator{
-			eventsByProtocol:  make(map[string]uint64),
-			eventsByStatus:    make(map[string]uint64),
-			endpointCounts:    make(map[string]uint64),
-			endpointLatencies: make(map[string][]int64),
-		},
-		running: running,
+		metrics:     newAPIMetricsAggregator(),
+		running:     running,
 	}
+	svc.enabled.Store(true)
+	return svc
+}
+
+// SetEnabled sets whether the API Observer subsystem is active.
+func (s *APIObserverService) SetEnabled(enabled bool) {
+	s.enabled.Store(enabled)
+}
+
+func (s *APIObserverService) GetAPIMetrics(
+	_ context.Context,
+	_ *pb.MetricsRequest,
+) (*pb.APIObserverMetrics, error) {
+	if !s.running.Load() {
+		return nil, status.Error(codes.Unavailable, "API Observer service is not running")
+	}
+	if !s.enabled.Load() {
+		return nil, status.Error(codes.Unavailable, "API Observer is disabled")
+	}
+	return s.metrics.snapshot(), nil
 }
 
 func (s *APIObserverService) GetAPIEvents(
 	filter *pb.APIEventFilter,
 	stream grpc.ServerStreamingServer[pb.APIEvent],
 ) error {
-	if !s.running {
+	if !s.running.Load() {
 		return status.Error(codes.Unavailable, "API Observer service is not running")
+	}
+	if !s.enabled.Load() {
+		return status.Error(codes.Unavailable, "API Observer is disabled")
 	}
 	sub := s.createSubscriber(filter, stream.Context())
 	defer s.removeSubscriber(sub)
@@ -93,9 +267,6 @@ func (s *APIObserverService) GetAPIEvents(
 		case event, ok := <-sub.ch:
 			if !ok {
 				return nil
-			}
-			if !matchesFilter(event, filter) {
-				continue
 			}
 			if err := stream.Send(event); err != nil {
 				kg.Warnf("Error sending to subscriber %s: %v", sub.id, err)
@@ -109,43 +280,31 @@ func (s *APIObserverService) GetAPIEvents(
 	}
 }
 
-func (s *APIObserverService) GetAPIMetrics(
-	_ context.Context,
-	req *pb.MetricsRequest,
-) (*pb.APIObserverMetrics, error) {
-	if !s.running {
-		return nil, status.Error(codes.Unavailable, "API Observer service is not running")
-	}
-	s.metrics.mu.RLock()
-	defer s.metrics.mu.RUnlock()
-
-	// ✅ Changed: &pb.APIMetrics{} → &pb.APIObserverMetrics{}
-	return &pb.APIObserverMetrics{
-		Timestamp:            fmt.Sprintf("%d", kl.GetCurrentTimeStamp()),
-		TotalEvents:          s.metrics.totalEvents,
-		EventsByProtocol:     cloneMapSU64(s.metrics.eventsByProtocol),
-		EventsByStatus:       cloneMapSU64(s.metrics.eventsByStatus),
-		TopEndpoints:         s.topEndpointsLocked(),
-		AvgLatencyByEndpoint: s.avgLatencyMapLocked(),
-		ErrorRate:            s.errorRateLocked(),
-	}, nil
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Internal API — called by feeder.PushAPIEvent
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (s *APIObserverService) PublishEvent(event *pb.APIEvent) {
-	s.updateMetrics(event)
+	if s.metrics != nil {
+		s.metrics.record(event)
+	}
 
 	s.subscribersMu.RLock()
 	defer s.subscribersMu.RUnlock()
 
 	for _, sub := range s.subscribers {
+		if !matchesFilter(event, sub.filter) {
+			continue
+		}
 		select {
 		case sub.ch <- event:
 		default:
-			kg.Warnf("Subscriber %s channel full, dropping API event", sub.id)
+			totalDropped := sub.dropped.Add(1)
+			now := time.Now().UnixNano()
+			last := sub.lastDropLog.Load()
+			if now-last >= int64(dropLogInterval) && sub.lastDropLog.CompareAndSwap(last, now) {
+				kg.Warnf("Subscriber %s channel full, dropped %d API event(s) so far", sub.id, totalDropped)
+			}
 		}
 	}
 }
@@ -207,7 +366,7 @@ func matchesFilter(event *pb.APIEvent, f *pb.APIEventFilter) bool {
 			return false
 		}
 	}
-	if len(f.Protocols) > 0 && !sliceContains(f.Protocols, event.Protocol) {
+	if len(f.Protocols) > 0 && !protocolListMatches(f.Protocols, event.Protocol) {
 		return false
 	}
 	if len(f.Methods) > 0 {
@@ -244,87 +403,33 @@ func matchesFilter(event *pb.APIEvent, f *pb.APIEventFilter) bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Metrics helpers
-// ═══════════════════════════════════════════════════════════════════════════
-
-func (s *APIObserverService) updateMetrics(event *pb.APIEvent) {
-	s.metrics.mu.Lock()
-	defer s.metrics.mu.Unlock()
-
-	s.metrics.totalEvents++
-	s.metrics.eventsByProtocol[event.Protocol]++
-
-	code := ""
-	if res := event.GetResponse(); res != nil {
-		code = fmt.Sprintf("%d", res.StatusCode)
-	}
-	s.metrics.eventsByStatus[code]++
-
-	method, path := "", ""
-	if req := event.GetRequest(); req != nil {
-		method, path = req.Method, req.Path
-	}
-	endpoint := method + " " + path
-
-	var dur int64
-	if event.LatencyMs > 0 {
-		dur = int64(event.LatencyMs)
-	}
-	s.metrics.endpointCounts[endpoint]++
-	s.metrics.endpointLatencies[endpoint] = append(s.metrics.endpointLatencies[endpoint], dur)
-}
-
-func (s *APIObserverService) topEndpointsLocked() []*pb.EndpointMetric {
-	out := make([]*pb.EndpointMetric, 0, len(s.metrics.endpointCounts))
-	for ep, count := range s.metrics.endpointCounts {
-		lats := s.metrics.endpointLatencies[ep]
-		parts := strings.SplitN(ep, " ", 2)
-		method, path := "", ep
-		if len(parts) == 2 {
-			method, path = parts[0], parts[1]
-		}
-		out = append(out, &pb.EndpointMetric{
-			Method:       method,
-			Path:         path,
-			RequestCount: count,
-			AvgLatencyMs: calcAvg(lats),
-			P95LatencyMs: calcPct(lats, 0.95),
-			P99LatencyMs: calcPct(lats, 0.99),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].RequestCount > out[j].RequestCount
-	})
-	if len(out) > 20 {
-		out = out[:20]
-	}
-	return out
-}
-
-func (s *APIObserverService) avgLatencyMapLocked() map[string]float64 {
-	m := make(map[string]float64, len(s.metrics.endpointLatencies))
-	for ep, lats := range s.metrics.endpointLatencies {
-		m[ep] = calcAvg(lats)
-	}
-	return m
-}
-
-func (s *APIObserverService) errorRateLocked() float64 {
-	if s.metrics.totalEvents == 0 {
-		return 0
-	}
-	var errs uint64
-	for code, n := range s.metrics.eventsByStatus {
-		if strings.HasPrefix(code, "4") || strings.HasPrefix(code, "5") {
-			errs += n
-		}
-	}
-	return float64(errs) / float64(s.metrics.totalEvents) * 100.0
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Pure utility functions
 // ═══════════════════════════════════════════════════════════════════════════
+
+// protocolMatches matches an event protocol (e.g. "HTTP/1.1", "HTTP/2", "gRPC",
+// "DNS/UDP") against a filter string using case-insensitive exact match OR
+// protocol family prefix match (e.g. "HTTP" matches "HTTP/1.0", "HTTP/1.1",
+// "HTTP/2"; "DNS" matches "DNS/UDP", "DNS/TCP").
+func protocolMatches(filterProto, eventProto string) bool {
+	if strings.EqualFold(filterProto, eventProto) {
+		return true
+	}
+	if filterProto == "" {
+		return false
+	}
+	fp := strings.ToUpper(filterProto)
+	ep := strings.ToUpper(eventProto)
+	return strings.HasPrefix(ep, fp+"/")
+}
+
+func protocolListMatches(slice []string, eventProto string) bool {
+	for _, v := range slice {
+		if protocolMatches(v, eventProto) {
+			return true
+		}
+	}
+	return false
+}
 
 func wildcardMatch(value, pattern string) bool {
 	if pattern == "*" {
@@ -350,37 +455,4 @@ func sliceContains(slice []string, s string) bool {
 		}
 	}
 	return false
-}
-
-func cloneMapSU64(m map[string]uint64) map[string]uint64 {
-	out := make(map[string]uint64, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func calcAvg(vals []int64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	var s int64
-	for _, v := range vals {
-		s += v
-	}
-	return float64(s) / float64(len(vals))
-}
-
-func calcPct(vals []int64, pct float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	cp := make([]int64, len(vals))
-	copy(cp, vals)
-	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
-	idx := int(float64(len(cp)) * pct)
-	if idx >= len(cp) {
-		idx = len(cp) - 1
-	}
-	return float64(cp[idx])
 }

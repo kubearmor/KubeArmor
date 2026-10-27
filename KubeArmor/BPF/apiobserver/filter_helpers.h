@@ -22,15 +22,9 @@ static __attribute__((always_inline)) int is_http_traffic(const char *buf,
 }
 
 /*
- * is_health_check — trie-based, zero false positives
- *
- * Paths filtered:
- *   /debug    
- *   /health  
- *   /livez   
- *   /metrics 
- *   /ping   
- *   /readyz
+ * is_health_check — optional BPF trie helper (currently unused; health-probe
+ * filtering runs in userspace filter.Filterer.IsHealthProbe for /healthz,
+ * /readyz, /livez, /health and kube-probe/ / GoogleHC/ User-Agents).
  */
 static __attribute__((always_inline)) int is_health_check(const char *buf, u32 len) {
   if (len < 16) {
@@ -110,17 +104,20 @@ static __attribute__((always_inline)) int is_loopback(__u32 ip) {
 #define NS_FILTER_ALLOWLIST 1
 #define NS_FILTER_BLOCKLIST 2
 
-static __attribute__((always_inline)) int is_ns_filtered(void) {
+static __attribute__((always_inline)) int is_ns_filtered_cgroup(__u64 cgroup_id) {
   __u32 zero = 0;
   __u8 *mode = bpf_map_lookup_elem(&ns_filter_config, &zero);
   if (!mode || *mode == NS_FILTER_DISABLED)
     return 0;
 
-  __u64 cgroup_id = bpf_get_current_cgroup_id();
   __u8 *found = bpf_map_lookup_elem(&ns_cgroup_map, &cgroup_id);
 
   if (*mode == NS_FILTER_ALLOWLIST)
     return found == NULL ? 1 : 0;
 
   return found != NULL ? 1 : 0;
+}
+
+static __attribute__((always_inline)) int is_ns_filtered(void) {
+  return is_ns_filtered_cgroup(bpf_get_current_cgroup_id());
 }

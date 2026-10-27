@@ -23,30 +23,28 @@ flowchart TD
 
 ## Filter Layers
 
-### 1. Loopback Traffic (`IsLoopbackTraffic`)
+### 1. Loopback & Non-Routable Traffic (`IsLoopbackTraffic` / `isNonRoutable`)
 
-Drops traffic where both source and destination are loopback addresses (`127.0.0.0/8`). Also drops unresolved addresses (`0.0.0.0`, empty string) and RFC 1918 private addresses matching `192.168.x.x` (host-internal pod-to-self traffic).
-
-### 2. Non-Routable Addresses (`isNonRoutable`)
-
-Drops traffic involving addresses that are never valid API endpoints:
-- Loopback: `127.0.0.0/8`
+Drops traffic involving non-routable addresses that are never valid API endpoints:
 - Link-local: `169.254.0.0/16`
 - Multicast: `224.0.0.0/4` (224.x – 239.x)
 - Broadcast: `255.255.255.255`
 
-### 3. Health Probe Detection (`IsHealthProbe`)
+Unresolved addresses (`""`, `0.0.0.0`, `::`) and loopback (`127.0.0.0/8`) are passed through by `IsLoopbackTraffic` (plaintext loopback is filtered separately in the packet dissector; TLS loopback is allowed to support `kubectl port-forward`).
+
+### 2. Health Probe Detection (`IsHealthProbe`)
 
 Suppresses Kubernetes liveness, readiness, and startup probes by matching:
 - **URL prefix**: `/healthz`, `/readyz`, `/livez`, `/health`
-- **User-Agent prefix**: `kube-probe/`, `GoogleHC/`
-- **Response body pattern**: `"health":[` (JSON health check responses)
+- **User-Agent substring**: `kube-probe/`, `GoogleHC/` (checked on both `user-agent` and `User-Agent`)
 
-### 4. Request-Level Filtering (`ShouldTraceRequest`)
+Paths such as `/metrics`, `/ping`, `/debug`, and `/healthcheck` are **not** filtered by default.
+
+### 3. Request-Level Filtering (`ShouldTraceRequest`)
 
 Currently pass-all. Planned: configurable path and User-Agent exclusions (e.g., `/metrics`, Prometheus scrape).
 
-### 5. Infrastructure Traffic (`IsInfrastructureTraffic`)
+### 4. Infrastructure Traffic (`IsInfrastructureTraffic`)
 
 Drops known control-plane gRPC services based on `:authority` header and gRPC service name prefixes:
 
@@ -59,8 +57,13 @@ Drops known control-plane gRPC services based on `:authority` header and gRPC se
 | `envoy.service.ext_proc.` | Envoy external processing |
 | `spire-server`, `spire-agent` | SPIRE authority patterns |
 | `agents-operator.agents.svc.` | KubeArmor agents operator |
+| `kubearmor-controller-webhook-service.agents.svc.` | KubeArmor controller webhook |
 
-Additional blocked authorities can be configured via `ConfigApiBlockedAuthorities` in the KubeArmor ConfigMap.
+Additional blocked authorities can be configured via `apiBlockedAuthorities` in the KubeArmor ConfigMap / `KubeArmorConfig`.
+
+### 5. Namespace Filtering (`apiAllowNamespaces` / `apiBlockNamespaces`)
+
+Mutually exclusive allowlist or blocklist enforced both in-kernel (`ns_cgroup_map` for `cgroup_skb` plaintext and TLS uprobes) and in userspace after pod/service namespace enrichment (covering cross-namespace traffic).
 
 ### 6. Deduplication (`DedupCache`)
 
@@ -76,19 +79,19 @@ The `DedupCache` runs a background cleanup goroutine (10-second tick) to evict e
 
 ### 7. Port Exclusion (BPF-Level)
 
-Kernel-side port filtering via `port_exclusion_map` — excluded traffic never reaches userspace. See [configurable-port-filter.md](../docs/configurable-port-filter.md).
+Kernel-side port filtering via `port_exclusion_map` on the `cgroup_skb` plaintext path — excluded traffic never reaches userspace. See [configurable-port-filter.md](../docs/configurable-port-filter.md).
 
 ## Configuration
 
 | Parameter | Source | Default | Description |
 |-----------|--------|---------|-------------|
-| Untracked namespaces | ConfigMap `untrackedNs` | `kube-system, kubearmor, agents` | Namespaces excluded from tracing |
-| Blocked authorities | ConfigMap `apiBlockedAuthorities` | (none) | Additional `:authority` prefixes to filter |
+| Untracked namespaces | ConfigMap `untrackedNs` | `kube-system, kubearmor` | Namespaces untracked by KubeArmor policy enforcement (`ShouldTraceConnection` is not currently wired into API Observer) |
+| Namespace allowlist / blocklist | Flag / `KubeArmorConfig` `apiAllowNamespaces`, `apiBlockNamespaces` | (none) | Mutually exclusive K8s namespace allowlist or blocklist for API Observer |
+| Blocked authorities | ConfigMap / `KubeArmorConfig` `apiBlockedAuthorities` | (none) | Additional `:authority` prefixes to filter |
 | Dedup TTL | Hardcoded | 100ms | Deduplication window |
-| Port exclusions | CLI `--apiObserverExcludedPorts` | K8s infra ports | BPF-level port filter |
+| Port exclusions | ConfigMap / `KubeArmorConfig` `apiExcludedPorts` | (none) | BPF-level plaintext port filter |
 
 ## Limitations
 
-- **No IP-to-namespace resolution**: `ShouldTraceConnection` accepts namespace parameters but the caller currently passes empty strings because IP-to-namespace resolution is not yet implemented. The filter is defined but not active.
-- **Dedup window**: The 100ms window may miss duplicates in high-latency scenarios or catch false positives in high-throughput burst scenarios.
-- **Health probe detection**: Pattern-based; may miss custom health check implementations that don't follow Kubernetes conventions.
+- **Dedup window**: The 100ms window may collapse repeated identical requests on the same keep-alive connection within 100ms.
+- **Health probe detection**: Pattern-based; only `/healthz`, `/readyz`, `/livez`, `/health` and `kube-probe/` / `GoogleHC/` are matched.

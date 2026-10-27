@@ -39,18 +39,16 @@ struct ks_sys_enter_accept4_ctx {
 struct ks_sys_exit_accept4_ctx {
   __u64 __unused_syscall_header;
   __u32 __unused_syscall_nr;
-  __u64 ret;
+  __s64 ret;
 };
 
-SEC("tracepoint/syscalls/sys_enter_accept4")
-void ks_sys_enter_accept4(struct ks_sys_enter_accept4_ctx *ctx) {
+static __always_inline void ks_handle_enter_accept(struct ks_sys_enter_accept4_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
   struct ks_accept_info info = { .addrlen = ctx->addrlen };
   bpf_map_update_elem(&ks_accept_syscall_context, &id, &info, BPF_ANY);
 }
 
-SEC("tracepoint/syscalls/sys_exit_accept4")
-void ks_sys_exit_accept4(struct ks_sys_exit_accept4_ctx *ctx) {
+static __always_inline void ks_handle_exit_accept(struct ks_sys_exit_accept4_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
 
   if (ctx->ret < 0) {
@@ -79,6 +77,30 @@ void ks_sys_exit_accept4(struct ks_sys_exit_accept4_ctx *ctx) {
   ks_cache_socket_fd(fd);
 }
 
+SEC("tracepoint/syscalls/sys_enter_accept4")
+int ks_sys_enter_accept4(struct ks_sys_enter_accept4_ctx *ctx) {
+  ks_handle_enter_accept(ctx);
+  return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_accept4")
+int ks_sys_exit_accept4(struct ks_sys_exit_accept4_ctx *ctx) {
+  ks_handle_exit_accept(ctx);
+  return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_accept")
+int ks_sys_enter_accept(struct ks_sys_enter_accept4_ctx *ctx) {
+  ks_handle_enter_accept(ctx);
+  return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_accept")
+int ks_sys_exit_accept(struct ks_sys_exit_accept4_ctx *ctx) {
+  ks_handle_exit_accept(ctx);
+  return 0;
+}
+
 /* ---- Connect tracepoint context ---- */
 
 struct ks_connect_info {
@@ -104,25 +126,26 @@ struct ks_sys_enter_connect_ctx {
 struct ks_sys_exit_connect_ctx {
   __u64 __unused_syscall_header;
   __u32 __unused_syscall_nr;
-  __u64 ret;
+  __s64 ret;
 };
 
 SEC("tracepoint/syscalls/sys_enter_connect")
-void ks_sys_enter_connect(struct ks_sys_enter_connect_ctx *ctx) {
+int ks_sys_enter_connect(struct ks_sys_enter_connect_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
   struct ks_connect_info info = { .fd = ctx->fd, .addrlen = ctx->addrlen };
   bpf_map_update_elem(&ks_connect_syscall_info, &id, &info, BPF_ANY);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_exit_connect")
-void ks_sys_exit_connect(struct ks_sys_exit_connect_ctx *ctx) {
+int ks_sys_exit_connect(struct ks_sys_exit_connect_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
 
   /* Note: don't check ret != 0 because async connect returns EINPROGRESS. */
   struct ks_connect_info *info_ptr =
       bpf_map_lookup_elem(&ks_connect_syscall_info, &id);
   if (info_ptr == NULL)
-    return;
+    return 0;
 
   struct ks_connect_info info;
   bpf_probe_read(&info, sizeof(struct ks_connect_info), info_ptr);
@@ -138,6 +161,49 @@ void ks_sys_exit_connect(struct ks_sys_exit_connect_ctx *ctx) {
   bpf_map_update_elem(&ks_connection_context, &key, &flags, BPF_ANY);
 
   /* Also cache for memory BIO fallback — covers first SSL operation
-   * on outgoing connections before any read/write fires. */
+   * on outgoing connections before any read/write fires. Clear any stale
+   * read FD on this thread so the upcoming ClientHello handshake does not
+   * inherit a previous connection's read FD. */
+  bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
   ks_cache_socket_fd(fd);
+  return 0;
+}
+
+/* ---- Close tracepoint: clean up (pid, fd) maps on FD close ---- */
+
+struct ks_sys_enter_close_ctx {
+  __u64 __unused_syscall_header;
+  __u32 __unused_syscall_nr;
+  __u64 fd;
+};
+
+SEC("tracepoint/syscalls/sys_enter_close")
+int ks_sys_enter_close(struct ks_sys_enter_close_ctx *ctx) {
+  if (ctx->fd <= 2)
+    return 0;
+  __u64 id = bpf_get_current_pid_tgid();
+  __u32 pid = (__u32)(id >> 32);
+  if (!ks_is_tracked_tgid(pid))
+    return 0;
+
+  __u32 fd = (__u32)ctx->fd;
+  __u64 key = ((__u64)pid << 32) | fd;
+  bpf_map_delete_elem(&ks_connection_context, &key);
+  bpf_map_delete_elem(&ks_openssl_conn_addr, &key);
+  bpf_map_delete_elem(&ks_go_user_kernel_read_context, &key);
+  bpf_map_delete_elem(&ks_go_user_kernel_write_context, &key);
+
+  __u32 *last_pid_fd = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
+  if (last_pid_fd != NULL && *last_pid_fd == fd) {
+    bpf_map_delete_elem(&ks_pid_last_socket_fd, &id);
+  }
+  __u32 *last_read_fd = bpf_map_lookup_elem(&ks_pid_last_read_fd, &id);
+  if (last_read_fd != NULL && *last_read_fd == fd) {
+    bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+  }
+  __u32 *last_tgid_fd = bpf_map_lookup_elem(&ks_tgid_last_socket_fd, &pid);
+  if (last_tgid_fd != NULL && *last_tgid_fd == fd) {
+    bpf_map_delete_elem(&ks_tgid_last_socket_fd, &pid);
+  }
+  return 0;
 }

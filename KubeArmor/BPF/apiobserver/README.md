@@ -366,13 +366,13 @@ Full protocol parsing with header extraction, body reassembly, and stream multip
 
 ## In-Kernel Filtering
 
-Traffic is filtered at three levels before reaching userspace:
+Traffic is filtered in-kernel before reaching userspace at two levels:
 
-1. **Port filter** (`should_trace_port()`) — map-based lookup in `port_exclusion_map`. Default exclusions: `6443`, `2379-2380`, `10250`, `10255-10256`, `9091`, `9099-9100`. Cached per-connection in `connection_filter_cache`.
+1. **Port exclusion** (`ka_is_port_excluded()`) — map-based lookup in `port_exclusion_map` on the `cgroup_skb` plaintext path. Configurable at runtime via `apiExcludedPorts`.
 
-2. **Health-check suppression** (`is_health_check()`) — drops egress HTTP/1 `GET` requests to known health endpoints: `/health*`, `/readyz`, `/livez`, `/metrics`, `/debug*`, `/ping`.
+2. **Namespace allowlist / blocklist** (`is_ns_filtered_cgroup()` / `is_ns_filtered()`) — cgroup-ID lookup in `ns_cgroup_map` controlled by `ns_filter_config` (`apiAllowNamespaces` / `apiBlockNamespaces`), enforced on both the `cgroup_skb` plaintext path and the TLS uprobe path (with userspace post-enrichment enforcement for cross-namespace traffic).
 
-3. **SSL deduplication** — when `conn_info.is_ssl` is set (by SSL uprobes), syscall kprobes skip that connection, preventing duplicate events.
+> **Note:** Health-probe filtering runs in userspace (`filter.Filterer.IsHealthProbe`) for `/healthz`, `/readyz`, `/livez`, `/health` paths and `kube-probe/` / `GoogleHC/` User-Agents. Endpoints such as `/metrics`, `/ping`, `/debug`, and `/healthcheck` are **not** filtered by default.
 
 ---
 

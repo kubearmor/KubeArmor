@@ -137,7 +137,7 @@ Provides multi-layer filtering before events are emitted:
 
 ## Output Format
 
-Events are emitted as `pb.APIEvent` messages using the [SentryFlow](https://github.com/accuknox/SentryFlow) protobuf schema, extended to support DNS events:
+Events are emitted as `pb.APIEvent` messages using the [api-events-proto](https://github.com/kubearmor/api-events-proto) protobuf schema, including support for DNS events:
 
 | Field | Type | Description |
 |-------|------|-------------|

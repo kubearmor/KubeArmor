@@ -39,24 +39,59 @@ ks_get_count_bytes(struct pt_regs *ctx, struct ks_ssl_info *info) {
   return (int)count_bytes;
 }
 
+/* Refresh info->address_info from ks_openssl_conn_addr for (tgid, info->fd).
+ * Clears address_info.family on miss so a stale peer address from an earlier
+ * FD on the same thread can never leak into this chunk. */
+static __always_inline void
+ks_refresh_ssl_addr(struct ks_ssl_info *info, __u32 tgid) {
+  if (info->fd == ks_invalid_fd)
+    return;
+  __u64 fd_key = ((__u64)tgid << 32) | (__u32)info->fd;
+  struct ks_address_info *cached =
+      bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key);
+  if (cached != NULL && cached->family != 0) {
+    info->address_info.family = cached->family;
+    if (cached->family == AF_INET) {
+      info->address_info.saddr4 = cached->saddr4;
+      info->address_info.daddr4 = cached->daddr4;
+    } else if (cached->family == AF_INET6) {
+      __builtin_memcpy(info->address_info.saddr6, cached->saddr6, 16);
+      __builtin_memcpy(info->address_info.daddr6, cached->daddr6, 16);
+    }
+    info->address_info.sport = cached->sport;
+    info->address_info.dport = cached->dport;
+  } else {
+    info->address_info.family = 0;
+  }
+}
+
 /* ---- Entry handler (shared by all SSL_write/read variants) ---- */
 
 static __always_inline void
 ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
-              int num, void *map_fd, uintptr_t count_ptr) {
-  __u64 id = bpf_get_current_pid_tgid();
+              int num, void *map_fd, uintptr_t count_ptr, int is_read) {
+  if (!ka_should_target_cgroup(bpf_get_current_cgroup_id()))
+    return;
 
-  /* Reuse existing info if fresh (for double-read pattern). */
+  __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
+
+  /* Reuse existing info if fresh (for double-read pattern), EXCEPT when this
+   * thread switched to a different SSL* object — resetting prevents any FD or
+   * peer address from bleeding across connections. */
   struct ks_ssl_info info = ks_lookup_ssl_info(ctx, map_fd, id);
+  if (ssl != NULL && info.ssl_ptr != 0 && info.ssl_ptr != (uintptr_t)ssl) {
+    info = ks_new_ssl_info();
+  }
+  info.ssl_ptr = (uintptr_t)ssl;
   info.count_ptr = count_ptr;
   info.buffer = buffer;
+  info.in_flight = 1;
 
   /* Strategy B: extract FD directly from SSL struct via rbio->num walk.
-   * Used for Java/Netty with BoringSSL where the nested syscall uses
-   * sendmsg/recvmsg. The per-TGID offsets are populated by userspace
-   * when a BoringSSL library is discovered in /proc/<pid>/maps. */
-  if (ssl != NULL && info.fd == ks_invalid_fd) {
-    __u32 tgid = id >> 32;
+   * Always run when offsets exist so switching SSL objects or buffered reads
+   * on the same thread refresh info.fd rather than sticking to an old FD. */
+  if (ssl != NULL) {
     struct ssl_symaddrs *addrs = bpf_map_lookup_elem(&ssl_symaddrs, &tgid);
     if (addrs != NULL) {
       void *rbio = NULL;
@@ -67,40 +102,68 @@ ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
         err = bpf_probe_read_user(&fd, sizeof(int),
                                   (void *)((uintptr_t)rbio + addrs->bio_num_offset));
         if (err == 0 && fd > 2) {
+          if (info.fd != (__u32)fd) {
+            info.address_info.family = 0;
+          }
           info.fd = fd;
+          struct ks_ssl_ptr_key skey = {
+              .ssl_ptr = (__u64)(uintptr_t)ssl,
+              .tgid = tgid,
+          };
+          __u32 fd_u32 = (__u32)fd;
+          bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
         }
       }
     }
   }
 
-  /* Pre-populate address from the persistent per-FD cache.
-   *
-   * On keep-alive HTTPS connections, subsequent SSL_read calls after
-   * the first one serve data from OpenSSL's internal TLS record buffer
-   * without calling recv() — so tcp_recvmsg never fires and the address
-   * would stay family=0 causing the chunk to be dropped.
-   *
-   * ks_openssl_conn_addr is written the FIRST time tcp_recvmsg fires for
-   * a given (pid,fd). We seed info.address_info from it here so that all
-   * subsequent SSL calls on the same FD already carry the correct address
-   * before tcp_recvmsg has a chance to fire (or not). */
-  if (info.fd != ks_invalid_fd && info.address_info.family == 0) {
-    __u32 pid = id >> 32;
-    __u64 fd_key = (__u64)pid << 32 | (__u32)info.fd;
-    struct ks_address_info *cached = bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key);
-    if (cached != NULL && cached->family != 0) {
-      /* Copy cached address into the ssl_info so tcp_recvmsg is optional. */
-      info.address_info.family = cached->family;
-      if (cached->family == AF_INET) {
-        info.address_info.saddr4 = cached->saddr4;
-        info.address_info.daddr4 = cached->daddr4;
-      } else if (cached->family == AF_INET6) {
-        __builtin_memcpy(info.address_info.saddr6, cached->saddr6, 16);
-        __builtin_memcpy(info.address_info.daddr6, cached->daddr6, 16);
+  /* Strategy C (memory BIOs: Node.js, Netty): look up the FD previously bound
+   * to this exact SSL* pointer so concurrent connections on the same event-loop
+   * thread never cross-attribute SSL_write/SSL_read to another client's FD. */
+  if (info.fd == ks_invalid_fd && ssl != NULL) {
+    struct ks_ssl_ptr_key skey = {
+        .ssl_ptr = (__u64)(uintptr_t)ssl,
+        .tgid = tgid,
+    };
+    __u32 *mapped_fd = bpf_map_lookup_elem(&ks_ssl_to_fd, &skey);
+    if (mapped_fd != NULL && *mapped_fd > 2) {
+      __u64 fd_key = ((__u64)tgid << 32) | *mapped_fd;
+      /* Verify the bound FD is still open (close() deletes both maps). */
+      if (bpf_map_lookup_elem(&ks_connection_context, &fd_key) != NULL ||
+          bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key) != NULL) {
+        info.fd = *mapped_fd;
+        info.address_info.family = 0;
+      } else {
+        bpf_map_delete_elem(&ks_ssl_to_fd, &skey);
       }
-      info.address_info.sport = cached->sport;
-      info.address_info.dport = cached->dport;
     }
+  }
+
+  /* Strategy D (memory BIO read): on SSL_read, libuv/Node.js calls read(fd)
+   * synchronously on this thread right before SSL_read(ssl). Bind SSL* -> FD
+   * from ks_pid_last_read_fd if unbound, and ALWAYS consume ks_pid_last_read_fd
+   * on every SSL_read/SSL_write so a completed read on one connection can never
+   * leak into a subsequent SSL_do_handshake(ClientHello) on another connection. */
+  if (is_read && info.fd == ks_invalid_fd && ssl != NULL) {
+    __u32 *read_fd = bpf_map_lookup_elem(&ks_pid_last_read_fd, &id);
+    if (read_fd != NULL && *read_fd > 2) {
+      __u32 fd_u32 = *read_fd;
+      info.fd = fd_u32;
+      info.address_info.family = 0;
+      struct ks_ssl_ptr_key skey = {
+          .ssl_ptr = (__u64)(uintptr_t)ssl,
+          .tgid = tgid,
+      };
+      bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
+    }
+  }
+  bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+
+  /* Refresh address from the persistent per-FD cache whenever the FD is known
+   * (clearing stale family on miss) so switching FDs never carries over
+   * another connection's peer address. */
+  if (info.fd != ks_invalid_fd) {
+    ks_refresh_ssl_addr(&info, tgid);
   }
 
   bpf_map_update_elem(map_fd, &id, &info, BPF_ANY);
@@ -111,6 +174,7 @@ ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
 static __always_inline void
 ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
   __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
 
   struct ks_ssl_info *info_ptr = bpf_map_lookup_elem(map_fd, &id);
   if (info_ptr == NULL)
@@ -119,37 +183,60 @@ ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
   struct ks_ssl_info info;
   long err = bpf_probe_read(&info, sizeof(struct ks_ssl_info), info_ptr);
 
-  /* Don't delete map entry — needed for double-read pattern.
-   * LRU eviction handles cleanup. */
+  /* Mark no longer in flight so subsequent non-SSL syscalls on this thread
+   * cannot overwrite info.fd / address_info, while keeping the entry for the
+   * OpenSSL double-read pattern. */
+  info_ptr->in_flight = 0;
 
   if (err != 0)
     return;
 
-  /* Memory BIO fallback chain:
-   * 1. Thread-level cache (same thread did socket I/O before SSL op)
-   * 2. Process-level cache (different thread did socket I/O — Java useTasks=true)
-   * Needed for Node.js, Python asyncio, Java/Netty where SSL_write/SSL_read
-   * use memory BIOs and make zero syscalls. */
-  if (info.fd == ks_invalid_fd) {
-    __u32 *cached = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
-    if (cached && *cached > 2) {
-      info.fd = *cached;
-    } else {
-      /* Fallback 2: process-level cache (tgid only).
-       * Less precise but catches Java useTasks=true where
-       * SSL ops run on task executor, I/O on event loop. */
-      __u32 tgid = id >> 32;
-      __u32 *tgid_cached = bpf_map_lookup_elem(&ks_tgid_last_socket_fd, &tgid);
-      if (tgid_cached && *tgid_cached > 2)
-        info.fd = *tgid_cached;
-      else
-        return;
-    }
-  }
-
   int count_bytes = ks_get_count_bytes(ctx, &info);
   if (count_bytes <= 0)
     return;
+
+  /* Track whether info.fd came from an exact source (rbio->num, in-flight
+   * syscall, ks_ssl_to_fd, or ks_pid_last_read_fd). Only exact FDs may be
+   * persisted into ks_ssl_to_fd; heuristic fallbacks (ks_pid_last_socket_fd /
+   * ks_tgid_last_socket_fd) must NEVER poison ks_ssl_to_fd. */
+  int exact_fd = (info.fd != ks_invalid_fd);
+
+  if (info.fd == ks_invalid_fd) {
+    if (!(flags & TLS_FLAGS_IS_READ_BIT)) {
+      return;
+    }
+    __u32 *read_fd = bpf_map_lookup_elem(&ks_pid_last_read_fd, &id);
+    if (read_fd && *read_fd > 2) {
+      info.fd = *read_fd;
+      bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+      exact_fd = 1;
+    } else {
+      __u32 *cached = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
+      if (cached && *cached > 2) {
+        info.fd = *cached;
+      } else {
+        __u32 *tgid_cached = bpf_map_lookup_elem(&ks_tgid_last_socket_fd, &tgid);
+        if (tgid_cached && *tgid_cached > 2)
+          info.fd = *tgid_cached;
+        else
+          return;
+      }
+    }
+    /* Refresh address_info for the newly resolved FD (clearing any stale value). */
+    ks_refresh_ssl_addr(&info, tgid);
+  } else if (info.address_info.family == 0) {
+    ks_refresh_ssl_addr(&info, tgid);
+  }
+
+  /* Persist SSL* -> FD binding ONLY when resolved from an exact source. */
+  if (exact_fd && info.ssl_ptr != 0 && info.fd != ks_invalid_fd) {
+    struct ks_ssl_ptr_key skey = {
+        .ssl_ptr = (__u64)info.ssl_ptr,
+        .tgid = tgid,
+    };
+    __u32 fd_u32 = info.fd;
+    bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
+  }
 
   ks_output_ssl_chunk(ctx, &info, count_bytes, id, flags);
 }
@@ -157,63 +244,135 @@ ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
 /* ---- SEC entries ---- */
 
 SEC("uprobe/ks_ssl_write")
-void ks_ssl_write(struct pt_regs *ctx) {
+int ks_ssl_write(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, 0);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, 0, 0);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_write")
-void ks_ssl_ret_write(struct pt_regs *ctx) {
+int ks_ssl_ret_write(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_write_context, 0);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_read")
-void ks_ssl_read(struct pt_regs *ctx) {
+int ks_ssl_read(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, 0);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, 0, 1);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_read")
-void ks_ssl_ret_read(struct pt_regs *ctx) {
+int ks_ssl_ret_read(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_read_context, TLS_FLAGS_IS_READ_BIT);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_write_ex")
-void ks_ssl_write_ex(struct pt_regs *ctx) {
+int ks_ssl_write_ex(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t written = PT_REGS_PARM4(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, written);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, written, 0);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_write_ex")
-void ks_ssl_ret_write_ex(struct pt_regs *ctx) {
+int ks_ssl_ret_write_ex(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_write_context, 0);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_read_ex")
-void ks_ssl_read_ex(struct pt_regs *ctx) {
+int ks_ssl_read_ex(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t readbytes = PT_REGS_PARM4(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, readbytes);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, readbytes, 1);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_read_ex")
-void ks_ssl_ret_read_ex(struct pt_regs *ctx) {
+int ks_ssl_ret_read_ex(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_read_context, TLS_FLAGS_IS_READ_BIT);
+  return 0;
 }
 
 /* SSL_pending — proactively captures context for upcoming SSL_read.
  * Important for the double-read pattern. */
 SEC("uprobe/ks_ssl_pending")
-void ks_ssl_pending(struct pt_regs *ctx) {
+int ks_ssl_pending(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
-  ks_ssl_uprobe(ctx, ssl, 0, 0, &ks_openssl_read_context, 0);
+  ks_ssl_uprobe(ctx, ssl, 0, 0, &ks_openssl_read_context, 0, 1);
+  return 0;
+}
+
+/* SSL_do_handshake — binds SSL* -> FD during TLS handshake when libuv/Node.js
+ * synchronously invokes SSL_do_handshake right after read(fd) (ServerHello on
+ * client, ClientHello on server). Ensures ks_ssl_to_fd[ssl] is populated BEFORE
+ * the first client-side SSL_write runs. */
+SEC("uprobe/ks_ssl_do_handshake")
+int ks_ssl_do_handshake(struct pt_regs *ctx) {
+  void *ssl = (void *)PT_REGS_PARM1(ctx);
+  if (ssl == NULL)
+    return 0;
+  if (!ka_should_target_cgroup(bpf_get_current_cgroup_id()))
+    return 0;
+
+  __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
+
+  /* Always consume ks_pid_last_read_fd (whether already bound or not) so it
+   * can never leak into a later handshake on a different SSL* object. */
+  __u32 fd_u32 = 0;
+  __u32 *read_fd = bpf_map_lookup_elem(&ks_pid_last_read_fd, &id);
+  if (read_fd != NULL && *read_fd > 2) {
+    fd_u32 = *read_fd;
+  }
+  bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+
+  struct ks_ssl_ptr_key skey = {
+      .ssl_ptr = (__u64)(uintptr_t)ssl,
+      .tgid = tgid,
+  };
+
+  /* If already bound to a still-open FD, keep the existing binding. */
+  __u32 *existing = bpf_map_lookup_elem(&ks_ssl_to_fd, &skey);
+  if (existing != NULL && *existing > 2) {
+    __u64 fd_key = ((__u64)tgid << 32) | *existing;
+    if (bpf_map_lookup_elem(&ks_connection_context, &fd_key) != NULL ||
+        bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key) != NULL) {
+      return 0;
+    }
+    bpf_map_delete_elem(&ks_ssl_to_fd, &skey);
+  }
+
+  /* Bind ONLY from ks_pid_last_read_fd (never from write/connect). */
+  if (fd_u32 > 2) {
+    bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
+  }
+  return 0;
+}
+
+/* SSL_free — immediately remove SSL* -> FD binding so heap address reuse of
+ * a freed SSL* struct can never inherit a previous connection's FD. */
+SEC("uprobe/ks_ssl_free")
+int ks_ssl_free(struct pt_regs *ctx) {
+  void *ssl = (void *)PT_REGS_PARM1(ctx);
+  if (ssl == NULL)
+    return 0;
+  __u32 tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  struct ks_ssl_ptr_key skey = {
+      .ssl_ptr = (__u64)(uintptr_t)ssl,
+      .tgid = tgid,
+  };
+  bpf_map_delete_elem(&ks_ssl_to_fd, &skey);
+  return 0;
 }

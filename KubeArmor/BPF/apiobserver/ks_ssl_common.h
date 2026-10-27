@@ -14,6 +14,7 @@
 #include "common/macros.h"
 #include "common/maps.h"
 #include "common/structs.h"
+#include "cgroup_target.h"
 #include "filter_helpers.h"
 
 /* =========================================================================
@@ -133,6 +134,18 @@ struct {
   __type(value, __u32);
 } ks_pid_last_socket_fd SEC(".maps");
 
+/* Per-thread last-READ-socket-FD cache.
+ * Updated ONLY on socket read syscalls (recvfrom/recvmsg or read/readv
+ * confirmed by tcp_recvmsg), and consumed immediately by the synchronous
+ * SSL_do_handshake/SSL_read callback that follows read() in libuv/Node.js.
+ * Prevents write()/connect() on other sockets from clobbering SSL*->FD binding. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 8192);
+  __type(key, __u64);
+  __type(value, __u32);
+} ks_pid_last_read_fd SEC(".maps");
+
 /* Per-process last-socket-FD cache (Java/Netty useTasks=true fallback). */
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -140,6 +153,23 @@ struct {
   __type(key, __u32);
   __type(value, __u32);
 } ks_tgid_last_socket_fd SEC(".maps");
+
+/* Per-SSL* pointer to socket FD binding: (tgid, ssl_ptr) → fd.
+ * Prevents concurrent memory-BIO connections (e.g., Node.js event loop
+ * serving multiple clients) from cross-attributing SSL_write/SSL_read to
+ * another client's FD via ks_pid_last_socket_fd. */
+struct ks_ssl_ptr_key {
+  __u64 ssl_ptr;
+  __u32 tgid;
+  __u32 pad;
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, KS_MAX_ENTRIES_LRU_HASH);
+  __type(key, struct ks_ssl_ptr_key);
+  __type(value, __u32);
+} ks_ssl_to_fd SEC(".maps");
 
 
 /* ks_go_tls_symaddrs — per-TGID Go TLS struct layout offsets.
@@ -178,8 +208,29 @@ struct {
   __type(value, struct ks_go_tls_symaddrs);
 } ks_go_tls_fd_offsets SEC(".maps");
 
+/* Per-TGID allowlist populated by userspace when SSL or Go TLS probes are
+ * attached to a process. Gates high-frequency syscall tracepoints and TCP
+ * kprobes so uninstrumented processes pay only a single hash lookup. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 4096);
+  __type(key, __u32);
+  __type(value, __u8);
+} ks_tracked_tgids SEC(".maps");
 
+/* Per-thread pending FD from read/write/readv/writev syscalls on tracked
+ * processes. Promoted to ks_pid_last_socket_fd / ks_tgid_last_socket_fd only
+ * when tcp_sendmsg/tcp_recvmsg confirms the FD is an actual TCP socket. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 8192);
+  __type(key, __u64);
+  __type(value, __u32);
+} ks_pending_socket_fd SEC(".maps");
 
+static __always_inline int ks_is_tracked_tgid(__u32 tgid) {
+  return bpf_map_lookup_elem(&ks_tracked_tgids, &tgid) != NULL;
+}
 
 /* ---- Helpers ---- */
 
@@ -207,10 +258,10 @@ ks_lookup_ssl_info(struct pt_regs *ctx, void *map_fd, __u64 pid_tgid) {
     if (err != 0)
       return ks_new_ssl_info();
 
-    /* Discard stale entries — the FD may have been reused. */
+    /* Discard stale entries completely (including address_info) — the FD may
+     * have been reused for a different peer. */
     if ((bpf_ktime_get_ns() - info.created_at_nano) > SSL_INFO_MAX_TTL_NANO) {
-      info.fd = ks_invalid_fd;
-      info.created_at_nano = bpf_ktime_get_ns();
+      return ks_new_ssl_info();
     }
   }
 
@@ -309,13 +360,19 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
                                                 int count_bytes, __u64 id,
                                                 __u32 flags) {
 
-  // Namespace filter: drop SSL chunks from filtered cgroups.
-  if (is_ns_filtered()) {
+  __u64 cgroup_id = bpf_get_current_cgroup_id();
+
+  // Cgroup targeting & namespace filter: drop SSL chunks from excluded/filtered cgroups.
+  if (!ka_should_target_cgroup(cgroup_id) || is_ns_filtered()) {
     return;
   }
 
-  if (count_bytes > (TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP))
-    return;
+  /* Clamp oversized SSL writes/reads instead of dropping completely so request
+   * lines and headers at the start of the buffer are still captured. */
+  if (count_bytes > (TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP)) {
+    count_bytes = TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP;
+    flags |= TLS_FLAGS_TRUNCATED_BIT;
+  }
 
   struct ks_tls_chunk *chunk;
   int zero = 0;
@@ -329,13 +386,32 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
   /* CRITICAL: populate cgroup_id so the Go side can attribute this chunk
    * to the correct K8s namespace. Without this, all TLS chunks arrive
    * with CgroupID=0, making namespace-based correlation impossible. */
-  chunk->cgroup_id = (__u32)bpf_get_current_cgroup_id();
+  chunk->cgroup_id = (__u32)cgroup_id;
   chunk->pid = id >> 32;
   chunk->tgid = id;
   chunk->len = count_bytes;
   chunk->fd = info->fd;
 
   ks_add_address_to_chunk(ctx, chunk, id, chunk->fd, info);
+
+  /* Drop IPv4 loopback TLS traffic in-kernel (consistent with plaintext path). */
+  if (chunk->address_info.family == AF_INET &&
+      (is_loopback(chunk->address_info.saddr4) ||
+       is_loopback(chunk->address_info.daddr4))) {
+    return;
+  }
+
+  /* Enforce port_exclusion_map on TLS traffic when ports are already known
+   * (connections whose ports are resolved later via /proc are also checked in
+   * userspace). */
+  if (chunk->address_info.sport != 0 &&
+      !should_trace_port(bpf_ntohs(chunk->address_info.sport))) {
+    return;
+  }
+  if (chunk->address_info.dport != 0 &&
+      !should_trace_port(bpf_ntohs(chunk->address_info.dport))) {
+    return;
+  }
 
   /* NOTE: We intentionally do NOT drop chunks where family==0 (address
    * resolution missed this connection). Instead, we send all chunks to

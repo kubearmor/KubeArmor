@@ -25,9 +25,30 @@
 //     uprobe on grpc_chttp2_maybe_complete_recv_initial_metadata
 //     → grpcc_events ring buffer
 //
-// ARM64 cross-compilation: must come before shared.h because bpf_tracing.h
-// uses struct user_pt_regs when bpf_target_arm64 is defined.
+
+// Cross-architecture vmlinux.h compatibility wrapper:
+// `bpf2go -target amd64,arm64` compiles both targets on whatever host runs
+// `go generate ./...`:
+// - On an x86_64 host, vmlinux.h has x86 `struct pt_regs` (di, si, dx, ...)
+//   and lacks arm64 `struct user_pt_regs`.
+// - On an arm64 host (e.g., Ubuntu 24.04 arm64 CI), vmlinux.h has arm64
+//   `struct pt_regs` (regs[31], sp, pc, ...) and `struct user_pt_regs`, so its
+//   `struct pt_regs` lacks x86 register fields (di, si, dx, ax, bx, r14, ...).
+// We provide complete register layout structs for both target architectures so
+// `bpf2go -target amd64,arm64` succeeds regardless of which host generated
+// vmlinux.h.
 #if defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
+#define user_pt_regs __vm_user_pt_regs
+#endif
+
+#include "shared.h"
+
+#if defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
+#undef user_pt_regs
+
+#undef __PT_REGS_CAST
+#define __PT_REGS_CAST(x) ((const struct user_pt_regs *)(x))
+
 #ifndef __USER_PT_REGS_DEFINED
 #define __USER_PT_REGS_DEFINED
 struct user_pt_regs {
@@ -37,9 +58,34 @@ struct user_pt_regs {
     unsigned long long pstate;
 };
 #endif
-#endif
+#elif defined(__TARGET_ARCH_x86) || defined(__x86_64__)
+struct __ka_x86_pt_regs {
+    unsigned long r15;
+    unsigned long r14;
+    unsigned long r13;
+    unsigned long r12;
+    unsigned long bp;
+    unsigned long bx;
+    unsigned long r11;
+    unsigned long r10;
+    unsigned long r9;
+    unsigned long r8;
+    unsigned long ax;
+    unsigned long cx;
+    unsigned long dx;
+    unsigned long si;
+    unsigned long di;
+    unsigned long orig_ax;
+    unsigned long ip;
+    unsigned long cs;
+    unsigned long flags;
+    unsigned long sp;
+    unsigned long ss;
+};
 
-#include "shared.h"
+#undef __PT_REGS_CAST
+#define __PT_REGS_CAST(x) ((const struct __ka_x86_pt_regs *)(x))
+#endif
 
 #include "apiobserver/common/macros.h"
 #include "apiobserver/common/structs.h"
@@ -56,23 +102,24 @@ struct user_pt_regs {
 #include "apiobserver/ks_connect_tracepoints.h"
 #include "apiobserver/ks_openssl_uprobes.h"
 
-/* Go HTTP/2 and gRPC transport header uprobes. */
+/* Go crypto/tls uprobes (live TLS capture path). */
 #include "apiobserver/go_tls_trace.h"
-#include "apiobserver/go_http2_trace.h"
 
-/* gRPC-C (libgrpc.so) uprobes for Python/C++/Ruby/PHP/C#. */
-#include "apiobserver/grpc_c_trace.h"
+/* NOTE: Path C (go_http2_trace.h) and Path D (grpc_c_trace.h) header-only
+ * probes are intentionally not compiled/attached until a userspace consumer
+ * exists; live HTTP/2 and gRPC traffic is captured via cgroup_skb (plain)
+ * and OpenSSL/Go-TLS uprobes (TLS) into the dissector pipeline. */
 
 /* Exec-triggered SSL uprobe attachment (Path E).
- * raw_tracepoint/sched_process_fork + kretprobe/sys_execve emit ka_found_pid_events
- * to userspace so the Go ExecWatcher can attach SSL uprobes within milliseconds
- * of any process starting — catching ephemeral processes (curl, wget, etc.)
- * that the 30s /proc poll would miss. */
+ * kretprobe/sys_execve emits ka_found_pid_events to userspace so the Go
+ * ExecWatcher can attach SSL uprobes within milliseconds of any process
+ * starting — catching ephemeral processes (curl, wget, etc.) that the
+ * periodic /proc poll would miss. */
 #include "apiobserver/exec_trace.h"
 
 // ===========================================================================
 // Path A: cgroup_skb packet sniffer (plain / unencrypted traffic)
-// Attached per pod cgroup via CgroupController.AttachPacketSniffer().
+// Attached to root cgroup via CgroupController.AttachRoot().
 // Returns 1 (pass) always — we never drop traffic, only observe.
 // ===========================================================================
 
@@ -90,46 +137,5 @@ int ka_filter_egress_packets(struct __sk_buff *skb) {
 // Path B: OpenSSL and Go crypto/tls uprobes
 // All SEC() entries are defined inline in:
 //   ks_openssl_uprobes.h  — ks_ssl_write, ks_ssl_ret_write, ks_ssl_read, etc.
-//   go_tls_trace.h        — ka_go_tls_write_*, ka_go_tls_read_*
-// Nothing more to add here; the includes above cover all OpenSSL probes.
+//   go_tls_trace.h        — ka_uprobe_go_tls_{write,read}[_ex]
 // ===========================================================================
-
-
-
-// ===========================================================================
-// Path C: Go crypto/tls uprobes
-// Attached at every ret-instruction offset (discovered by x86/arm64 disassembly
-// in goprobe/go_tls_offsets.go) to avoid Go runtime stack relocation issues
-// that make standard uretprobes unsafe in Go binaries.
-// NOTE: SEC entries are defined inline in go_tls_trace.h
-// ===========================================================================
-
-// ===========================================================================
-// Path C: Go HTTP/2 / gRPC transport header uprobes
-// Attached to Go gRPC and net/http HTTP2 transport methods.
-// Captures :method, :path, :status, content-type directly after HPACK decoding,
-// bypassing BPF-level HPACK stream state tracking.
-// NOTE: SEC entries defined inline in go_http2_trace.h
-// ===========================================================================
-
-SEC("uprobe/operate_headers_server")
-int ka_uprobe_operate_headers_server_entry(struct pt_regs *ctx) {
-    return ka_uprobe_operate_headers_server(ctx);
-}
-
-SEC("uprobe/operate_headers_client")
-int ka_uprobe_operate_headers_client_entry(struct pt_regs *ctx) {
-    return ka_uprobe_operate_headers_client(ctx);
-}
-
-// ===========================================================================
-// Path D: gRPC-C uprobes (libgrpc.so)
-// Targets Python/C++/Ruby/PHP/C# services using the gRPC-C library.
-// Reads grpc_chttp2_stream.method directly from process memory,
-// bypassing HPACK entirely for reliable method extraction.
-// ===========================================================================
-
-SEC("uprobe/grpc_chttp2_maybe_complete_recv_initial_metadata")
-int ka_uprobe_grpc_c_recv_initial_metadata_entry(struct pt_regs *ctx) {
-    return handle_grpc_c_recv_initial_metadata(ctx);
-}

@@ -61,8 +61,8 @@ struct grpcc_header_event {
 /* ── Architecture-portable argument access ──────────────────────────────── */
 #if defined(__TARGET_ARCH_x86)
 /* System V AMD64 ABI: integer args in RDI, RSI, RDX, RCX, R8, R9 */
-#define GRPCC_ARG1(ctx) ((void *)(ctx)->di)
-#define GRPCC_ARG2(ctx) ((void *)(ctx)->si)
+#define GRPCC_ARG1(ctx) ((void *)__PT_REGS_CAST(ctx)->di)
+#define GRPCC_ARG2(ctx) ((void *)__PT_REGS_CAST(ctx)->si)
 #elif defined(__TARGET_ARCH_arm64)
 /* AArch64 ABI: integer args in x0..x7 */
 #define GRPCC_ARG1(ctx) ((void *)(u64)PT_REGS_PARM1(ctx))

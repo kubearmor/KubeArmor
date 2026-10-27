@@ -347,7 +347,7 @@ func GenerateDaemonSet(env, namespace string) *appsv1.DaemonSet {
 			VolumeSource: corev1.VolumeSource{
 				HostPath: &corev1.HostPathVolumeSource{
 					Path: "/sys/kernel/tracing",
-					Type: &hostPathDirectoryOrCreate,
+					Type: &hostPathDirectory,
 				},
 			},
 		},

@@ -67,6 +67,11 @@ kubearmorConfig:
   maxAlertPerSec: 10
   throttleSec: 30
   matchArgs: true
+  enableAPIObserver: false
+  apiAllowNamespaces: ""
+  apiBlockNamespaces: ""
+  apiBlockedAuthorities: ""
+  apiExcludedPorts: ""
 
 # DO NOT CHANGE THIS VALUES 
 # changing these values will require code changes with the operator

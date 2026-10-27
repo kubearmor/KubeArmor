@@ -50,16 +50,6 @@ struct ka_found_pid {
  * Maps owned by this header.
  * ========================================================================= */
 
-/* Scratch map: fork TGID → ka_found_pid.
- * Entries live from fork() until the matching execve() return.
- * LRU ensures the map self-heals if execve is never called (e.g. fork+exit). */
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 16384);
-    __type(key,   __u32);              /* child TGID */
-    __type(value, struct ka_found_pid);
-} ka_fork_info SEC(".maps");
-
 /* Perf event array: carries ka_found_pid records to the Go ExecWatcher. */
 struct {
     __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
@@ -69,50 +59,13 @@ struct {
 } ka_found_pid_events SEC(".maps");
 
 /* =========================================================================
- * Program 1: raw_tracepoint/sched_process_fork
+ * Program: kretprobe/sys_execve
  *
- * Fires synchronously in the parent's context immediately after fork().
- * We capture the cgroup ID from the child task_struct (it inherits the
- * parent's cgroup at fork time) and stash it in ka_fork_info.
- * ========================================================================= */
-SEC("raw_tracepoint/sched_process_fork")
-int ka_sched_process_fork(struct bpf_raw_tracepoint_args *ctx)
-{
-    /* ctx->args[0] = parent task_struct*, ctx->args[1] = child task_struct* */
-    struct task_struct *child = (struct task_struct *)ctx->args[1];
-
-    /* Read the child's TGID (= its own PID in host-ns after execve). */
-    __u32 child_tgid = BPF_CORE_READ(child, tgid);
-
-    /* Capture cgroup ID from the child's task — it inherits parent's cgroup. */
-    __u64 cgroup_id = bpf_get_current_cgroup_id();
-
-    struct ka_found_pid p = {
-        .cgroup_id = cgroup_id,
-        .tgid      = child_tgid,
-        .__pad     = 0,
-    };
-
-    bpf_map_update_elem(&ka_fork_info, &child_tgid, &p, BPF_ANY);
-    return 0;
-}
-
-/* =========================================================================
- * Program 2: kretprobe/sys_execve
- *
- * Fires after execve() returns successfully in the new binary context.
- * At this point:
- *   - The ELF binary + all PT_LOAD segments are mapped.
- *   - The dynamic linker has run — libssl.so.3 (and friends) are mapped.
- *   - /proc/<tgid>/maps already contains the SSL library entries.
- *
- * We emit a ka_found_pid event so the Go ExecWatcher can immediately
- * scan /proc/<tgid>/maps and attach SSL uprobes — well within the window
- * before the first SSL_write/SSL_read call.
- *
- * Note: we use kretprobe (not raw_tracepoint/sched_process_exec) because
- * sched_process_exec fires before the ld.so runs and maps shared libs.
- * kretprobe/sys_execve fires after the binary is fully set up.
+ * Fires when execve() returns successfully in the new binary context.
+ * Emits a ka_found_pid event on every successful exec (including chained
+ * execs such as `sh -c 'curl ...'`, without needing a fork map).
+ * Note: for dynamically linked binaries, ld.so runs in userspace after
+ * execve returns, so ExecWatcher retries scanning briefly for libssl.
  * ========================================================================= */
 SEC("kretprobe/sys_execve")
 int BPF_KRETPROBE(ka_kretprobe_sys_execve)
@@ -122,18 +75,21 @@ int BPF_KRETPROBE(ka_kretprobe_sys_execve)
     if (ret != 0)
         return 0;
 
+    __u64 cgroup_id = bpf_get_current_cgroup_id();
+    if (!ka_should_target_cgroup(cgroup_id))
+        return 0;
+
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tgid     = (__u32)(pid_tgid >> 32);
 
-    struct ka_found_pid *p = bpf_map_lookup_elem(&ka_fork_info, &tgid);
-    if (!p)
-        return 0;
+    struct ka_found_pid p = {
+        .cgroup_id = cgroup_id,
+        .tgid      = tgid,
+        .__pad     = 0,
+    };
 
     /* Emit to the Go perf reader. */
     bpf_perf_event_output(ctx, &ka_found_pid_events,
-                          BPF_F_CURRENT_CPU, p, sizeof(*p));
-
-    /* Remove immediately — one execve per fork. */
-    bpf_map_delete_elem(&ka_fork_info, &tgid);
+                          BPF_F_CURRENT_CPU, &p, sizeof(p));
     return 0;
 }

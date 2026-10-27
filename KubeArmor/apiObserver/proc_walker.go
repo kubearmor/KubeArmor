@@ -82,6 +82,15 @@ func (w *UnifiedProcWalker) tick(ctx context.Context) {
 		kg.Debugf("ProcWalker: %d PIDs exited", len(gonePIDs))
 	}
 
+	// Handle gone PIDs first — close uprobe links for exited or re-exec'd
+	// processes before scanning/committing new snapshots (important when a PID
+	// is reused or re-execs with a new inode in the same tick).
+	for _, pid := range gonePIDs {
+		if snap, ok := w.cache.Remove(pid); ok && w.onGone != nil {
+			w.onGone(pid, snap)
+		}
+	}
+
 	// Process new snapshots — dispatch to all registered scanners.
 	for _, snap := range newSnaps {
 		// Allow fast exit during shutdown.
@@ -105,13 +114,6 @@ func (w *UnifiedProcWalker) tick(ctx context.Context) {
 		// retried on the next tick (Diff will re-discover it).
 		if !scanFailed {
 			w.cache.Commit(snap)
-		}
-	}
-
-	// Handle gone PIDs — close uprobe links for exited containers.
-	for _, pid := range gonePIDs {
-		if snap, ok := w.cache.Remove(pid); ok && w.onGone != nil {
-			w.onGone(pid, snap)
 		}
 	}
 

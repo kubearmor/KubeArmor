@@ -35,13 +35,13 @@
  */
 #if defined(__TARGET_ARCH_x86) || defined(__x86_64__)
 
-#define GO_PARAM1(ctx) ((void *)(ctx)->ax)
-#define GO_PARAM2(ctx) ((void *)(ctx)->bx)
-#define GO_PARAM3(ctx) ((void *)(ctx)->cx)
-#define GO_PARAM4(ctx) ((void *)(ctx)->di)
-#define GO_PARAM5(ctx) ((void *)(ctx)->si)
-#define GO_PARAM6(ctx) ((void *)(ctx)->r8)
-#define GOROUTINE_PTR(ctx) ((void *)(ctx)->r14)
+#define GO_PARAM1(ctx) ((void *)__PT_REGS_CAST(ctx)->ax)
+#define GO_PARAM2(ctx) ((void *)__PT_REGS_CAST(ctx)->bx)
+#define GO_PARAM3(ctx) ((void *)__PT_REGS_CAST(ctx)->cx)
+#define GO_PARAM4(ctx) ((void *)__PT_REGS_CAST(ctx)->di)
+#define GO_PARAM5(ctx) ((void *)__PT_REGS_CAST(ctx)->si)
+#define GO_PARAM6(ctx) ((void *)__PT_REGS_CAST(ctx)->r8)
+#define GOROUTINE_PTR(ctx) ((void *)__PT_REGS_CAST(ctx)->r14)
 
 #elif defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
 
