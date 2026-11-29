@@ -70,6 +70,7 @@ type KubearmorConfig struct {
 	ThrottleSec     int32 // Number of seconds for which subsequent alerts will be dropped
 	// MaxRulesPerContainer is the size of each container's BPF-LSM rule map (entries, not
 	// policy lines: a matchDirectories rule also takes one entry per parent directory)
+	// Read at start-up only; changing it needs a daemon restart.
 	MaxRulesPerContainer uint32
 	AnnotateResources    bool // enable annotations by kubearmor if kubearmor-controller is not present
 
@@ -210,7 +211,7 @@ func readCmdLineParams() {
 
 	throttleSec := flag.Int(ConfigThrottleSec, 30, "Time period for which subsequent alerts will be dropped (in sec)")
 
-	maxRulesPerContainer := flag.Int(ConfigMaxRulesPerContainer, DefaultMaxRulesPerContainer, "BPF-LSM: rule map entries per container (each costs ~450 bytes of kernel memory per container with a policy)")
+	maxRulesPerContainer := flag.Int(ConfigMaxRulesPerContainer, DefaultMaxRulesPerContainer, "BPF-LSM: rule map entries per container (each costs ~450 bytes of kernel memory per container with a policy; read at start-up, restart to change)")
 
 	annotateResources := flag.Bool(ConfigAnnotateResources, false, "for kubearmor deployment without kubearmor-controller")
 
@@ -421,6 +422,10 @@ func LoadConfig() error {
 	GlobalCfg.EnablePprof = viper.GetBool(ConfigEnablePprof)
 	GlobalCfg.PprofAddr = viper.GetString(ConfigPprofAddr)
 
+	// Read at start-up only: the BPF-LSM enforcer sizes its rule maps once, so a
+	// config reload must not report a size that is not in use.
+	GlobalCfg.MaxRulesPerContainer = validMaxRulesPerContainer(viper.GetInt(ConfigMaxRulesPerContainer))
+
 	LoadDynamicConfig()
 
 	kg.Printf("Final Configuration [%+v]", GlobalCfg)
@@ -456,7 +461,6 @@ func LoadDynamicConfig() {
 	GlobalCfg.AlertThrottling = viper.GetBool(ConfigAlertThrottling)
 	GlobalCfg.MaxAlertPerSec = int32(viper.GetInt(ConfigMaxAlertPerSec))
 	GlobalCfg.ThrottleSec = int32(viper.GetInt(ConfigThrottleSec))
-	GlobalCfg.MaxRulesPerContainer = validMaxRulesPerContainer(viper.GetInt(ConfigMaxRulesPerContainer))
 	GlobalCfg.InitTimeout = viper.GetString(ConfigInitTimeout)
 
 	GlobalCfg.SystemMonitor = viper.GetBool(ConfigSystemMonitor)

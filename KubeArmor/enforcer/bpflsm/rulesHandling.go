@@ -528,11 +528,11 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 	if newrules.ProcWhiteListPosture {
 		if defaultPosture.FileAction == "block" {
 			if err := be.ContainerMap[id].Map.Put(PROCWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding proc whitelist key rule to map for container %s: %s", id, err)
+				failed.addPosture("PROCWHITELIST", err)
 			}
 		} else {
 			if err := be.ContainerMap[id].Map.Put(PROCWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding proc whitelist key rule to map for container %s: %s", id, err)
+				failed.addPosture("PROCWHITELIST", err)
 			}
 		}
 
@@ -566,11 +566,11 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 	if newrules.FileWhiteListPosture {
 		if defaultPosture.FileAction == "block" {
 			if err := be.ContainerMap[id].Map.Put(FILEWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding file whitelist key rule to map for container %s: %s", id, err)
+				failed.addPosture("FILEWHITELIST", err)
 			}
 		} else {
 			if err := be.ContainerMap[id].Map.Put(FILEWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding file whitelist key rule to map for container %s: %s", id, err)
+				failed.addPosture("FILEWHITELIST", err)
 			}
 		}
 	} else {
@@ -591,11 +591,11 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 
 		if defaultPosture.NetworkAction == "block" {
 			if err := be.ContainerMap[id].Map.Put(NETWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("NETWHITELIST", err)
 			}
 		} else {
 			if err := be.ContainerMap[id].Map.Put(NETWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("NETWHITELIST", err)
 			}
 		}
 	} else {
@@ -609,11 +609,11 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 
 		if defaultPosture.NetworkAction == "block" {
 			if err := be.ContainerMap[id].Map.Put(DNSNETWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("DNSNETWHITELIST", err)
 			}
 		} else {
 			if err := be.ContainerMap[id].Map.Put(DNSNETWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("DNSNETWHITELIST", err)
 			}
 		}
 	} else {
@@ -632,11 +632,11 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 	if newrules.CapWhiteListPosture {
 		if defaultPosture.CapabilitiesAction == "block" {
 			if err := be.ContainerMap[id].Map.Put(CAPWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("CAPWHITELIST", err)
 			}
 		} else {
 			if err := be.ContainerMap[id].Map.Put(CAPWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
+				failed.addPosture("CAPWHITELIST", err)
 			}
 		}
 	} else {
@@ -781,8 +781,9 @@ func domaintoMap(idx int, domain, src, namespace string, m map[InnerKey][2]uint1
 
 // putFailures counts rule map writes that failed during one UpdateContainerRules call
 type putFailures struct {
-	n     int
-	first error
+	n       int
+	first   error
+	posture []string // whitelist posture keys that failed to load
 }
 
 func (p *putFailures) add(err error) {
@@ -792,12 +793,23 @@ func (p *putFailures) add(err error) {
 	p.n++
 }
 
+// addPosture records a failed whitelist posture key write. Without that key the
+// allowlist's default posture (block/audit) is not applied at all.
+func (p *putFailures) addPosture(key string, err error) {
+	p.add(err)
+	p.posture = append(p.posture, key)
+}
+
 // report logs one summary line for the failed writes of an update
 func (p *putFailures) report(be *BPFEnforcer, id string, rules RuleList) {
 	if p.n == 0 {
 		return
 	}
 	want := ruleMapEntries(rules)
+	if len(p.posture) > 0 {
+		be.Logger.Warnf("container %s: posture key(s) %s NOT loaded, so the default posture of those allowlists is not applied",
+			id, strings.Join(p.posture, ","))
+	}
 	if errors.Is(p.first, unix.E2BIG) || errors.Is(p.first, unix.ENOSPC) {
 		be.Logger.Warnf("container %s: %d of ~%d rule map entries NOT loaded, those rules are not enforced: the map holds %d (%s). "+
 			"Raise %s or use fewer, broader rules (each matchDirectories rule also takes one entry per parent directory). First error: %s",
