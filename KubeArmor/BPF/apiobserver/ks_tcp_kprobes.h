@@ -99,14 +99,27 @@ static __always_inline void
 ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
               void *map_fd_go_kernel, void *map_fd_go_user_kernel) {
   __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
+  if (!ks_is_tracked_tgid(tgid))
+    return;
 
   struct ks_address_info addr = {};
   if (ks_tcp_get_address_pair(ctx, id, &addr) != 0)
     return;
 
-  /* Try OpenSSL context first. */
+  /* Promote pending read/write FD now that tcp_sendmsg/tcp_recvmsg confirmed
+   * it belongs to a real TCP socket (not a file/pipe). */
+  __u32 *pending_fd = bpf_map_lookup_elem(&ks_pending_socket_fd, &id);
+  if (pending_fd != NULL && *pending_fd > 2) {
+    __u32 fd = *pending_fd;
+    ks_cache_socket_fd(fd);
+    __u64 key = ((__u64)tgid << 32) | fd;
+    bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);
+  }
+
+  /* Try OpenSSL context first (only while an SSL call is actively in flight). */
   struct ks_ssl_info *info_ptr = bpf_map_lookup_elem(map_fd_openssl, &id);
-  if (info_ptr != NULL) {
+  if (info_ptr != NULL && info_ptr->in_flight) {
     ks_tcp_forward_openssl(ctx, id, info_ptr, addr, info_ptr->fd);
     return;
   }
@@ -118,11 +131,13 @@ ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
     return;
   }
 
-  /* Handle Node.js memory BIO case. */
-  __u32 *node_fd_ptr = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
-  if (node_fd_ptr != NULL) {
-    __u64 key = id & 0xffffffff00000000ULL | (*node_fd_ptr & 0xffffffffULL);
-    bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);
+  /* Handle Node.js / socket-syscall memory BIO case when no pending_fd was set. */
+  if (pending_fd == NULL) {
+    __u32 *node_fd_ptr = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
+    if (node_fd_ptr != NULL) {
+      __u64 key = ((__u64)tgid << 32) | (*node_fd_ptr & 0xffffffffULL);
+      bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);
+    }
   }
 }
 

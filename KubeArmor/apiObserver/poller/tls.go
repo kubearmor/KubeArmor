@@ -107,9 +107,9 @@ func (p *TlsPoller) poll() {
 			if errors.Is(err, perf.ErrClosed) {
 				return
 			}
-			// Fatal I/O error — log and return.
-			log.Printf("TlsPoller: perf read error: %v", err)
-			return
+			// Transient I/O error — log and keep polling.
+			log.Printf("TlsPoller: perf read error (retrying): %v", err)
+			continue
 		}
 
 		if p.reusableRecord.LostSamples != 0 {

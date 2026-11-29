@@ -68,13 +68,12 @@ static __always_inline void ks_cache_socket_fd(__u32 fd) {
 static __always_inline void
 ks_fd_handle_openssl(void *ctx, __u32 fd, __u64 id,
                      struct ks_ssl_info *info_ptr, void *map_fd) {
-  struct ks_ssl_info info;
-  long err = bpf_probe_read(&info, sizeof(struct ks_ssl_info), info_ptr);
-  if (err != 0)
+  /* Only attach this syscall's FD when an SSL_read/SSL_write is actively in
+   * flight on this thread. Prevents unrelated file/socket I/O from clobbering
+   * the persistent double-read context. */
+  if (!info_ptr->in_flight)
     return;
-
-  info.fd = fd;
-  bpf_map_update_elem(map_fd, &id, &info, BPF_ANY);
+  info_ptr->fd = fd;
 }
 
 static __always_inline void
@@ -82,68 +81,101 @@ ks_fd_handle_go(void *ctx, __u32 fd, __u64 id, void *map_fd) {
   bpf_map_update_elem(map_fd, &id, &fd, BPF_ANY);
 }
 
-static __always_inline void ks_handle_read(void *ctx, __u64 fd) {
+static __always_inline void ks_stash_pending_fd(__u64 id, __u32 fd) {
+  if (fd <= 2)
+    return;
+  bpf_map_update_elem(&ks_pending_socket_fd, &id, &fd, BPF_ANY);
+}
+
+static __always_inline void ks_handle_read(void *ctx, __u64 fd, int is_socket_syscall) {
   __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
+  if (!ks_is_tracked_tgid(tgid))
+    return;
 
   struct ks_ssl_info *info_ptr =
       bpf_map_lookup_elem(&ks_openssl_read_context, &id);
   if (info_ptr != NULL)
-    ks_fd_handle_openssl(ctx, fd, id, info_ptr, &ks_openssl_read_context);
+    ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_read_context);
 
-  ks_fd_handle_go(ctx, fd, id, &ks_go_kernel_read_context);
+  ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_read_context);
 
-  /* Cache for memory BIO fallback (Node.js, Python asyncio). */
-  ks_cache_socket_fd((__u32)fd);
+  /* For socket-only syscalls (recvfrom/recvmsg), cache immediately.
+   * For generic read/readv, stash as pending and let tcp_recvmsg promote it
+   * once confirmed to be a TCP socket (prevents file/log FDs clobbering). */
+  if (is_socket_syscall) {
+    ks_cache_socket_fd((__u32)fd);
+  } else {
+    ks_stash_pending_fd(id, (__u32)fd);
+  }
 }
 
-static __always_inline void ks_handle_write(void *ctx, __u64 fd) {
+static __always_inline void ks_handle_write(void *ctx, __u64 fd, int is_socket_syscall) {
   __u64 id = bpf_get_current_pid_tgid();
+  __u32 tgid = id >> 32;
+  if (!ks_is_tracked_tgid(tgid))
+    return;
 
   struct ks_ssl_info *info_ptr =
       bpf_map_lookup_elem(&ks_openssl_write_context, &id);
   if (info_ptr != NULL)
-    ks_fd_handle_openssl(ctx, fd, id, info_ptr, &ks_openssl_write_context);
+    ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_write_context);
 
-  ks_fd_handle_go(ctx, fd, id, &ks_go_kernel_write_context);
+  ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_write_context);
 
-  /* Cache for memory BIO fallback (Node.js, Python asyncio). */
-  ks_cache_socket_fd((__u32)fd);
+  if (is_socket_syscall) {
+    ks_cache_socket_fd((__u32)fd);
+  } else {
+    ks_stash_pending_fd(id, (__u32)fd);
+  }
 }
 
 /* ---- SEC entry probes ---- */
 
 SEC("tracepoint/syscalls/sys_enter_read")
-void ks_sys_enter_read(struct ks_sys_enter_rw_ctx *ctx) {
-  ks_handle_read(ctx, ctx->fd);
+int ks_sys_enter_read(struct ks_sys_enter_rw_ctx *ctx) {
+  ks_handle_read(ctx, ctx->fd, 0);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_write")
-void ks_sys_enter_write(struct ks_sys_enter_rw_ctx *ctx) {
-  ks_handle_write(ctx, ctx->fd);
+int ks_sys_enter_write(struct ks_sys_enter_rw_ctx *ctx) {
+  ks_handle_write(ctx, ctx->fd, 0);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_recvfrom")
-void ks_sys_enter_recvfrom(struct ks_sys_enter_recvfrom_sendto_ctx *ctx) {
-  ks_handle_read(ctx, ctx->fd);
+int ks_sys_enter_recvfrom(struct ks_sys_enter_recvfrom_sendto_ctx *ctx) {
+  ks_handle_read(ctx, ctx->fd, 1);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_sendto")
-void ks_sys_enter_sendto(struct ks_sys_enter_recvfrom_sendto_ctx *ctx) {
-  ks_handle_write(ctx, ctx->fd);
+int ks_sys_enter_sendto(struct ks_sys_enter_recvfrom_sendto_ctx *ctx) {
+  ks_handle_write(ctx, ctx->fd, 1);
+  return 0;
 }
 
-/* Exit probes: clean up Go kernel context (no longer needed).
- * OpenSSL context is intentionally kept for double-read pattern. */
+/* Exit probes: clean up Go kernel context and pending FD.
+ * OpenSSL context is intentionally kept (with in_flight=0) for double-read. */
 SEC("tracepoint/syscalls/sys_exit_read")
-void ks_sys_exit_read(struct ks_sys_exit_rw_ctx *ctx) {
+int ks_sys_exit_read(struct ks_sys_exit_rw_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid((__u32)(id >> 32)))
+    return 0;
   bpf_map_delete_elem(&ks_go_kernel_read_context, &id);
+  bpf_map_delete_elem(&ks_pending_socket_fd, &id);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_exit_write")
-void ks_sys_exit_write(struct ks_sys_exit_rw_ctx *ctx) {
+int ks_sys_exit_write(struct ks_sys_exit_rw_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid((__u32)(id >> 32)))
+    return 0;
   bpf_map_delete_elem(&ks_go_kernel_write_context, &id);
+  bpf_map_delete_elem(&ks_pending_socket_fd, &id);
+  return 0;
 }
 
 /* ---- sendmsg / recvmsg support (Java NIO, gRPC-C) ---- */
@@ -164,13 +196,15 @@ struct ks_sys_enter_sendmsg_recvmsg_ctx {
 };
 
 SEC("tracepoint/syscalls/sys_enter_sendmsg")
-void ks_sys_enter_sendmsg(struct ks_sys_enter_sendmsg_recvmsg_ctx *ctx) {
-  ks_handle_write(ctx, ctx->fd);
+int ks_sys_enter_sendmsg(struct ks_sys_enter_sendmsg_recvmsg_ctx *ctx) {
+  ks_handle_write(ctx, ctx->fd, 1);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_recvmsg")
-void ks_sys_enter_recvmsg(struct ks_sys_enter_sendmsg_recvmsg_ctx *ctx) {
-  ks_handle_read(ctx, ctx->fd);
+int ks_sys_enter_recvmsg(struct ks_sys_enter_sendmsg_recvmsg_ctx *ctx) {
+  ks_handle_read(ctx, ctx->fd, 1);
+  return 0;
 }
 
 /* ---- readv / writev support (Java NIO vectored I/O) ---- */
@@ -184,11 +218,13 @@ struct ks_sys_enter_rwv_ctx {
 };
 
 SEC("tracepoint/syscalls/sys_enter_writev")
-void ks_sys_enter_writev(struct ks_sys_enter_rwv_ctx *ctx) {
-  ks_handle_write(ctx, ctx->fd);
+int ks_sys_enter_writev(struct ks_sys_enter_rwv_ctx *ctx) {
+  ks_handle_write(ctx, ctx->fd, 0);
+  return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_readv")
-void ks_sys_enter_readv(struct ks_sys_enter_rwv_ctx *ctx) {
-  ks_handle_read(ctx, ctx->fd);
+int ks_sys_enter_readv(struct ks_sys_enter_rwv_ctx *ctx) {
+  ks_handle_read(ctx, ctx->fd, 0);
+  return 0;
 }

@@ -25,35 +25,25 @@ var ProcRoot = "/proc"
 // Set by InitSelfPID() at startup.
 var SelfHostPID int
 
-// SelfExePath is KubeArmor's executable path (from /proc/1/exe).
+// SelfExePath is KubeArmor's executable path (from /proc/self/exe).
 // Used to skip self-instrumentation by matching executable paths.
 var SelfExePath string
 
 // InitSelfPID discovers our identity for self-skip checks.
-// It reads our executable path from /proc/1/exe and (if available)
-// our host PID via the NSpid field in /proc/1/status.
+// It reads our executable path from /proc/self/exe and sets SelfHostPID to
+// os.Getpid() when running in the host PID namespace (e.g. hostPID: true).
 func InitSelfPID() {
-	// Get our executable path — this is the most reliable self-detection.
-	if exe, err := os.Readlink("/proc/1/exe"); err == nil {
+	// Get our executable path — works regardless of hostPID setting.
+	if exe, err := os.Readlink("/proc/self/exe"); err == nil {
 		SelfExePath = exe
 	}
 
-	// Also try NSpid for completeness (works when hostPID is true).
-	data, err := os.ReadFile("/proc/1/status")
-	if err != nil {
-		return
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(line, "NSpid:") {
-			continue
-		}
-		fields := strings.Fields(line)
-		// NSpid: <ns_pid> [<parent_ns_pid> ...] <host_pid>
-		// Last field is the root (host) namespace PID.
-		if len(fields) >= 3 { // need at least "NSpid:" + ns_pid + host_pid
-			_, _ = fmt.Sscanf(fields[len(fields)-1], "%d", &SelfHostPID)
-		}
-		break
+	// Only trust os.Getpid() as a host PID when our PID namespace matches
+	// ProcRoot's PID 1 namespace (true under hostPID: true or bare-metal).
+	selfNS, err1 := os.Readlink("/proc/self/ns/pid")
+	hostNS, err2 := os.Readlink(filepath.Join(ProcRoot, "1", "ns", "pid"))
+	if err1 == nil && err2 == nil && selfNS == hostNS {
+		SelfHostPID = os.Getpid()
 	}
 }
 

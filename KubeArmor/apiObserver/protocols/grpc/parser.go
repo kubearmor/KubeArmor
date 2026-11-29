@@ -30,9 +30,13 @@ import (
 // gRPC Length-Prefixed Message header: 1 byte compressed flag + 4 bytes message length
 const lpmHeaderSize = 5
 
-// maxBodyBytes caps the amount of body data we keep per message to prevent
-// unbounded memory growth (same limit as Pixie's HalfStream::kMaxBodyBytes).
-const maxBodyBytes = 512
+// maxBodyBytes caps the rendered protobuf text size and gzip decompression
+// budget per message so deeply nested or large payloads stay bounded without
+// truncating valid protobuf bytes mid-field before unmarshalling.
+const (
+	maxBodyBytes         = 16384
+	maxProtoNestingDepth = 8
+)
 
 // Message is one complete gRPC message (request or response).
 type Message struct {
@@ -115,7 +119,10 @@ func ParseLPM(body []byte) ([]LPMFrame, []byte, error) {
 // with protowire to produce field_number: value text.
 //
 // Returns "" if data is not valid protobuf (replaces the old isLikelyProto heuristic).
-func renderProtoUnknown(data []byte, indent string) string {
+func renderProtoUnknown(data []byte, indent string, depth int, budget *int) string {
+	if depth > maxProtoNestingDepth || *budget <= 0 {
+		return ""
+	}
 	msg := &emptypb.Empty{}
 
 	// Step 1 — equivalent to C++ ParsePartialFromArray.
@@ -138,32 +145,33 @@ func renderProtoUnknown(data []byte, indent string) string {
 	}
 
 	// Step 2 — equivalent to C++ TextFormat::PrintToString on the UnknownFieldSet.
-	return renderUnknownBytes(raw, indent)
+	return renderUnknownBytes(raw, indent, depth, budget)
 }
 
 // renderUnknownBytes walks raw protobuf unknown-field bytes using protowire and
 // renders them as text. This mirrors C++ TextFormat::PrintUnknownFields.
 //
-// For LEN (wire type 2) fields it attempts a recursive parse as a nested message,
-// rendering as "N {\n  ...\n}" on success — exactly what C++ TextFormat does when
-// UnknownField::TYPE_LENGTH_DELIMITED bytes parse as a valid UnknownFieldSet.
-// On failure the bytes are rendered as a Go quoted string (%q ≈ C's CEscape).
-func renderUnknownBytes(raw []byte, indent string) string {
+// For LEN (wire type 2) fields it attempts a recursive parse as a nested message
+// (up to maxProtoNestingDepth), rendering as "N {\n  ...\n}" on success.
+// On failure (or at max depth) the bytes are rendered as a Go quoted string.
+func renderUnknownBytes(raw []byte, indent string, depth int, budget *int) string {
 	var sb strings.Builder
 
-	for len(raw) > 0 {
+	for len(raw) > 0 && *budget > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
 			break // malformed tag — stop here rather than produce garbage
 		}
 		raw = raw[n:]
 
+		before := sb.Len()
 		switch typ {
 
 		// Wire type 0: Varint — int32, int64, uint32, uint64, sint32, sint64, bool, enum.
 		case protowire.VarintType:
 			v, n := protowire.ConsumeVarint(raw)
 			if n < 0 {
+				raw = nil
 				break
 			}
 			raw = raw[n:]
@@ -173,17 +181,17 @@ func renderUnknownBytes(raw []byte, indent string) string {
 		case protowire.Fixed64Type:
 			v, n := protowire.ConsumeFixed64(raw)
 			if n < 0 {
+				raw = nil
 				break
 			}
 			raw = raw[n:]
 			fmt.Fprintf(&sb, "%s%d: 0x%016x\n", indent, num, v)
 
 		// Wire type 2: LEN — string, bytes, embedded message, packed repeated fields.
-		// This is the only ambiguous case. We mirror C++ TextFormat: attempt a
-		// recursive Empty parse; success → nested message block, failure → quoted string.
 		case protowire.BytesType:
 			b, n := protowire.ConsumeBytes(raw)
 			if n < 0 {
+				raw = nil
 				break
 			}
 			raw = raw[n:]
@@ -196,7 +204,11 @@ func renderUnknownBytes(raw []byte, indent string) string {
 				truncated = true
 			}
 
-			if nested := renderProtoUnknown(b, indent+"  "); nested != "" {
+			var nested string
+			if depth < maxProtoNestingDepth {
+				nested = renderProtoUnknown(b, indent+"  ", depth+1, budget)
+			}
+			if nested != "" {
 				// C++ TextFormat: TYPE_LENGTH_DELIMITED parsed as nested UnknownFieldSet.
 				fmt.Fprintf(&sb, "%s%d {\n%s%s}\n", indent, num, nested, indent)
 			} else {
@@ -212,6 +224,7 @@ func renderUnknownBytes(raw []byte, indent string) string {
 		case protowire.Fixed32Type:
 			v, n := protowire.ConsumeFixed32(raw)
 			if n < 0 {
+				raw = nil
 				break
 			}
 			raw = raw[n:]
@@ -219,8 +232,11 @@ func renderUnknownBytes(raw []byte, indent string) string {
 
 		default:
 			// Unknown wire type — stop; remaining bytes are likely corrupt.
-			break
+			raw = nil
 		}
+
+		written := sb.Len() - before
+		*budget -= written
 	}
 
 	return sb.String()
@@ -239,7 +255,8 @@ func DecodePBToText(data []byte, isGzipped bool) string {
 		return ""
 	}
 
-	// Handle gzip decompression
+	// Handle gzip decompression (bounded to maxBodyBytes so valid payloads up
+	// to 16KB decompress cleanly without mid-field truncation).
 	if isGzipped {
 		reader, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
@@ -253,10 +270,14 @@ func DecodePBToText(data []byte, isGzipped bool) string {
 		data = decompressed
 	}
 
-	// Decode protobuf wire format into text representation
-	text := renderProtoUnknown(data, "")
+	// Decode protobuf wire format into text representation with depth & output caps.
+	budget := maxBodyBytes
+	text := renderProtoUnknown(data, "", 0, &budget)
 	if text == "" {
 		return "<empty>"
+	}
+	if len(text) > maxBodyBytes {
+		text = text[:maxBodyBytes]
 	}
 
 	return text

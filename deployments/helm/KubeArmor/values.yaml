@@ -199,16 +199,10 @@ kubearmor:
   commonMounts:
   - mountPath: /opt/kubearmor/BPF
     name: bpf
-  - mountPath: /sys/kernel/tracing
-    name: sys-kernel-tracing-path
 
   commonVolumes:
   - emptyDir: {}
     name: bpf
-  - hostPath:
-      path: /sys/kernel/tracing
-      type: DirectoryOrCreate
-    name: sys-kernel-tracing-path
 
   autoPilot:
     volumeMounts:

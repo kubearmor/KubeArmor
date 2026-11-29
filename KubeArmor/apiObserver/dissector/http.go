@@ -1176,11 +1176,17 @@ func (d *Dissector) processH2Data(conn *h2Conn, f *http2.DataFrame, info streamI
 	d.log.Debugf("[TLS][HTTP2] DATA key=%s streamID=%d isReq=%v len=%d endStream=%v", conn.key, f.StreamID, info.isRequest, len(data), f.StreamEnded())
 
 	if info.isRequest {
-		if s.reqBodyBuf.Len() < d.cfg.MaxBodySize {
+		if rem := d.cfg.MaxBodySize - s.reqBodyBuf.Len(); rem > 0 {
+			if len(data) > rem {
+				data = data[:rem]
+			}
 			s.reqBodyBuf.Write(data)
 		}
 	} else {
-		if s.respBodyBuf.Len() < d.cfg.MaxBodySize {
+		if rem := d.cfg.MaxBodySize - s.respBodyBuf.Len(); rem > 0 {
+			if len(data) > rem {
+				data = data[:rem]
+			}
 			s.respBodyBuf.Write(data)
 		}
 		if f.StreamEnded() {

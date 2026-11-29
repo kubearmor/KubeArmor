@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	pb "github.com/accuknox/SentryFlow/protobuf/golang"
 	"github.com/google/uuid"
@@ -37,12 +38,16 @@ type APIObserverService struct {
 	running *atomic.Bool
 }
 
+const dropLogInterval = 10 * time.Second
+
 type apiEventSubscriber struct {
-	id     string
-	filter *pb.APIEventFilter
-	ch     chan *pb.APIEvent
-	ctx    context.Context
-	cancel context.CancelFunc
+	id          string
+	filter      *pb.APIEventFilter
+	ch          chan *pb.APIEvent
+	ctx         context.Context
+	cancel      context.CancelFunc
+	dropped     atomic.Uint64
+	lastDropLog atomic.Int64 // unix nanos of last drop warning
 }
 
 func NewAPIObserverService(running *atomic.Bool) *APIObserverService {
@@ -70,9 +75,6 @@ func (s *APIObserverService) GetAPIEvents(
 			if !ok {
 				return nil
 			}
-			if !matchesFilter(event, filter) {
-				continue
-			}
 			if err := stream.Send(event); err != nil {
 				kg.Warnf("Error sending to subscriber %s: %v", sub.id, err)
 				return err
@@ -94,10 +96,18 @@ func (s *APIObserverService) PublishEvent(event *pb.APIEvent) {
 	defer s.subscribersMu.RUnlock()
 
 	for _, sub := range s.subscribers {
+		if !matchesFilter(event, sub.filter) {
+			continue
+		}
 		select {
 		case sub.ch <- event:
 		default:
-			kg.Warnf("Subscriber %s channel full, dropping API event", sub.id)
+			totalDropped := sub.dropped.Add(1)
+			now := time.Now().UnixNano()
+			last := sub.lastDropLog.Load()
+			if now-last >= int64(dropLogInterval) && sub.lastDropLog.CompareAndSwap(last, now) {
+				kg.Warnf("Subscriber %s channel full, dropped %d API event(s) so far", sub.id, totalDropped)
+			}
 		}
 	}
 }

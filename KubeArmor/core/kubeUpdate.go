@@ -4143,25 +4143,7 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 				dm.UpdateUSBDeviceHandler(cfg.GlobalCfg.USBDeviceHandler)
 
 				// API Observer config (enableAPIObserver requires restart).
-				// Store an empty slice when the key is present but blank so
-				// callers can clear a previously configured list via ConfigMap.
-				if v, ok := cm.Data[cfg.ConfigApiBlockedAuthorities]; ok {
-					if v == "" {
-						cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store([]string{})
-					} else {
-						cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store(strings.Split(v, ","))
-					}
-				}
-				if v, ok := cm.Data[cfg.ConfigApiExcludedPorts]; ok {
-					var ports []string
-					if v != "" {
-						ports = strings.Split(v, ",")
-					}
-					cfg.GlobalCfg.ConfigApiExcludedPorts.Store(ports)
-					if dm.APIObserver != nil {
-						dm.APIObserver.SyncPortExclusions()
-					}
-				}
+				dm.updateAPIObserverConfigFromCM(cm)
 
 				dm.Logger.Printf("Current Global Posture is %v", currentGlobalPosture)
 				dm.UpdateGlobalPosture(globalPosture)
@@ -4240,25 +4222,7 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 				dm.UpdateUSBDeviceHandler(cfg.GlobalCfg.USBDeviceHandler)
 
 				// API Observer config (enableAPIObserver requires restart).
-				// Store an empty slice when the key is present but blank so
-				// callers can clear a previously configured list via ConfigMap.
-				if v, ok := cm.Data[cfg.ConfigApiBlockedAuthorities]; ok {
-					if v == "" {
-						cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store([]string{})
-					} else {
-						cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store(strings.Split(v, ","))
-					}
-				}
-				if v, ok := cm.Data[cfg.ConfigApiExcludedPorts]; ok {
-					var ports []string
-					if v != "" {
-						ports = strings.Split(v, ",")
-					}
-					cfg.GlobalCfg.ConfigApiExcludedPorts.Store(ports)
-					if dm.APIObserver != nil {
-						dm.APIObserver.SyncPortExclusions()
-					}
-				}
+				dm.updateAPIObserverConfigFromCM(cm)
 			}
 		},
 		DeleteFunc: func(obj any) {
@@ -4329,13 +4293,16 @@ func (dm *KubeArmorDaemon) GetConfigMapNS() string {
 
 // UpdateUntrackedNamespaces updates the runtime untracked namespaces list.
 func UpdateUntrackedNamespaces(v string) {
-	parts := strings.Split(v, ",")
+	cfg.GlobalCfg.ConfigUntrackedNs.Store(cfg.ParseCSVList(v))
+}
 
-	namespaces := make([]string, 0, len(parts))
-	for _, ns := range parts {
-		if ns = strings.TrimSpace(ns); ns != "" {
-			namespaces = append(namespaces, ns)
-		}
+// updateAPIObserverConfigFromCM applies dynamic API Observer ConfigMap keys.
+// Always stores (including an empty slice when a key is blank or deleted) so
+// removing a filter from the ConfigMap takes effect immediately without restart.
+func (dm *KubeArmorDaemon) updateAPIObserverConfigFromCM(cm *corev1.ConfigMap) {
+	cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store(cfg.ParseCSVList(cm.Data[cfg.ConfigApiBlockedAuthorities]))
+	cfg.GlobalCfg.ConfigApiExcludedPorts.Store(cfg.ParseCSVList(cm.Data[cfg.ConfigApiExcludedPorts]))
+	if dm.APIObserver != nil {
+		dm.APIObserver.SyncPortExclusions()
 	}
-	cfg.GlobalCfg.ConfigUntrackedNs.Store(namespaces)
 }

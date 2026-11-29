@@ -140,7 +140,7 @@ func parseDNSName(payload []byte, startOffset int) (string, int, error) {
 
 	for {
 		if offset >= len(payload) {
-			return "", 0, nil
+			return "", 0, fmt.Errorf("truncated DNS name at offset %d", offset)
 		}
 		length := int(payload[offset])
 		if length == 0 {
@@ -151,7 +151,7 @@ func parseDNSName(payload []byte, startOffset int) (string, int, error) {
 		}
 		if (length & 0xC0) == 0xC0 {
 			if offset+1 >= len(payload) {
-				return "", 0, nil
+				return "", 0, fmt.Errorf("truncated DNS compression pointer at offset %d", offset)
 			}
 			if !jumped {
 				startOffset = offset + 2
@@ -160,13 +160,13 @@ func parseDNSName(payload []byte, startOffset int) (string, int, error) {
 			jumped = true
 			jumps++
 			if jumps > maxJumps {
-				return "", 0, nil
+				return "", 0, fmt.Errorf("DNS compression pointer loop exceeded %d jumps", maxJumps)
 			}
 			continue
 		}
 		offset++
 		if offset+length > len(payload) {
-			return "", 0, nil
+			return "", 0, fmt.Errorf("truncated DNS label at offset %d (len %d)", offset, length)
 		}
 		if !first {
 			b.WriteByte('.')

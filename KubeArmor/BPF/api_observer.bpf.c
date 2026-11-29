@@ -71,23 +71,24 @@ struct user_pt_regs {
 #include "apiobserver/ks_connect_tracepoints.h"
 #include "apiobserver/ks_openssl_uprobes.h"
 
-/* Go HTTP/2 and gRPC transport header uprobes. */
+/* Go crypto/tls uprobes (live TLS capture path). */
 #include "apiobserver/go_tls_trace.h"
-#include "apiobserver/go_http2_trace.h"
 
-/* gRPC-C (libgrpc.so) uprobes for Python/C++/Ruby/PHP/C#. */
-#include "apiobserver/grpc_c_trace.h"
+/* NOTE: Path C (go_http2_trace.h) and Path D (grpc_c_trace.h) header-only
+ * probes are intentionally not compiled/attached until a userspace consumer
+ * exists; live HTTP/2 and gRPC traffic is captured via cgroup_skb (plain)
+ * and OpenSSL/Go-TLS uprobes (TLS) into the dissector pipeline. */
 
 /* Exec-triggered SSL uprobe attachment (Path E).
- * raw_tracepoint/sched_process_fork + kretprobe/sys_execve emit ka_found_pid_events
- * to userspace so the Go ExecWatcher can attach SSL uprobes within milliseconds
- * of any process starting — catching ephemeral processes (curl, wget, etc.)
- * that the 30s /proc poll would miss. */
+ * kretprobe/sys_execve emits ka_found_pid_events to userspace so the Go
+ * ExecWatcher can attach SSL uprobes within milliseconds of any process
+ * starting — catching ephemeral processes (curl, wget, etc.) that the
+ * periodic /proc poll would miss. */
 #include "apiobserver/exec_trace.h"
 
 // ===========================================================================
 // Path A: cgroup_skb packet sniffer (plain / unencrypted traffic)
-// Attached per pod cgroup via CgroupController.AttachPacketSniffer().
+// Attached to root cgroup via CgroupController.AttachRoot().
 // Returns 1 (pass) always — we never drop traffic, only observe.
 // ===========================================================================
 
@@ -105,46 +106,5 @@ int ka_filter_egress_packets(struct __sk_buff *skb) {
 // Path B: OpenSSL and Go crypto/tls uprobes
 // All SEC() entries are defined inline in:
 //   ks_openssl_uprobes.h  — ks_ssl_write, ks_ssl_ret_write, ks_ssl_read, etc.
-//   go_tls_trace.h        — ka_go_tls_write_*, ka_go_tls_read_*
-// Nothing more to add here; the includes above cover all OpenSSL probes.
+//   go_tls_trace.h        — ka_uprobe_go_tls_{write,read}[_ex]
 // ===========================================================================
-
-
-
-// ===========================================================================
-// Path C: Go crypto/tls uprobes
-// Attached at every ret-instruction offset (discovered by x86/arm64 disassembly
-// in goprobe/go_tls_offsets.go) to avoid Go runtime stack relocation issues
-// that make standard uretprobes unsafe in Go binaries.
-// NOTE: SEC entries are defined inline in go_tls_trace.h
-// ===========================================================================
-
-// ===========================================================================
-// Path C: Go HTTP/2 / gRPC transport header uprobes
-// Attached to Go gRPC and net/http HTTP2 transport methods.
-// Captures :method, :path, :status, content-type directly after HPACK decoding,
-// bypassing BPF-level HPACK stream state tracking.
-// NOTE: SEC entries defined inline in go_http2_trace.h
-// ===========================================================================
-
-SEC("uprobe/operate_headers_server")
-int ka_uprobe_operate_headers_server_entry(struct pt_regs *ctx) {
-    return ka_uprobe_operate_headers_server(ctx);
-}
-
-SEC("uprobe/operate_headers_client")
-int ka_uprobe_operate_headers_client_entry(struct pt_regs *ctx) {
-    return ka_uprobe_operate_headers_client(ctx);
-}
-
-// ===========================================================================
-// Path D: gRPC-C uprobes (libgrpc.so)
-// Targets Python/C++/Ruby/PHP/C# services using the gRPC-C library.
-// Reads grpc_chttp2_stream.method directly from process memory,
-// bypassing HPACK entirely for reliable method extraction.
-// ===========================================================================
-
-SEC("uprobe/grpc_chttp2_maybe_complete_recv_initial_metadata")
-int ka_uprobe_grpc_c_recv_initial_metadata_entry(struct pt_regs *ctx) {
-    return handle_grpc_c_recv_initial_metadata(ctx);
-}
