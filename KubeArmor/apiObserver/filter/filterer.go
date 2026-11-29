@@ -81,8 +81,9 @@ func (f *Filterer) ShouldTraceRequest(url, userAgent string) bool {
 // IsHealthProbe returns true when the request appears to be a Kubernetes
 // liveness/readiness probe.
 func (f *Filterer) IsHealthProbe(url, userAgent, responseBody string) bool {
+	_ = responseBody
 	for _, p := range []string{"/healthz", "/readyz", "/livez", "/health"} {
-		if strings.HasPrefix(url, p) {
+		if url == p || strings.HasPrefix(url, p+"/") || strings.HasPrefix(url, p+"?") {
 			return true
 		}
 	}
@@ -90,9 +91,6 @@ func (f *Filterer) IsHealthProbe(url, userAgent, responseBody string) bool {
 		if strings.Contains(userAgent, ua) {
 			return true
 		}
-	}
-	if strings.Contains(responseBody, `"health":[`) {
-		return true
 	}
 	return false
 }
@@ -108,15 +106,7 @@ func (f *Filterer) IsLoopbackTraffic(srcIP, dstIP string) bool {
 	// Filter non-routable IPs: multicast, link-local, and broadcast.
 	// NOTE: Loopback (127.x) is intentionally allowed to support
 	// kubectl port-forward traffic (e.g. MCP access via gateway).
-	return isNonRoutable(srcIP) || isNonRoutable(dstIP) ||
-		isHostLAN(srcIP) || isHostLAN(dstIP)
-}
-
-// isHostLAN returns true for private LAN IPs that are NOT part of the
-// cluster pod/service CIDR. This filters host traffic (Firefox, NetworkManager)
-// while preserving pod-to-pod and pod-to-service traffic.
-func isHostLAN(ip string) bool {
-	return strings.HasPrefix(ip, "192.168.")
+	return isNonRoutable(srcIP) || isNonRoutable(dstIP)
 }
 
 // isUnresolved returns true when the BPF layer didn't resolve an address.

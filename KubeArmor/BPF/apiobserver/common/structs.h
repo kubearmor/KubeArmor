@@ -27,6 +27,7 @@
 /* Flags shared between BPF and Go. */
 #define TLS_FLAGS_IS_CLIENT_BIT (1 << 0)
 #define TLS_FLAGS_IS_READ_BIT   (1 << 1)
+#define TLS_FLAGS_TRUNCATED_BIT (1 << 2)
 
 const __s32 ks_invalid_fd = -1;
 
@@ -42,8 +43,9 @@ struct ks_address_info {
 };
 
 /* ks_ssl_info — per-operation SSL context, keyed by pid_tgid.
- * Entry probe saves buffer+len; syscall tracepoints fill fd;
- * tcp kprobes fill address_info; return probe emits the chunk. */
+ * Entry probe saves buffer+len and sets in_flight=1; syscall tracepoints
+ * fill fd while in_flight; tcp kprobes fill address_info while in_flight;
+ * return probe clears in_flight and emits the chunk. */
 struct ks_ssl_info {
   uintptr_t buffer;           /* plaintext buffer pointer */
   __u32     buffer_len;       /* number of bytes */
@@ -51,6 +53,8 @@ struct ks_ssl_info {
   __u64     created_at_nano;  /* for TTL-based staleness check */
   struct ks_address_info address_info;
   uintptr_t count_ptr;        /* for SSL_write_ex/SSL_read_ex: pointer to output length */
+  __u8      in_flight;        /* 1 while inside SSL_read/SSL_write, 0 after return */
+  __u8      _pad_inflight[7];
 };
 
 /* ks_tls_chunk — emitted to perf buffer for each SSL data chunk.

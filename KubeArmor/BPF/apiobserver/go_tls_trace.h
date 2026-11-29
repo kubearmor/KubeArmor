@@ -48,20 +48,20 @@
  *   https://go.googlesource.com/go/+/refs/heads/master/src/cmd/compile/abi-internal.md
  *
  * amd64:
- *   R1=AX, R2=CX, R3=DX, R4=BX, R5=BP, R6=SI, R7=DI
+ *   I0=AX, I1=BX, I2=CX, I3=DI, I4=SI, I5=R8, I6=R9
  *   SP=SP, GP(goroutine)=R14
  *
  * arm64:
- *   R1=X0, R2=X1, R3=X2, R4=X3, R5=X4, R6=X5, R7=X6
+ *   I0=X0, I1=X1, I2=X2, I3=X3, I4=X4, I5=X5, I6=X6
  *   SP=SP, GP(goroutine)=X28
  *
  * For crypto/tls.(*Conn).Write(b []byte) (int, error):
- *   Entry: R1=receiver(*Conn), R4=b.ptr, R2=b.len
- *   Return: R1=n(int), R6=err.type, R7=err.ptr
+ *   Entry:  I0=receiver(*Conn), I1=b.ptr, I2=b.len, I3=b.cap
+ *   Return: I0=n(int), I1=err.type, I2=err.data
  *
  * For crypto/tls.(*Conn).Read(b []byte) (int, error):
- *   Entry: R1=receiver(*Conn), R4=b.ptr, R2=b.len
- *   Return: R1=n(int), R6=err.type, R7=err.ptr
+ *   Entry:  I0=receiver(*Conn), I1=b.ptr, I2=b.len, I3=b.cap
+ *   Return: I0=n(int), I1=err.type, I2=err.data
  */
 
 #if defined(__TARGET_ARCH_x86) || defined(__x86_64__)
@@ -78,10 +78,10 @@
 
 /* arm64: struct user_pt_regs is used (defined in api_observer.bpf.c shim) */
 #define GO_TLS_PARAM_RECEIVER(ctx) ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[0])
-#define GO_TLS_PARAM_BUF_PTR(ctx)  ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[3])
-#define GO_TLS_PARAM_BUF_LEN(ctx)  ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[1])
+#define GO_TLS_PARAM_BUF_PTR(ctx)  ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[1])
+#define GO_TLS_PARAM_BUF_LEN(ctx)  ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[2])
 #define GO_TLS_RET_N(ctx)          ((s64)((const volatile struct user_pt_regs *)(ctx))->regs[0])
-#define GO_TLS_RET_ERR_TYPE(ctx)   ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[5])
+#define GO_TLS_RET_ERR_TYPE(ctx)   ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[1])
 #define GO_TLS_GOROUTINE_PTR(ctx)  ((u64)((const volatile struct user_pt_regs *)(ctx))->regs[28])
 #define GO_TLS_SP(ctx)             ((u64)((const volatile struct user_pt_regs *)(ctx))->sp)
 
@@ -158,20 +158,20 @@ go_tls_get_fd(struct pt_regs *ctx, u64 conn_ptr) {
  *   - For connections established before probe attachment, the kprobe
  *     cache is empty (cold start), so the first few chunks get no address
  *
- * Go net.netFD struct layout (standard stdlib, all Go >= 1.9):
- *   offset  0: pfd poll.FD    (size 56 bytes on amd64)
- *              - offset 0:  fdMutex (16 bytes)
- *              - offset 16: Sysfd int
- *   offset 56: family int
- *   offset 60: sotype int
- *   offset 64: isConnected bool
- *   offset 72: net string   (8+8 bytes)
- *   offset 88: laddr net.Addr  (interface: {type 8} + {data 8})
- *   offset 104: raddr net.Addr (interface: {type 8} + {data 8})
+ * Go net.netFD struct layout (standard stdlib, 64-bit, all Go >= 1.9):
+ *   offset   0: pfd poll.FD      (size 56 bytes on 64-bit)
+ *               - offset 0:  fdMutex (16 bytes)
+ *               - offset 16: Sysfd int (8 bytes)
+ *   offset  56: family int       (8 bytes)
+ *   offset  64: sotype int       (8 bytes)
+ *   offset  72: isConnected bool (1 byte + 7 pad)
+ *   offset  80: net string       (8+8 bytes)
+ *   offset  96: laddr net.Addr   (interface: {itab +96} + {data +104})
+ *   offset 112: raddr net.Addr   (interface: {itab +112} + {data +120})
  *
  * For *net.TCPAddr (implements net.Addr):
  *   offset 0:  IP   net.IP ([]byte: {ptr 8, len 8, cap 8} = 24 bytes)
- *   offset 24: Port int    (8 bytes on amd64)
+ *   offset 24: Port int    (8 bytes on amd64/arm64)
  *
  * Returns true if at least one address was populated.
  */
@@ -189,14 +189,14 @@ go_tls_extract_addr_to_info(u64 conn_ptr, struct ks_ssl_info *info) {
   if (!netfd_ptr)
     return false;
 
-  /* Read laddr interface data pointer (at netFD offset +88+8 = +96). */
+  /* Read laddr interface data pointer (at netFD offset +96+8 = +104). */
   void *laddr_data = NULL;
   bpf_probe_read_user(&laddr_data, sizeof(laddr_data),
-                      (void *)((u64)netfd_ptr + 96));
-  /* Read raddr interface data pointer (at netFD offset +104+8 = +112). */
+                      (void *)((u64)netfd_ptr + 104));
+  /* Read raddr interface data pointer (at netFD offset +112+8 = +120). */
   void *raddr_data = NULL;
   bpf_probe_read_user(&raddr_data, sizeof(raddr_data),
-                      (void *)((u64)netfd_ptr + 112));
+                      (void *)((u64)netfd_ptr + 120));
 
   if (!laddr_data && !raddr_data)
     return false;
@@ -269,6 +269,9 @@ go_tls_extract_addr_to_info(u64 conn_ptr, struct ks_ssl_info *info) {
  */
 static __always_inline void
 go_tls_entry(struct pt_regs *ctx, void *context_map) {
+  if (!ka_should_target_cgroup(bpf_get_current_cgroup_id()))
+    return;
+
   u64 pid_tgid = bpf_get_current_pid_tgid();
   u64 pid = pid_tgid >> 32;
 

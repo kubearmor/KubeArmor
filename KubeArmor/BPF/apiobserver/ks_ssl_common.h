@@ -14,6 +14,7 @@
 #include "common/macros.h"
 #include "common/maps.h"
 #include "common/structs.h"
+#include "cgroup_target.h"
 #include "filter_helpers.h"
 
 /* =========================================================================
@@ -178,8 +179,29 @@ struct {
   __type(value, struct ks_go_tls_symaddrs);
 } ks_go_tls_fd_offsets SEC(".maps");
 
+/* Per-TGID allowlist populated by userspace when SSL or Go TLS probes are
+ * attached to a process. Gates high-frequency syscall tracepoints and TCP
+ * kprobes so uninstrumented processes pay only a single hash lookup. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 4096);
+  __type(key, __u32);
+  __type(value, __u8);
+} ks_tracked_tgids SEC(".maps");
 
+/* Per-thread pending FD from read/write/readv/writev syscalls on tracked
+ * processes. Promoted to ks_pid_last_socket_fd / ks_tgid_last_socket_fd only
+ * when tcp_sendmsg/tcp_recvmsg confirms the FD is an actual TCP socket. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 8192);
+  __type(key, __u64);
+  __type(value, __u32);
+} ks_pending_socket_fd SEC(".maps");
 
+static __always_inline int ks_is_tracked_tgid(__u32 tgid) {
+  return bpf_map_lookup_elem(&ks_tracked_tgids, &tgid) != NULL;
+}
 
 /* ---- Helpers ---- */
 
@@ -207,10 +229,10 @@ ks_lookup_ssl_info(struct pt_regs *ctx, void *map_fd, __u64 pid_tgid) {
     if (err != 0)
       return ks_new_ssl_info();
 
-    /* Discard stale entries — the FD may have been reused. */
+    /* Discard stale entries completely (including address_info) — the FD may
+     * have been reused for a different peer. */
     if ((bpf_ktime_get_ns() - info.created_at_nano) > SSL_INFO_MAX_TTL_NANO) {
-      info.fd = ks_invalid_fd;
-      info.created_at_nano = bpf_ktime_get_ns();
+      return ks_new_ssl_info();
     }
   }
 
@@ -309,13 +331,19 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
                                                 int count_bytes, __u64 id,
                                                 __u32 flags) {
 
-  // Namespace filter: drop SSL chunks from filtered cgroups.
-  if (is_ns_filtered()) {
+  __u64 cgroup_id = bpf_get_current_cgroup_id();
+
+  // Cgroup targeting & namespace filter: drop SSL chunks from excluded/filtered cgroups.
+  if (!ka_should_target_cgroup(cgroup_id) || is_ns_filtered()) {
     return;
   }
 
-  if (count_bytes > (TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP))
-    return;
+  /* Clamp oversized SSL writes/reads instead of dropping completely so request
+   * lines and headers at the start of the buffer are still captured. */
+  if (count_bytes > (TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP)) {
+    count_bytes = TLS_CHUNK_SIZE * TLS_MAX_CHUNKS_PER_OP;
+    flags |= TLS_FLAGS_TRUNCATED_BIT;
+  }
 
   struct ks_tls_chunk *chunk;
   int zero = 0;
@@ -329,7 +357,7 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
   /* CRITICAL: populate cgroup_id so the Go side can attribute this chunk
    * to the correct K8s namespace. Without this, all TLS chunks arrive
    * with CgroupID=0, making namespace-based correlation impossible. */
-  chunk->cgroup_id = (__u32)bpf_get_current_cgroup_id();
+  chunk->cgroup_id = (__u32)cgroup_id;
   chunk->pid = id >> 32;
   chunk->tgid = id;
   chunk->len = count_bytes;

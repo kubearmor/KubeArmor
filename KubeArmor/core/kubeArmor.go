@@ -799,7 +799,11 @@ func KubeArmor() {
 			return "", ""
 		}
 
-		apiObs, err := apiobserver.NewAPIObserver(dm.Node, dm.SystemMonitor.PinPath, dm.Logger, resolver, podResolver)
+		pinPath := kl.GetMapRoot()
+		if dm.SystemMonitor != nil {
+			pinPath = dm.SystemMonitor.PinPath
+		}
+		apiObs, err := apiobserver.NewAPIObserver(dm.Node, pinPath, dm.Logger, resolver, podResolver)
 		if err != nil {
 			dm.Logger.Warnf("Failed to initialize API Observer: %v", err)
 		} else {

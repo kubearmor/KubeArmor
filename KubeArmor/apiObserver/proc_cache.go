@@ -133,16 +133,17 @@ func (pc *ProcCache) Diff() (newSnaps []ProcSnapshot, gonePIDs []uint32) {
 			continue // stat failed to produce a valid inode
 		}
 
-		// Skip PIDs already in cache — we've already dispatched them.
-		// Note: we track by PID (not inode) because each process needs its
-		// own ssl_symaddrs BPF map entry (keyed by TGID). The inode is still
-		// carried in the snapshot so individual scanners that attach uprobes
-		// per-binary (Go HTTP/2, gRPC-C) can deduplicate on inode themselves.
+		// Skip PIDs already in cache ONLY if the executable inode matches.
+		// If the inode changed (re-exec or PID reuse between ticks), emit the
+		// PID in both gonePIDs (to release old inode links) and newSnaps.
 		pc.mu.RLock()
-		_, alreadyKnown := pc.byPID[pid]
+		old, alreadyKnown := pc.byPID[pid]
 		pc.mu.RUnlock()
 		if alreadyKnown {
-			continue
+			if old.Inode == inode {
+				continue
+			}
+			gonePIDs = append(gonePIDs, pid)
 		}
 
 		snap := ProcSnapshot{

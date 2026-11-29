@@ -6,39 +6,54 @@ package grpcc
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/ssl"
 )
 
-// offsetsCache memoises OffsetsForLib per canonical library path. The ELF
-// .rodata scan behind OffsetsForLib is expensive, and the same libgrpc.so is
-// typically shared by many processes.
-var (
-	offsetsCacheMu sync.Mutex
-	offsetsCache   = map[string]offsetsResult{}
-)
-
-type offsetsResult struct {
-	offsets GRPCCOffsets
-	err     error
+type libFileKey struct {
+	dev uint64
+	ino uint64
 }
 
-func cachedOffsetsForLib(libPath string) (GRPCCOffsets, error) {
-	offsetsCacheMu.Lock()
-	if r, ok := offsetsCache[libPath]; ok {
+// offsetsCache memoises successful OffsetsForLib results keyed by (dev, ino)
+// so containers with different libgrpc builds at the same path never collide,
+// and in-place upgrades or transient errors are never stuck in cache.
+var (
+	offsetsCacheMu sync.Mutex
+	offsetsCache   = map[libFileKey]GRPCCOffsets{}
+)
+
+func cachedOffsetsForLib(hostPath string) (GRPCCOffsets, error) {
+	var st syscall.Stat_t
+	hasKey := syscall.Stat(hostPath, &st) == nil
+	key := libFileKey{dev: uint64(st.Dev), ino: st.Ino}
+
+	if hasKey {
+		offsetsCacheMu.Lock()
+		if offsets, ok := offsetsCache[key]; ok {
+			offsetsCacheMu.Unlock()
+			return offsets, nil
+		}
 		offsetsCacheMu.Unlock()
-		return r.offsets, r.err
 	}
-	offsetsCacheMu.Unlock()
 
-	offsets, err := OffsetsForLib(libPath)
+	offsets, err := OffsetsForLib(hostPath)
+	if err != nil {
+		// Do not cache failures — transient ENOENT or mid-upgrade libraries
+		// should be retried on subsequent scans.
+		return offsets, err
+	}
 
-	offsetsCacheMu.Lock()
-	offsetsCache[libPath] = offsetsResult{offsets: offsets, err: err}
-	offsetsCacheMu.Unlock()
-	return offsets, err
+	if hasKey {
+		offsetsCacheMu.Lock()
+		offsetsCache[key] = offsets
+		offsetsCacheMu.Unlock()
+	}
+	return offsets, nil
 }
 
 // ScanPID inspects /proc/<pid>/maps of a single process for libgrpc.so and
@@ -46,7 +61,7 @@ func cachedOffsetsForLib(libPath string) (GRPCCOffsets, error) {
 // every process on the host, so it is safe to call once per newly discovered
 // PID from the unified proc walker.
 func ScanPID(pid int) ([]GRPCCTarget, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid)) // #nosec G304 -- integer PID
+	data, err := os.ReadFile(fmt.Sprintf("%s/%d/maps", ssl.ProcRoot, pid)) // #nosec G304 -- integer PID
 	if err != nil {
 		return nil, err // process may have exited
 	}
@@ -67,15 +82,12 @@ func ScanPID(pid int) ([]GRPCCTarget, error) {
 			continue
 		}
 		seen[fields[5]] = true
-		libPath, err := filepath.EvalSymlinks(fields[5])
+		hostPath := ssl.HostPath(pid, fields[5])
+		offsets, err := cachedOffsetsForLib(hostPath)
 		if err != nil {
-			libPath = fields[5]
+			continue // unsupported version or unreadable — caller treats as not-a-target
 		}
-		offsets, err := cachedOffsetsForLib(libPath)
-		if err != nil {
-			continue // unsupported version — caller treats as not-a-target
-		}
-		targets = append(targets, GRPCCTarget{PID: pid, LibPath: libPath, Offsets: offsets})
+		targets = append(targets, GRPCCTarget{PID: pid, LibPath: hostPath, Offsets: offsets})
 	}
 	return targets, nil
 }
@@ -89,23 +101,12 @@ type GRPCCTarget struct {
 
 // ScanProc walks /proc/*/maps for processes using libgrpc.so and returns
 // GRPCCTarget entries for each (pid, libPath) pair whose gRPC-C version is
-// in the versionOffsets table. Processes with unsupported versions are logged
-// by the caller but not returned.
-//
-// ELF scanning is deduplicated: each unique library path is scanned only once
-// regardless of how many processes share it (e.g. multiple Python workers).
+// in the versionOffsets table.
 func ScanProc() ([]GRPCCTarget, error) {
-	dirs, err := os.ReadDir("/proc")
+	dirs, err := os.ReadDir(ssl.ProcRoot)
 	if err != nil {
-		return nil, fmt.Errorf("scan /proc: %w", err)
+		return nil, fmt.Errorf("scan %s: %w", ssl.ProcRoot, err)
 	}
-
-	type libResult struct {
-		offsets GRPCCOffsets
-		err     error
-	}
-	// Cache ELF scan results keyed by canonical library path.
-	libCache := make(map[string]libResult)
 
 	var targets []GRPCCTarget
 	for _, d := range dirs {
@@ -116,52 +117,11 @@ func ScanProc() ([]GRPCCTarget, error) {
 		if err != nil {
 			continue // not a PID directory
 		}
-
-		mapsPath := fmt.Sprintf("/proc/%d/maps", pid)
-		data, err := os.ReadFile(mapsPath) // #nosec G304 -- path is /proc/<integer PID>/maps
+		pidTargets, err := ScanPID(pid)
 		if err != nil {
-			continue // process may have exited between ReadDir and ReadFile
+			continue
 		}
-
-		// Deduplicate multiple mappings of the same library within one process
-		// (e.g. different virtual address ranges for the same .so).
-		seenInProc := make(map[string]bool)
-		for _, line := range strings.Split(string(data), "\n") {
-			if !strings.Contains(line, "libgrpc.so") {
-				continue
-			}
-			fields := strings.Fields(line)
-			if len(fields) < 6 {
-				continue
-			}
-			rawPath := fields[5]
-			if seenInProc[rawPath] {
-				continue
-			}
-			seenInProc[rawPath] = true
-
-			// Resolve symlinks so the cache key is stable across versions.
-			libPath, err := filepath.EvalSymlinks(rawPath)
-			if err != nil {
-				libPath = rawPath
-			}
-
-			res, cached := libCache[libPath]
-			if !cached {
-				offsets, err := OffsetsForLib(libPath)
-				res = libResult{offsets: offsets, err: err}
-				libCache[libPath] = res
-			}
-			if res.err != nil {
-				// Caller logs unsupported versions — we just skip.
-				continue
-			}
-			targets = append(targets, GRPCCTarget{
-				PID:     pid,
-				LibPath: libPath,
-				Offsets: res.offsets,
-			})
-		}
+		targets = append(targets, pidTargets...)
 	}
 	return targets, nil
 }

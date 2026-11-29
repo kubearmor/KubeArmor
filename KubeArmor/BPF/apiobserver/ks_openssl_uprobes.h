@@ -44,18 +44,21 @@ ks_get_count_bytes(struct pt_regs *ctx, struct ks_ssl_info *info) {
 static __always_inline void
 ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
               int num, void *map_fd, uintptr_t count_ptr) {
+  if (!ka_should_target_cgroup(bpf_get_current_cgroup_id()))
+    return;
+
   __u64 id = bpf_get_current_pid_tgid();
 
   /* Reuse existing info if fresh (for double-read pattern). */
   struct ks_ssl_info info = ks_lookup_ssl_info(ctx, map_fd, id);
   info.count_ptr = count_ptr;
   info.buffer = buffer;
+  info.in_flight = 1;
 
   /* Strategy B: extract FD directly from SSL struct via rbio->num walk.
-   * Used for Java/Netty with BoringSSL where the nested syscall uses
-   * sendmsg/recvmsg. The per-TGID offsets are populated by userspace
-   * when a BoringSSL library is discovered in /proc/<pid>/maps. */
-  if (ssl != NULL && info.fd == ks_invalid_fd) {
+   * Always run when offsets exist so switching SSL objects or buffered reads
+   * on the same thread refresh info.fd rather than sticking to an old FD. */
+  if (ssl != NULL) {
     __u32 tgid = id >> 32;
     struct ssl_symaddrs *addrs = bpf_map_lookup_elem(&ssl_symaddrs, &tgid);
     if (addrs != NULL) {
@@ -73,23 +76,14 @@ ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
     }
   }
 
-  /* Pre-populate address from the persistent per-FD cache.
-   *
-   * On keep-alive HTTPS connections, subsequent SSL_read calls after
-   * the first one serve data from OpenSSL's internal TLS record buffer
-   * without calling recv() — so tcp_recvmsg never fires and the address
-   * would stay family=0 causing the chunk to be dropped.
-   *
-   * ks_openssl_conn_addr is written the FIRST time tcp_recvmsg fires for
-   * a given (pid,fd). We seed info.address_info from it here so that all
-   * subsequent SSL calls on the same FD already carry the correct address
-   * before tcp_recvmsg has a chance to fire (or not). */
-  if (info.fd != ks_invalid_fd && info.address_info.family == 0) {
+  /* Refresh address from the persistent per-FD cache whenever the FD is known
+   * (not only when family == 0) so switching FDs or reusing a stale thread
+   * slot never carries over another connection's peer address. */
+  if (info.fd != ks_invalid_fd) {
     __u32 pid = id >> 32;
     __u64 fd_key = (__u64)pid << 32 | (__u32)info.fd;
     struct ks_address_info *cached = bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key);
     if (cached != NULL && cached->family != 0) {
-      /* Copy cached address into the ssl_info so tcp_recvmsg is optional. */
       info.address_info.family = cached->family;
       if (cached->family == AF_INET) {
         info.address_info.saddr4 = cached->saddr4;
@@ -119,8 +113,10 @@ ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
   struct ks_ssl_info info;
   long err = bpf_probe_read(&info, sizeof(struct ks_ssl_info), info_ptr);
 
-  /* Don't delete map entry — needed for double-read pattern.
-   * LRU eviction handles cleanup. */
+  /* Mark no longer in flight so subsequent non-SSL syscalls on this thread
+   * cannot overwrite info.fd / address_info, while keeping the entry for the
+   * OpenSSL double-read pattern. */
+  info_ptr->in_flight = 0;
 
   if (err != 0)
     return;
@@ -157,63 +153,72 @@ ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
 /* ---- SEC entries ---- */
 
 SEC("uprobe/ks_ssl_write")
-void ks_ssl_write(struct pt_regs *ctx) {
+int ks_ssl_write(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, 0);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_write")
-void ks_ssl_ret_write(struct pt_regs *ctx) {
+int ks_ssl_ret_write(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_write_context, 0);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_read")
-void ks_ssl_read(struct pt_regs *ctx) {
+int ks_ssl_read(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, 0);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_read")
-void ks_ssl_ret_read(struct pt_regs *ctx) {
+int ks_ssl_ret_read(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_read_context, TLS_FLAGS_IS_READ_BIT);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_write_ex")
-void ks_ssl_write_ex(struct pt_regs *ctx) {
+int ks_ssl_write_ex(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t written = PT_REGS_PARM4(ctx);
   ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, written);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_write_ex")
-void ks_ssl_ret_write_ex(struct pt_regs *ctx) {
+int ks_ssl_ret_write_ex(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_write_context, 0);
+  return 0;
 }
 
 SEC("uprobe/ks_ssl_read_ex")
-void ks_ssl_read_ex(struct pt_regs *ctx) {
+int ks_ssl_read_ex(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t readbytes = PT_REGS_PARM4(ctx);
   ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, readbytes);
+  return 0;
 }
 
 SEC("uretprobe/ks_ssl_ret_read_ex")
-void ks_ssl_ret_read_ex(struct pt_regs *ctx) {
+int ks_ssl_ret_read_ex(struct pt_regs *ctx) {
   ks_ssl_uretprobe(ctx, &ks_openssl_read_context, TLS_FLAGS_IS_READ_BIT);
+  return 0;
 }
 
 /* SSL_pending — proactively captures context for upcoming SSL_read.
  * Important for the double-read pattern. */
 SEC("uprobe/ks_ssl_pending")
-void ks_ssl_pending(struct pt_regs *ctx) {
+int ks_ssl_pending(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   ks_ssl_uprobe(ctx, ssl, 0, 0, &ks_openssl_read_context, 0);
+  return 0;
 }

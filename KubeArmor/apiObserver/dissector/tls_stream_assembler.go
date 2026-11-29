@@ -108,6 +108,10 @@ func newTlsStreamAssembler(d *Dissector) *TlsStreamAssembler {
 	return asm
 }
 
+// maxPendingChunksPerConn caps buffered TLS chunks per connection to bound
+// memory if a single stream bursts faster than flushLoop drains it.
+const maxPendingChunksPerConn = 2048
+
 // Deliver accepts a TLS chunk and buffers it for timestamp-sorted delivery.
 func (asm *TlsStreamAssembler) Deliver(chunk *events.TlsChunkEvent, info streamInfo) {
 	if len(chunk.Data) == 0 {
@@ -141,38 +145,27 @@ func (asm *TlsStreamAssembler) Deliver(chunk *events.TlsChunkEvent, info streamI
 	asm.mu.Unlock()
 
 	now := time.Now()
-
+	payload := chunk.Data
 	if hasPreface {
-		// Strip preface, deliver remaining data if any
-		remaining := chunk.Data[len(h2Preface):]
-		if len(remaining) > 0 {
-			conn.mu.Lock()
-			conn.pending = append(conn.pending, &asmChunk{
-				timestamp: chunk.Timestamp,
-				start:     chunk.Start,
-				data:      remaining,
-				isRequest: isRequest,
-				info:      info,
-				wallClock: now,
-			})
-			conn.lastSeen = now
-			conn.hasPending.Store(true)
-			conn.mu.Unlock()
+		payload = chunk.Data[len(h2Preface):]
+		if len(payload) == 0 {
+			return
 		}
-		return
 	}
 
 	conn.mu.Lock()
-	conn.pending = append(conn.pending, &asmChunk{
-		timestamp: chunk.Timestamp,
-		start:     chunk.Start,
-		data:      chunk.Data,
-		isRequest: isRequest,
-		info:      info,
-		wallClock: now,
-	})
-	conn.lastSeen = now
-	conn.hasPending.Store(true)
+	if !conn.closed && len(conn.pending) < maxPendingChunksPerConn {
+		conn.pending = append(conn.pending, &asmChunk{
+			timestamp: chunk.Timestamp,
+			start:     chunk.Start,
+			data:      payload,
+			isRequest: isRequest,
+			info:      info,
+			wallClock: now,
+		})
+		conn.lastSeen = now
+		conn.hasPending.Store(true)
+	}
 	conn.mu.Unlock()
 }
 
@@ -231,12 +224,37 @@ func (asm *TlsStreamAssembler) resetConn(key connKey) {
 	}
 }
 
+// closeAllConns closes all active connections so parser goroutines exit.
+func (asm *TlsStreamAssembler) closeAllConns() {
+	asm.mu.Lock()
+	conns := make([]*asmConn, 0, len(asm.conns))
+	for k, c := range asm.conns {
+		conns = append(conns, c)
+		delete(asm.conns, k)
+	}
+	asm.mu.Unlock()
+
+	for _, conn := range conns {
+		conn.mu.Lock()
+		conn.closed = true
+		conn.mu.Unlock()
+		_ = conn.reqWriter.Close()
+		_ = conn.respWriter.Close()
+	}
+}
+
 // flushLoop periodically sorts and delivers buffered chunks to pipes.
 func (asm *TlsStreamAssembler) flushLoop() {
 	ticker := time.NewTicker(asm.flushInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		asm.flushAll()
+	for {
+		select {
+		case <-ticker.C:
+			asm.flushAll()
+		case <-asm.dissector.stop:
+			asm.closeAllConns()
+			return
+		}
 	}
 }
 
@@ -331,21 +349,26 @@ func (asm *TlsStreamAssembler) flushConn(conn *asmConn) {
 func (asm *TlsStreamAssembler) gcLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		cutoff := time.Now().Add(-60 * time.Second)
-		asm.mu.Lock()
-		var stale []connKey
-		for key, conn := range asm.conns {
-			conn.mu.Lock()
-			if conn.lastSeen.Before(cutoff) {
-				stale = append(stale, key)
+	for {
+		select {
+		case <-ticker.C:
+			cutoff := time.Now().Add(-60 * time.Second)
+			asm.mu.Lock()
+			var stale []connKey
+			for key, conn := range asm.conns {
+				conn.mu.Lock()
+				if conn.lastSeen.Before(cutoff) {
+					stale = append(stale, key)
+				}
+				conn.mu.Unlock()
 			}
-			conn.mu.Unlock()
-		}
-		asm.mu.Unlock()
+			asm.mu.Unlock()
 
-		for _, key := range stale {
-			asm.resetConn(key)
+			for _, key := range stale {
+				asm.resetConn(key)
+			}
+		case <-asm.dissector.stop:
+			return
 		}
 	}
 }
@@ -359,6 +382,14 @@ func (asm *TlsStreamAssembler) gcLoop() {
 // Because the pipe delivers bytes in timestamp-sorted order, the HPACK decoder
 // stays perfectly in sync with the encoder's state.
 func (asm *TlsStreamAssembler) parseH2Stream(conn *asmConn, reader *io.PipeReader, isRequest bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			asm.log.Warnf("[TLS-ASM] panic recovered in parseH2Stream key=%s isRequest=%v: %v",
+				conn.key, isRequest, r)
+			asm.resetConn(conn.key)
+		}
+	}()
+
 	dec := hpack.NewDecoder(4096, nil)
 
 	// Use a bufio.Reader to allow peeking without consuming.
@@ -417,11 +448,14 @@ func (asm *TlsStreamAssembler) processFrame(conn *asmConn, frame http2.Frame, is
 		asm.processData(conn, f, isRequest)
 	case *http2.RSTStreamFrame:
 		conn.mu.Lock()
-		if s, ok := conn.streams[f.StreamID]; ok {
-			asm.emitEvent(s, conn)
+		s, ok := conn.streams[f.StreamID]
+		if ok {
 			delete(conn.streams, f.StreamID)
 		}
 		conn.mu.Unlock()
+		if ok {
+			asm.emitEvent(s, conn)
+		}
 	case *http2.SettingsFrame:
 		// SETTINGS frames are connection-level control; log but don't process.
 		asm.log.Debugf("[TLS-ASM] SETTINGS frame on key=%s isRequest=%v ack=%v -- Not Processing",
@@ -482,9 +516,8 @@ func (conn *asmConn) getOrCreateStream(sid uint32, info streamInfo) *h2AsmStream
 func (asm *TlsStreamAssembler) processHeaders(conn *asmConn, f *http2.MetaHeadersFrame, isRequest bool) {
 	sid := f.StreamID
 
+	var toEmit *h2AsmStream
 	conn.mu.Lock()
-	defer conn.mu.Unlock()
-
 	s := conn.getOrCreateStream(sid, conn.info)
 
 	// Determine if request or response from frame content.
@@ -538,18 +571,23 @@ func (asm *TlsStreamAssembler) processHeaders(conn *asmConn, f *http2.MetaHeader
 			}
 		}
 		if f.StreamEnded() {
-			asm.emitEvent(s, conn)
+			toEmit = s
 			delete(conn.streams, sid)
 		}
+	}
+	conn.mu.Unlock()
+
+	if toEmit != nil {
+		asm.emitEvent(toEmit, conn)
 	}
 }
 
 func (asm *TlsStreamAssembler) processData(conn *asmConn, f *http2.DataFrame, isRequest bool) {
+	var toEmit *h2AsmStream
 	conn.mu.Lock()
-	defer conn.mu.Unlock()
-
 	s, ok := conn.streams[f.StreamID]
 	if !ok {
+		conn.mu.Unlock()
 		return
 	}
 
@@ -557,22 +595,33 @@ func (asm *TlsStreamAssembler) processData(conn *asmConn, f *http2.DataFrame, is
 	maxBody := asm.dissector.cfg.MaxBodySize
 
 	if isRequest {
-		if s.reqBodyBuf.Len() < maxBody {
+		if rem := maxBody - s.reqBodyBuf.Len(); rem > 0 {
+			if len(data) > rem {
+				data = data[:rem]
+			}
 			s.reqBodyBuf.Write(data)
 		}
 	} else {
-		if s.respBodyBuf.Len() < maxBody {
+		if rem := maxBody - s.respBodyBuf.Len(); rem > 0 {
+			if len(data) > rem {
+				data = data[:rem]
+			}
 			s.respBodyBuf.Write(data)
 		}
 		if f.StreamEnded() {
-			asm.emitEvent(s, conn)
+			toEmit = s
 			delete(conn.streams, f.StreamID)
 		}
+	}
+	conn.mu.Unlock()
+
+	if toEmit != nil {
+		asm.emitEvent(toEmit, conn)
 	}
 }
 
 // emitEvent builds and delivers a pb.APIEvent for a completed HTTP/2 stream.
-// Must be called with conn.mu held.
+// The stream has already been detached from conn.streams, so conn.mu is not held.
 func (asm *TlsStreamAssembler) emitEvent(s *h2AsmStream, conn *asmConn) {
 	if s.reqMethod == "" && s.reqPath == "" {
 		asm.log.Debugf("[TLS-ASM] DROP incomplete stream key=%s (no method or path)", conn.key)

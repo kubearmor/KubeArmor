@@ -76,6 +76,9 @@ spec:
         terminationMessagePolicy: File
         volumeMounts:
         {{- toYaml .Values.kubearmor.commonMounts | trim | nindent 10 }}
+        {{- if .Values.kubearmorConfigMap.enableAPIObserver }}
+          {{- toYaml (list (dict "mountPath" "/sys/kernel/tracing" "name" "sys-kernel-tracing-path")) | trim | nindent 10 }}
+        {{- end }}
         {{- if .Values.tls.enabled -}}
           {{- toYaml .Values.kubearmor.tls.kubearmorCACertVolumeMount | trim | nindent 10 }}
         {{- end -}}
@@ -149,6 +152,9 @@ spec:
       terminationGracePeriodSeconds: 30
       volumes:
       {{- toYaml .Values.kubearmor.commonVolumes | trim | nindent 8}}
+      {{- if .Values.kubearmorConfigMap.enableAPIObserver }}
+        {{- toYaml (list (dict "hostPath" (dict "path" "/sys/kernel/tracing" "type" "Directory") "name" "sys-kernel-tracing-path")) | trim | nindent 8 }}
+      {{- end }}
       {{- if .Values.tls.enabled -}}
         {{- toYaml .Values.kubearmor.tls.kubearmorCACertVolume | trim | nindent 8 }}
       {{- end -}}

@@ -4,6 +4,7 @@
 package poller
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -11,20 +12,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
+
+	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 )
 
-// pktChunk is the Go-side mirror of struct ka_pkt from packet_sniffer.h.
-// Must match the BPF layout byte-for-byte (little-endian, no padding surprises).
+// pktChunkHdr is the fixed 44-byte Go-side mirror of struct ka_pkt's header
+// from packet_sniffer.h (before buf[]). Variable-length perf records contain
+// pktChunkHdrSize + chunk.Len bytes.
 //
 // Layout:
 //
 //	offset  0: u64 timestamp
 //	offset  8: u64 cgroup_id
-//	offset 16: u64 id          (monotonic packet ID)
+//	offset 16: u64 id          (monotonic per-CPU packet ID)
 //	offset 24: u32 len         (bytes in buf[] for this chunk)
 //	offset 28: u32 tot_len     (total uncompressed packet length)
 //	offset 32: u32 counter     (remaining bytes)
@@ -33,23 +36,13 @@ import (
 //	offset 40: u16 ip_hdr_type (ETH_P_IP or ETH_P_IPV6)
 //	offset 42: u8  direction   (PKT_DIR_RECEIVED=0, PKT_DIR_SENT=1)
 //	offset 43: u8  _pad
-//	offset 44: u8  buf[4080]
-//
-// pktChunkBufLen is the payload buffer size per chunk (must match PKT_PART_LEN in BPF).
-// pktChunkHdrSize is the sum of all header fields in struct ka_pkt (before buf[]).
-// pktChunkMinSize is the minimum valid record size from the perf buffer.
-// NOTE: sizeof(struct ka_pkt) in C is 4128 (4124 raw + 4 trailing alignment padding to
-// satisfy 8-byte alignment from the leading __u64 fields). The BPF program emits
-// sizeof(struct ka_pkt) = 4128 bytes per record. We accept any size >= pktChunkMinSize
-// so that both the exact C size (4128) and any future changes are handled gracefully.
+//	offset 44: u8  buf[len]    (up to PKT_PART_LEN=4080 bytes)
 const (
 	pktChunkBufLen  = 4080
-	pktChunkHdrSize = 44                               // 3×u64 + 3×u32 + 3×u16 + 2×u8 = 44 bytes
-	pktChunkMinSize = pktChunkHdrSize + pktChunkBufLen // 4124 bytes (raw)
-	pktChunkBPFSize = 4128                             // actual sizeof(struct ka_pkt) in C (padded to 8-byte alignment)
+	pktChunkHdrSize = 44 // 3×u64 + 3×u32 + 3×u16 + 2×u8 = 44 bytes
 )
 
-type pktChunk struct {
+type pktChunkHdr struct {
 	Timestamp uint64
 	CgroupID  uint64
 	ID        uint64
@@ -60,8 +53,6 @@ type pktChunk struct {
 	Last      uint16
 	IPHdrType uint16
 	Direction uint8
-	_pad      uint8 //nolint:structcheck
-	Buf       [pktChunkBufLen]uint8
 }
 
 // RawPacket is a fully reassembled network packet delivered to the consumer.
@@ -141,9 +132,11 @@ type PacketsPoller struct {
 	pktsMapsMu sync.Mutex
 	maxCPUs    int
 
-	// Worker pool for heavy-weight packet processing.
-	workerJobs chan *RawPacket
-	workerPool []chan struct{}
+	// Worker pool for heavy-weight packet processing, sharded by flow hash
+	// so packets of the same TCP connection stay strictly ordered.
+	workerShards []chan *RawPacket
+	workerJobs   chan *RawPacket
+	workerPool   []chan struct{}
 
 	// Lifecycle.
 	stopCleanup chan struct{}
@@ -233,17 +226,20 @@ func (p *PacketsPoller) Stats() PacketsPollerStats {
 	}
 }
 
-// startWorkerPool launches per-CPU workers that call onPacket.
+// startWorkerPool launches sharded workers that call onPacket while keeping
+// all packets of a TCP/UDP connection on the same worker goroutine in order.
 func (p *PacketsPoller) startWorkerPool() {
 	numWorkers := runtime.NumCPU()
-	p.workerJobs = make(chan *RawPacket, numWorkers*512)
+	p.workerShards = make([]chan *RawPacket, numWorkers)
 	p.workerPool = make([]chan struct{}, numWorkers)
 	for i := 0; i < numWorkers; i++ {
+		ch := make(chan *RawPacket, 512)
 		done := make(chan struct{})
+		p.workerShards[i] = ch
 		p.workerPool[i] = done
-		go func(done chan struct{}) {
+		go func(ch chan *RawPacket, done chan struct{}) {
 			defer close(done)
-			for pkt := range p.workerJobs {
+			for pkt := range ch {
 				if p.onPacket != nil {
 					p.onPacket(pkt)
 				}
@@ -251,15 +247,65 @@ func (p *PacketsPoller) startWorkerPool() {
 				// The dissector copies any data it retains, so this is safe.
 				pkt.Release()
 			}
-		}(done)
+		}(ch, done)
 	}
 }
 
 // stopWorkerPool drains and closes the worker pool.
 func (p *PacketsPoller) stopWorkerPool() {
-	close(p.workerJobs)
+	for _, ch := range p.workerShards {
+		close(ch)
+	}
+	if p.workerJobs != nil {
+		close(p.workerJobs)
+	}
 	for _, done := range p.workerPool {
 		<-done
+	}
+}
+
+// flowHash computes a symmetric 4-tuple hash so both directions of a connection
+// always map to the same worker shard.
+func (pkt *RawPacket) flowHash() uint32 {
+	data := pkt.Data
+	switch pkt.IPHdrType {
+	case 0x0800: // IPv4
+		if len(data) < 20 {
+			return 0
+		}
+		ihl := int(data[0]&0x0f) * 4
+		ipSum := binary.BigEndian.Uint32(data[12:16]) + binary.BigEndian.Uint32(data[16:20])
+		var portSum uint32
+		if ihl >= 20 && len(data) >= ihl+4 {
+			portSum = uint32(binary.BigEndian.Uint16(data[ihl:ihl+2])) +
+				uint32(binary.BigEndian.Uint16(data[ihl+2:ihl+4]))
+		}
+		return ipSum ^ (portSum * 2654435761)
+	case 0x86DD: // IPv6
+		if len(data) < 44 {
+			return 0
+		}
+		ipSum := binary.BigEndian.Uint32(data[20:24]) + binary.BigEndian.Uint32(data[36:40])
+		portSum := uint32(binary.BigEndian.Uint16(data[40:42])) +
+			uint32(binary.BigEndian.Uint16(data[42:44]))
+		return ipSum ^ (portSum * 2654435761)
+	default:
+		return 0
+	}
+}
+
+func (p *PacketsPoller) enqueuePacket(pkt *RawPacket) {
+	var ch chan *RawPacket
+	if n := len(p.workerShards); n > 0 {
+		ch = p.workerShards[pkt.flowHash()%uint32(n)]
+	} else {
+		ch = p.workerJobs
+	}
+	select {
+	case ch <- pkt:
+	default:
+		pkt.Release()
+		atomic.AddUint64(&p.stats.WorkerDrops, 1)
 	}
 }
 
@@ -295,10 +341,15 @@ func (p *PacketsPoller) poll() {
 	p.chunksReader.SetDeadline(time.Unix(1, 0))
 	var empty perf.Record
 	for {
-		if err := p.chunksReader.ReadInto(&empty); errors.Is(err, os.ErrDeadlineExceeded) {
+		if err := p.chunksReader.ReadInto(&empty); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				break
+			}
+			if errors.Is(err, perf.ErrClosed) {
+				return
+			}
+			kg.Warnf("PacketsPoller: startup drain read error: %v", err)
 			break
-		} else if err != nil {
-			return
 		}
 	}
 	p.chunksReader.SetDeadline(time.Time{})
@@ -308,7 +359,9 @@ func (p *PacketsPoller) poll() {
 			if errors.Is(err, perf.ErrClosed) {
 				return
 			}
-			return
+			kg.Warnf("PacketsPoller: perf read error (continuing): %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 
 		if p.reusableRec.LostSamples != 0 {
@@ -335,24 +388,35 @@ func (p *PacketsPoller) poll() {
 	}
 }
 
-// handleChunk processes a single perf record, either dispatching a single-chunk
-// packet immediately or accumulating it in the per-CPU reassembly map.
+// handleChunk processes a single variable-length perf record, either
+// dispatching a single-chunk packet immediately or accumulating it in the
+// per-CPU reassembly map.
 func (p *PacketsPoller) handleChunk(rec *perf.Record) (bool, error) {
 	data := rec.RawSample
-	// BPF emits sizeof(struct ka_pkt) = 4128 bytes (4124 raw + 4 trailing pad).
-	// Accept anything >= pktChunkMinSize so we handle both the padded C size
-	// and any exact-size variants.
-	if len(data) < pktChunkMinSize {
-		return false, fmt.Errorf("chunk too small: %d < %d", len(data), pktChunkMinSize)
+	if len(data) < pktChunkHdrSize {
+		return false, fmt.Errorf("chunk too small: %d < %d", len(data), pktChunkHdrSize)
 	}
+
+	hdr := pktChunkHdr{
+		Timestamp: binary.LittleEndian.Uint64(data[0:8]),
+		CgroupID:  binary.LittleEndian.Uint64(data[8:16]),
+		ID:        binary.LittleEndian.Uint64(data[16:24]),
+		Len:       binary.LittleEndian.Uint32(data[24:28]),
+		TotLen:    binary.LittleEndian.Uint32(data[28:32]),
+		Counter:   binary.LittleEndian.Uint32(data[32:36]),
+		Num:       binary.LittleEndian.Uint16(data[36:38]),
+		Last:      binary.LittleEndian.Uint16(data[38:40]),
+		IPHdrType: binary.LittleEndian.Uint16(data[40:42]),
+		Direction: data[42],
+	}
+
+	if hdr.Len == 0 || hdr.Len > pktChunkBufLen || int(hdr.Len) > len(data)-pktChunkHdrSize {
+		return false, fmt.Errorf("invalid chunk len %d (available %d)", hdr.Len, len(data)-pktChunkHdrSize)
+	}
+	payload := data[pktChunkHdrSize : pktChunkHdrSize+int(hdr.Len)]
 
 	p.pktsMapsMu.Lock()
 	defer p.pktsMapsMu.Unlock()
-
-	// Zero-copy cast: data is owned by the perf.Record buffer which stays
-	// valid until the next ReadInto call.
-	// #nosec G103
-	chunk := (*pktChunk)(unsafe.Pointer(&data[0]))
 
 	cpu := rec.CPU
 	if cpu < 0 || cpu >= p.maxCPUs {
@@ -361,52 +425,44 @@ func (p *PacketsPoller) handleChunk(rec *perf.Record) (bool, error) {
 	cpuMap := p.pktsMaps[cpu]
 
 	// Fast path: single-chunk packet (Num=0, Last=1).
-	if chunk.Num == 0 && chunk.Last != 0 {
-		pkt := p.buildPacket(chunk, chunk.Buf[:chunk.Len])
-		select {
-		case p.workerJobs <- pkt:
-		default:
-			atomic.AddUint64(&p.stats.WorkerDrops, 1)
-		}
+	if hdr.Num == 0 && hdr.Last != 0 {
+		pkt := p.buildPacket(&hdr, payload)
+		p.enqueuePacket(pkt)
 		atomic.AddUint64(&p.stats.PacketsGot, 1)
 		return true, nil
 	}
 
 	// Multi-chunk path: find or create the in-flight buffer.
-	buf, ok := cpuMap[chunk.ID]
+	buf, ok := cpuMap[hdr.ID]
 	if !ok {
 		buf = pktBufferPool.Get().(*pktBuffer)
-		buf.id = chunk.ID
+		buf.id = hdr.ID
 		buf.num = 0
 		buf.len = 0
-		buf.ipHdrType = chunk.IPHdrType
-		buf.direction = chunk.Direction
-		buf.cgroupID = chunk.CgroupID
-		buf.timestamp = chunk.Timestamp
+		buf.ipHdrType = hdr.IPHdrType
+		buf.direction = hdr.Direction
+		buf.cgroupID = hdr.CgroupID
+		buf.timestamp = hdr.Timestamp
 		buf.firstSeen = time.Now()
-		cpuMap[chunk.ID] = buf
+		cpuMap[hdr.ID] = buf
 	}
 
-	// Sequence check: drop if chunk arrived out of order.
-	if chunk.Num != buf.num {
+	// Sequence and capacity checks: drop if out-of-order or exceeds buffer.
+	if hdr.Num != buf.num || int(buf.len)+len(payload) > len(buf.buf) {
 		pktBufferPool.Put(buf)
-		delete(cpuMap, chunk.ID)
+		delete(cpuMap, hdr.ID)
 		return false, nil
 	}
 
 	// Append chunk data.
-	copy(buf.buf[buf.len:], chunk.Buf[:chunk.Len])
-	buf.len += chunk.Len
+	copy(buf.buf[buf.len:], payload)
+	buf.len += hdr.Len
 	buf.num++
 
-	if chunk.Last != 0 {
-		pkt := p.buildPacket(chunk, buf.buf[:buf.len])
-		select {
-		case p.workerJobs <- pkt:
-		default:
-			atomic.AddUint64(&p.stats.WorkerDrops, 1)
-		}
-		delete(cpuMap, chunk.ID)
+	if hdr.Last != 0 {
+		pkt := p.buildPacket(&hdr, buf.buf[:buf.len])
+		p.enqueuePacket(pkt)
+		delete(cpuMap, hdr.ID)
 		pktBufferPool.Put(buf)
 		atomic.AddUint64(&p.stats.PacketsGot, 1)
 	}
@@ -416,10 +472,10 @@ func (p *PacketsPoller) handleChunk(rec *perf.Record) (bool, error) {
 // buildPacket constructs a RawPacket from chunk metadata and raw IP bytes.
 // It acquires a RawPacket from rawPacketPool, reusing the Data backing slice
 // where possible. The caller must call pkt.Release() when done.
-func (p *PacketsPoller) buildPacket(chunk *pktChunk, data []byte) *RawPacket {
+func (p *PacketsPoller) buildPacket(hdr *pktChunkHdr, data []byte) *RawPacket {
 	var ts time.Time
-	if chunk.Timestamp != 0 {
-		ts = time.Unix(0, int64(chunk.Timestamp))
+	if hdr.Timestamp != 0 {
+		ts = time.Unix(0, int64(hdr.Timestamp))
 	} else {
 		ts = time.Now()
 	}
@@ -433,9 +489,9 @@ func (p *PacketsPoller) buildPacket(chunk *pktChunk, data []byte) *RawPacket {
 	}
 	copy(pkt.Data, data)
 	pkt.Timestamp = ts
-	pkt.CgroupID = chunk.CgroupID
-	pkt.Direction = chunk.Direction
-	pkt.IPHdrType = chunk.IPHdrType
+	pkt.CgroupID = hdr.CgroupID
+	pkt.Direction = hdr.Direction
+	pkt.IPHdrType = hdr.IPHdrType
 	return pkt
 }
 
