@@ -266,16 +266,15 @@ func isSharedRunDir(dir string) bool {
 func genRuntimeVolumes(runtime, runtimeSocket, nriSocket string) (vol []corev1.Volume, volMnt []corev1.VolumeMount) {
 	// lookup socket
 	if socket, ok := runtimeSocketPath(runtime, runtimeSocket); ok {
-		// Mount the socket's parent directory instead of the file.
-		// Socket files are recreated on runtime restart (new inode),
-		// so file mounts can become stale, while directory mounts stay valid.
-		// The directory is mounted at its host path so that the socket path
-		// passed via -criSocket is the same on the host and in the container.
 		socketDir := filepath.Dir(socket)
 		if isSharedRunDir(socketDir) {
-			// The socket lives directly in /run or /var/run. Mounting that whole directory
-			// (read-only) would shadow /var/run/secrets/kubernetes.io/serviceaccount and make
-			// the container fail to start, so mount only the socket file.
+			// The socket (e.g. /run/docker.sock or /var/run/docker.sock) lives directly in /run
+			// or /var/run. Mounting that whole directory at its host path would shadow
+			// /var/run/secrets/kubernetes.io/serviceaccount, and mounting it under an alternate
+			// prefix (like /host/run) breaks DockerHandler in KubeArmor (which initializes the
+			// Docker client via client.FromEnv and dials /var/run/docker.sock rather than
+			// -criSocket). Mount the socket file directly; on a dockerd restart, kubelet
+			// recreates the container sandbox and re-mounts the new socket inode.
 			vol = append(vol, corev1.Volume{
 				Name: runtime + "-socket",
 				VolumeSource: corev1.VolumeSource{
@@ -291,6 +290,9 @@ func genRuntimeVolumes(runtime, runtimeSocket, nriSocket string) (vol []corev1.V
 				ReadOnly:  true,
 			})
 		} else {
+			// For runtime-owned subdirectories (e.g. /run/containerd, /run/k3s/containerd,
+			// /run/crio), mount the parent directory at its host path so socket recreation
+			// on daemon restart stays valid and -criSocket matches the host path.
 			vol = append(vol, corev1.Volume{
 				Name: runtime + "-socket",
 				VolumeSource: corev1.VolumeSource{
