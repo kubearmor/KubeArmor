@@ -1446,6 +1446,9 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 					secPolicy.Spec.Process.MatchPaths[idx].Action = secPolicy.Spec.Process.Action
 				} else {
 					secPolicy.Spec.Process.MatchPaths[idx].Action = secPolicy.Spec.Action
+					if specActionDefaulted {
+						dm.Logger.Warnf("Host policy %s: process rule %d has no explicit action, defaulting to Block", secPolicy.Metadata["policyName"], idx)
+					}
 				}
 			}
 		}
@@ -1482,6 +1485,9 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 					secPolicy.Spec.Process.MatchDirectories[idx].Action = secPolicy.Spec.Process.Action
 				} else {
 					secPolicy.Spec.Process.MatchDirectories[idx].Action = secPolicy.Spec.Action
+					if specActionDefaulted {
+						dm.Logger.Warnf("Host policy %s: process directory rule %d has no explicit action, defaulting to Block", secPolicy.Metadata["policyName"], idx)
+					}
 				}
 			}
 		}
@@ -1518,6 +1524,9 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 					secPolicy.Spec.Process.MatchPatterns[idx].Action = secPolicy.Spec.Process.Action
 				} else {
 					secPolicy.Spec.Process.MatchPatterns[idx].Action = secPolicy.Spec.Action
+					if specActionDefaulted {
+						dm.Logger.Warnf("Host policy %s: process pattern rule %d has no explicit action, defaulting to Block", secPolicy.Metadata["policyName"], idx)
+					}
 				}
 			}
 		}
@@ -2647,6 +2656,9 @@ func (dm *KubeArmorDaemon) ParseAndUpdateHostSecurityPolicy(event tp.K8sKubeArmo
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchProtocols)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchDNSQueries)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Capabilities.MatchCapabilities)
+
+	// Track whether the spec-level action was unset.
+	specActionDefaulted := secPolicy.Spec.Action == ""
 
 	switch secPolicy.Spec.Action {
 	case "allow":
