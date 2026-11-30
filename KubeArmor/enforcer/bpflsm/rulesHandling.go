@@ -494,6 +494,9 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 		// We create the inner map only when we have policies specific to that
 		be.Logger.Printf("Creating inner map for %s", id)
 		be.CreateContainerInnerMap(id)
+		// Attach the new map to the outer map only once it holds all rules (below): an
+		// attached map with the allowlist key but not yet all rules flags allowed events.
+		defer be.AttachContainerInnerMap(id)
 	} else if len(newrules.FileRuleList) == 0 && len(newrules.ProcessRuleList) == 0 && len(newrules.NetworkRuleList) == 0 && len(newrules.CapabilitiesRuleList) == 0 {
 		// All Policies removed for the container
 		be.Logger.Printf("Deleting inner map for %s", id)
@@ -518,27 +521,34 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 		be.ContainerMap[id] = list
 	}
 
-	if newrules.ProcWhiteListPosture {
-		if defaultPosture.FileAction == "block" {
-			if err := be.ContainerMap[id].Map.Put(PROCWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding proc whitelist key rule to map for container %s: %s", id, err)
-			}
-		} else {
-			if err := be.ContainerMap[id].Map.Put(PROCWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding proc whitelist key rule to map for container %s: %s", id, err)
-			}
-		}
+	m := be.ContainerMap[id].Map
+	postures := []struct {
+		key   InnerKey
+		on    bool
+		block bool
+		what  string
+	}{
+		{PROCWHITELIST, newrules.ProcWhiteListPosture, defaultPosture.FileAction == "block", "proc"},
+		{FILEWHITELIST, newrules.FileWhiteListPosture, defaultPosture.FileAction == "block", "file"},
+		{NETWHITELIST, newrules.NetWhiteListPosture, defaultPosture.NetworkAction == "block", "network"},
+		{DNSNETWHITELIST, newrules.DNSNetWhiteListPosture, defaultPosture.NetworkAction == "block", "dns"},
+		{CAPWHITELIST, newrules.CapWhiteListPosture, defaultPosture.CapabilitiesAction == "block", "capabilities"},
+	}
 
-	} else {
-		if err := be.ContainerMap[id].Map.Delete(PROCWHITELIST); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				be.Logger.Err(err.Error())
+	// Allowlist keys that go away are removed before the rules change.
+	for _, p := range postures {
+		if !p.on {
+			if err := m.Delete(p.key); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					be.Logger.Err(err.Error())
+				}
 			}
 		}
 	}
+
 	for key, val := range newrules.ProcessRuleList {
 		be.ContainerMap[id].Rules.ProcessRuleList[key] = val
-		if err := be.ContainerMap[id].Map.Put(key, val); err != nil {
+		if err := m.Put(key, val); err != nil {
 			be.Logger.Errf("error adding rule to map for container %s: %s", id, err)
 		}
 	}
@@ -555,94 +565,36 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 
 		}
 	}
-
-	if newrules.FileWhiteListPosture {
-		if defaultPosture.FileAction == "block" {
-			if err := be.ContainerMap[id].Map.Put(FILEWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding file whitelist key rule to map for container %s: %s", id, err)
-			}
-		} else {
-			if err := be.ContainerMap[id].Map.Put(FILEWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding file whitelist key rule to map for container %s: %s", id, err)
-			}
-		}
-	} else {
-		if err := be.ContainerMap[id].Map.Delete(FILEWHITELIST); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				be.Logger.Err(err.Error())
-			}
-		}
-	}
 	for key, val := range newrules.FileRuleList {
 		be.ContainerMap[id].Rules.FileRuleList[key] = val
-		if err := be.ContainerMap[id].Map.Put(key, val); err != nil {
+		if err := m.Put(key, val); err != nil {
 			be.Logger.Errf("error adding rule to map for container %s: %s", id, err)
-		}
-	}
-
-	if newrules.NetWhiteListPosture {
-
-		if defaultPosture.NetworkAction == "block" {
-			if err := be.ContainerMap[id].Map.Put(NETWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		} else {
-			if err := be.ContainerMap[id].Map.Put(NETWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		}
-	} else {
-		if err := be.ContainerMap[id].Map.Delete(NETWHITELIST); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				be.Logger.Err(err.Error())
-			}
-		}
-	}
-	if newrules.DNSNetWhiteListPosture {
-
-		if defaultPosture.NetworkAction == "block" {
-			if err := be.ContainerMap[id].Map.Put(DNSNETWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		} else {
-			if err := be.ContainerMap[id].Map.Put(DNSNETWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		}
-	} else {
-		if err := be.ContainerMap[id].Map.Delete(DNSNETWHITELIST); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				be.Logger.Err(err.Error())
-			}
 		}
 	}
 	for key, val := range newrules.NetworkRuleList {
 		be.ContainerMap[id].Rules.NetworkRuleList[key] = val
-		if err := be.ContainerMap[id].Map.Put(key, val); err != nil {
+		if err := m.Put(key, val); err != nil {
 			be.Logger.Errf("error adding rule to map for container %s: %s", id, err)
-		}
-	}
-	if newrules.CapWhiteListPosture {
-		if defaultPosture.CapabilitiesAction == "block" {
-			if err := be.ContainerMap[id].Map.Put(CAPWHITELIST, [2]uint16{BlockPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		} else {
-			if err := be.ContainerMap[id].Map.Put(CAPWHITELIST, [2]uint16{AuditPosture}); err != nil {
-				be.Logger.Errf("error adding network key rule to map for container %s: %s", id, err)
-			}
-		}
-	} else {
-		if err := be.ContainerMap[id].Map.Delete(CAPWHITELIST); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				be.Logger.Err(err.Error())
-			}
 		}
 	}
 	for key, val := range newrules.CapabilitiesRuleList {
 		be.ContainerMap[id].Rules.CapabilitiesRuleList[key] = val
-		if err := be.ContainerMap[id].Map.Put(key, val); err != nil {
+		if err := m.Put(key, val); err != nil {
 			be.Logger.Errf("error adding rule to map for container %s: %s", id, err)
+		}
+	}
+
+	// Allowlist keys are added only after all rules are in: with the key but not yet all
+	// rules, allowed events are flagged (audit) or denied (block).
+	for _, p := range postures {
+		if p.on {
+			v := [2]uint16{AuditPosture}
+			if p.block {
+				v = [2]uint16{BlockPosture}
+			}
+			if err := m.Put(p.key, v); err != nil {
+				be.Logger.Errf("error adding %s whitelist key rule to map for container %s: %s", p.what, id, err)
+			}
 		}
 	}
 }
