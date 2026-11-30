@@ -66,13 +66,13 @@
 
 #if defined(__TARGET_ARCH_x86) || defined(__x86_64__)
 
-#define GO_TLS_PARAM_RECEIVER(ctx) ((u64)(ctx)->ax)
-#define GO_TLS_PARAM_BUF_PTR(ctx)  ((u64)(ctx)->bx)
-#define GO_TLS_PARAM_BUF_LEN(ctx)  ((u64)(ctx)->cx)
-#define GO_TLS_RET_N(ctx)          ((s64)(ctx)->ax)
-#define GO_TLS_RET_ERR_TYPE(ctx)   ((u64)(ctx)->bx)
-#define GO_TLS_GOROUTINE_PTR(ctx)  ((u64)(ctx)->r14)
-#define GO_TLS_SP(ctx)             ((u64)(ctx)->sp)
+#define GO_TLS_PARAM_RECEIVER(ctx) ((u64)__PT_REGS_CAST(ctx)->ax)
+#define GO_TLS_PARAM_BUF_PTR(ctx)  ((u64)__PT_REGS_CAST(ctx)->bx)
+#define GO_TLS_PARAM_BUF_LEN(ctx)  ((u64)__PT_REGS_CAST(ctx)->cx)
+#define GO_TLS_RET_N(ctx)          ((s64)__PT_REGS_CAST(ctx)->ax)
+#define GO_TLS_RET_ERR_TYPE(ctx)   ((u64)__PT_REGS_CAST(ctx)->bx)
+#define GO_TLS_GOROUTINE_PTR(ctx)  ((u64)__PT_REGS_CAST(ctx)->r14)
+#define GO_TLS_SP(ctx)             ((u64)__PT_REGS_CAST(ctx)->sp)
 
 #elif defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
 

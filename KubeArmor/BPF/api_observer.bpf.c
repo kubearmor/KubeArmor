@@ -26,13 +26,17 @@
 //     → grpcc_events ring buffer
 //
 
-// ARM64 compatibility wrapper:
-// If vmlinux.h is dumped from an ARM64 kernel, it defines struct user_pt_regs.
-// If vmlinux.h is from an x86 kernel (e.g. checked-in vmlinux.h used during Docker buildx),
-// struct user_pt_regs is missing.
-// By temporarily aliasing user_pt_regs during shared.h/vmlinux.h inclusion,
-// we avoid redefinition errors if it was present, while ensuring a complete definition
-// is always available for bpf_tracing.h and uprobe handlers.
+// Cross-architecture vmlinux.h compatibility wrapper:
+// `bpf2go -target amd64,arm64` compiles both targets on whatever host runs
+// `go generate ./...`:
+// - On an x86_64 host, vmlinux.h has x86 `struct pt_regs` (di, si, dx, ...)
+//   and lacks arm64 `struct user_pt_regs`.
+// - On an arm64 host (e.g., Ubuntu 24.04 arm64 CI), vmlinux.h has arm64
+//   `struct pt_regs` (regs[31], sp, pc, ...) and `struct user_pt_regs`, so its
+//   `struct pt_regs` lacks x86 register fields (di, si, dx, ax, bx, r14, ...).
+// We provide complete register layout structs for both target architectures so
+// `bpf2go -target amd64,arm64` succeeds regardless of which host generated
+// vmlinux.h.
 #if defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
 #define user_pt_regs __vm_user_pt_regs
 #endif
@@ -54,6 +58,33 @@ struct user_pt_regs {
     unsigned long long pstate;
 };
 #endif
+#elif defined(__TARGET_ARCH_x86) || defined(__x86_64__)
+struct __ka_x86_pt_regs {
+    unsigned long r15;
+    unsigned long r14;
+    unsigned long r13;
+    unsigned long r12;
+    unsigned long bp;
+    unsigned long bx;
+    unsigned long r11;
+    unsigned long r10;
+    unsigned long r9;
+    unsigned long r8;
+    unsigned long ax;
+    unsigned long cx;
+    unsigned long dx;
+    unsigned long si;
+    unsigned long di;
+    unsigned long orig_ax;
+    unsigned long ip;
+    unsigned long cs;
+    unsigned long flags;
+    unsigned long sp;
+    unsigned long ss;
+};
+
+#undef __PT_REGS_CAST
+#define __PT_REGS_CAST(x) ((const struct __ka_x86_pt_regs *)(x))
 #endif
 
 #include "apiobserver/common/macros.h"
