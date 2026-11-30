@@ -13,8 +13,8 @@ struct alert_throttle_state {
 };
 
 struct alert {
-  __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, 256);
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 4096);
   __uint(key_size, sizeof(struct outer_key));
   __uint(value_size, sizeof(struct alert_throttle_state));
   __uint(pinning, LIBBPF_PIN_BY_NAME);

@@ -607,6 +607,12 @@ static __always_inline bool should_drop_alerts_per_container(struct outer_key ok
       .pid_ns = okey.pid_ns,
       .mnt_ns = okey.mnt_ns};
 
+  // Key host alerts by tgid so one noisy process does not throttle others.
+  if (key.pid_ns == 0 && key.mnt_ns == 0)
+  {
+    key.pid_ns = (u32)(bpf_get_current_pid_tgid() >> 32);
+  }
+
   struct alert_throttle_state *state = bpf_map_lookup_elem(&kubearmor_alert_throttle, &key);
 
   if (!state)
