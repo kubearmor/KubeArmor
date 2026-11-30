@@ -428,7 +428,13 @@ func (be *BPFEnforcer) TraceEvents() {
 			var sockProtocol int32
 			sockProtocol = int32(event.Data.Path[1])
 			log.Operation = "Network"
-			if event.Data.Path[0] == 2 {
+			if event.Data.Path[0] == byte(FAMILY) {
+				// address family, plus the socket type when the event carries it
+				log.Resource = "domain=" + mon.GetSocketDomain(uint32(event.Data.Path[1]))
+				if event.Data.Path[2] != 0 {
+					log.Resource += " " + fd.GetProtocolFromType(int32(event.Data.Path[2]))
+				}
+			} else if event.Data.Path[0] == 2 {
 				log.Resource = fd.GetProtocolFromType(int32(event.Data.Path[1]))
 			} else if event.Data.Path[0] == 3 {
 				log.Resource = fd.GetProtocolFromName(mon.GetProtocol(sockProtocol))
