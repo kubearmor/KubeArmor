@@ -111,9 +111,10 @@ func dockershimSockHasContainer(containerID, sockPath string) bool {
 	return true
 }
 
-// criSockHasContainer probes a CRI v1 endpoint. Several runtimes (cri-o, cri-dockerd)
-// answer CRI v1, so a successful ContainerStatus is not enough to call it cri-o:
-// the endpoint's reported RuntimeName decides ("docker" for cri-dockerd).
+// criSockHasContainer probes a CRI v1 endpoint. Several runtimes (cri-o, containerd,
+// cri-dockerd) answer CRI v1, so a successful ContainerStatus is not enough to call it
+// cri-o: the endpoint's reported RuntimeName decides, and unknown names or Version()
+// failures are treated as not found.
 func criSockHasContainer(containerID, sockPath string) (bool, string) {
 	conn, err := grpc.NewClient("unix://"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -137,15 +138,33 @@ func criSockHasContainer(containerID, sockPath string) (bool, string) {
 		return false, ""
 	}
 
-	return true, criRuntimeNameToRuntime(criClient, ctx)
+	runtime, ok := criRuntimeNameToRuntime(criClient, ctx)
+	if !ok {
+		return false, ""
+	}
+	return true, runtime
 }
 
-func criRuntimeNameToRuntime(c criV1.RuntimeServiceClient, ctx context.Context) string {
+func criRuntimeNameToRuntime(c criV1.RuntimeServiceClient, ctx context.Context) (string, bool) {
 	ver, err := c.Version(ctx, &criV1.VersionRequest{})
-	if err == nil && strings.Contains(strings.ToLower(ver.GetRuntimeName()), "docker") {
-		return "docker"
+	if err != nil {
+		return "", false
 	}
-	return "cri-o"
+	return mapCRIRuntimeName(ver.GetRuntimeName())
+}
+
+func mapCRIRuntimeName(runtimeName string) (string, bool) {
+	name := strings.ToLower(runtimeName)
+	switch {
+	case strings.Contains(name, "docker"):
+		return "docker", true
+	case strings.Contains(name, "containerd"):
+		return "containerd", true
+	case strings.Contains(name, "cri-o"), strings.Contains(name, "crio"):
+		return "cri-o", true
+	default:
+		return "", false
+	}
 }
 
 func isCriDockerdSocket(path string) bool {
@@ -178,6 +197,7 @@ const (
 	snitchContainerName = "snitch"
 	idRetryAttempts     = 15
 	idRetryInterval     = 2 * time.Second
+	idLookupTimeout     = idRetryAttempts * idRetryInterval
 )
 
 // snitchContainerID picks the ID of the *currently running* snitch container from the
@@ -218,6 +238,9 @@ func waitForSnitchContainerID(ctx context.Context, getPod func(context.Context) 
 		}
 		lastErr = err
 		log.Warnf("Snitch container ID not ready (attempt %d/%d): %v", i+1, attempts, err)
+		if i == attempts-1 {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
@@ -249,7 +272,10 @@ func DetectRuntimeViaMap(pathPrefix string, k8sRuntime string, explicitSocket st
 	podName := os.Getenv("POD_NAME")
 	namespace := os.Getenv("POD_NAMESPACE")
 
-	containerID, err := waitForSnitchContainerID(context.TODO(), func(ctx context.Context) (*corev1.Pod, error) {
+	lookupCtx, cancel := context.WithTimeout(context.Background(), idLookupTimeout)
+	defer cancel()
+
+	containerID, err := waitForSnitchContainerID(lookupCtx, func(ctx context.Context) (*corev1.Pod, error) {
 		return cl.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	}, snitchContainerName, idRetryAttempts, idRetryInterval, log)
 	if err != nil {
@@ -281,15 +307,19 @@ func DetectRuntimeViaMap(pathPrefix string, k8sRuntime string, explicitSocket st
 		if _, err := os.Stat(checkPath); err == nil || os.IsPermission(err) {
 			found, runtime := runtimeSockHasContainer(containerID, checkPath)
 			if found {
-				if (runtime == "docker" && strings.Contains(hostPath, "containerd")) || runtime == "containerd" {
-					if nriPath, err := DetectNRI(pathPrefix); err == nil {
-						return runtime, hostPath, nriPath
-					} else {
-						log.Warnf("NRI detection failed: %s", err)
+				if err := ValidateDetection(runtime, hostPath); err != nil {
+					log.Warnf("Skipping explicit socket %s: %v", hostPath, err)
+				} else {
+					if (runtime == "docker" && strings.Contains(hostPath, "containerd")) || runtime == "containerd" {
+						if nriPath, err := DetectNRI(pathPrefix); err == nil {
+							return runtime, hostPath, nriPath
+						} else {
+							log.Warnf("NRI detection failed: %s", err)
+						}
 					}
-				}
 
-				return runtime, hostPath, ""
+					return runtime, hostPath, ""
+				}
 			}
 		} else {
 			log.Errorf("Explicit socket file not accessible: %s", err)
@@ -304,6 +334,10 @@ func DetectRuntimeViaMap(pathPrefix string, k8sRuntime string, explicitSocket st
 			if _, err := os.Stat(pathPrefix + path); err == nil || os.IsPermission(err) {
 				found, detectedRuntime := runtimeSockHasContainer(containerID, pathPrefix+path)
 				if found {
+					if err := ValidateDetection(detectedRuntime, path); err != nil {
+						log.Warnf("Skipping candidate (%s, %s): %v", detectedRuntime, path, err)
+						continue
+					}
 					if (detectedRuntime == "docker" && strings.Contains(path, "containerd")) || detectedRuntime == "containerd" {
 						if nriPath, err := DetectNRI(pathPrefix); err == nil {
 							return detectedRuntime, path, nriPath
@@ -324,6 +358,10 @@ func DetectRuntimeViaMap(pathPrefix string, k8sRuntime string, explicitSocket st
 			if _, err := os.Stat(pathPrefix + path); err == nil || os.IsPermission(err) {
 				found, k8sRuntime := runtimeSockHasContainer(containerID, pathPrefix+path)
 				if found {
+					if err := ValidateDetection(k8sRuntime, path); err != nil {
+						log.Warnf("Skipping candidate (%s, %s): %v", k8sRuntime, path, err)
+						continue
+					}
 					return k8sRuntime, path, ""
 				}
 			} else {

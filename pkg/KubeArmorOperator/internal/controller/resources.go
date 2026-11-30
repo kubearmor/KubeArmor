@@ -197,7 +197,9 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &daemonset.Spec.Template.Spec.Tolerations)
 	}
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, ociArgs...)
-	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
+	if LsmOrder != "" {
+		daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
+	}
 	daemonset.Spec.Template.Spec.InitContainers[0].Image = common.GetApplicationImage(common.KubeArmorInitName)
 	daemonset.Spec.Template.Spec.InitContainers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorInitImagePullPolicy)
 
@@ -222,8 +224,8 @@ func runtimeSocketPath(runtime, socketLabel string) (string, bool) {
 }
 
 // setCriSocket forces -criSocket to the socket the snitch detected. The socket
-// directory is mounted at the same path inside the container (genRuntimeVolumes),
-// so the host path is valid there.
+// directory (or file, for shared runtime dirs) is mounted at the same path inside
+// the container (genRuntimeVolumes), so the host path is valid there.
 func setCriSocket(runtime, socketLabel string, args *[]string) {
 	socket, ok := runtimeSocketPath(runtime, socketLabel)
 	if args == nil || !ok {

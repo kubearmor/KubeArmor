@@ -60,8 +60,34 @@ func TestWaitForSnitchContainerID(t *testing.T) {
 	assert.Equal(t, "xyz", id)
 	assert.Equal(t, 3, calls)
 
-	_, err = waitForSnitchContainerID(context.Background(), func(context.Context) (*corev1.Pod, error) { return podWith(), nil }, "snitch", 2, time.Millisecond, *zap.NewNop().Sugar())
+	start := time.Now()
+	_, err = waitForSnitchContainerID(context.Background(), func(context.Context) (*corev1.Pod, error) { return podWith(), nil }, "snitch", 1, 500*time.Millisecond, *zap.NewNop().Sugar())
 	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "last attempt should not sleep for interval")
+}
+
+func TestMapCRIRuntimeName(t *testing.T) {
+	rt, ok := mapCRIRuntimeName("docker")
+	assert.True(t, ok)
+	assert.Equal(t, "docker", rt)
+
+	rt, ok = mapCRIRuntimeName("containerd")
+	assert.True(t, ok)
+	assert.Equal(t, "containerd", rt)
+
+	rt, ok = mapCRIRuntimeName("cri-o")
+	assert.True(t, ok)
+	assert.Equal(t, "cri-o", rt)
+
+	rt, ok = mapCRIRuntimeName("crio")
+	assert.True(t, ok)
+	assert.Equal(t, "cri-o", rt)
+
+	_, ok = mapCRIRuntimeName("unknown-runtime")
+	assert.False(t, ok)
+
+	_, ok = mapCRIRuntimeName("")
+	assert.False(t, ok)
 }
 
 func TestIsCriDockerdSocket(t *testing.T) {
