@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"sync"
@@ -461,5 +462,45 @@ func TestAlertThrottlingAppArmor(t *testing.T) {
 	}
 	if throttleAlert.PolicyName != "ksp-block-shadow" || throttleAlert.Enforcer != "AppArmor" {
 		t.Fatalf("expected AlertThreshold to preserve PolicyName='ksp-block-shadow' and Enforcer='AppArmor', got PolicyName=%q Enforcer=%q", throttleAlert.PolicyName, throttleAlert.Enforcer)
+	}
+}
+
+func TestFeederLogCopyTruncate(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "kubearmor.log")
+
+	cfg.GlobalCfg = cloneConfig()
+	cfg.GlobalCfg.GRPC = "55557"
+	cfg.GlobalCfg.LogPath = logPath
+
+	node := tp.Node{NodeName: "systemd-host"}
+	nodeLock := new(sync.RWMutex)
+
+	fd := NewFeeder(&node, &nodeLock)
+	if fd == nil {
+		t.Fatalf("expected feeder to be created for logPath %s", logPath)
+	}
+	defer destroyFeederIfExists(fd, t)
+
+	fd.StrToFile(`{"event":1}`)
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("failed to read log file: %v", err)
+	}
+	if string(got) != "{\"event\":1}\n" {
+		t.Fatalf("unexpected initial log contents: %q", string(got))
+	}
+
+	// Simulate logrotate copytruncate on an open O_APPEND file descriptor.
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatalf("failed to truncate log file: %v", err)
+	}
+
+	fd.StrToFile(`{"event":2}`)
+	gotAfter, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("failed to read log file after truncate: %v", err)
+	}
+	if string(gotAfter) != "{\"event\":2}\n" {
+		t.Fatalf("expected clean write from offset 0 after copytruncate, got %q", string(gotAfter))
 	}
 }
