@@ -231,6 +231,20 @@ func TestGenerateRules(t *testing.T) {
 				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
 			},
 		},
+		{
+			name:        "Host Quota with IPv6-only CIDR",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}}}, // quotas ignore CIDRs, so the quota must still be built
+			action:      "Block",
+			policyName:  "hq",
+			limit:       "1MB",
+			duration:    "1h",
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "quota name \"quota_hq_Egress_0\" log prefix \"hq Egress Block host 1MB\" group 0 drop"},
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -257,19 +271,19 @@ func TestGenerateRules(t *testing.T) {
 	}
 }
 
-func TestRulesEqualIgnoresOrder(t *testing.T) {
+func TestRulesEqualDetectsOrder(t *testing.T) {
 	a := []NetworkRule{
 		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r1"},
-		{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "r2"},
+		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r2"},
 	}
-	b := []NetworkRule{a[1], a[0]}
-	if !rulesEqual(a, b) {
-		t.Fatal("expected rules to be equal regardless of order")
+	if !rulesEqual(a, append([]NetworkRule(nil), a...)) {
+		t.Fatal("expected identical rules to be equal")
 	}
-	if a[0].RuleContent != "r1" || b[0].RuleContent != "r2" {
-		t.Fatal("rulesEqual must not mutate its inputs")
+	// nft evaluates rules top to bottom, so a reorder is a change
+	if rulesEqual(a, []NetworkRule{a[1], a[0]}) {
+		t.Fatal("expected reordered rules to be detected")
 	}
-	if rulesEqual(a, []NetworkRule{a[0], {TableFamily: "ip", Chain: "OUTPUT", RuleContent: "changed"}}) {
+	if rulesEqual(a, []NetworkRule{a[0], {TableFamily: "ip", Chain: "INPUT", RuleContent: "changed"}}) {
 		t.Fatal("expected changed rule to be detected")
 	}
 	if rulesEqual(a, a[:1]) {
@@ -277,6 +291,17 @@ func TestRulesEqualIgnoresOrder(t *testing.T) {
 	}
 	if !rulesEqual(nil, []NetworkRule{}) {
 		t.Fatal("nil and empty should be equal")
+	}
+}
+
+func TestGenerateRulesDeterministicOrder(t *testing.T) {
+	ports := []tp.PortType{{Port: "80", Protocol: "TCP"}, {Port: "53", Protocol: "UDP"}, {Port: "9000", Protocol: "SCTP"}}
+	var q []QuotaObj
+	first := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod")
+	for i := 0; i < 50; i++ {
+		if got := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod"); !rulesEqual(first, got) {
+			t.Fatalf("rule order changed between calls:\n%v\n%v", first, got)
+		}
 	}
 }
 
