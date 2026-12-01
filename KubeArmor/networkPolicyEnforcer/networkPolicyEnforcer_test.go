@@ -110,7 +110,7 @@ func TestGenerateRules(t *testing.T) {
 			policyLevel: "pod",
 			expected: []NetworkRule{
 				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 192.168.1.0/24 udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
-				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
+				// no ip6 rule: the peer list has no IPv6 CIDRs
 			},
 		},
 		{
@@ -128,7 +128,7 @@ func TestGenerateRules(t *testing.T) {
 			isPodPolicy: false,
 			policyLevel: "pod",
 			expected: []NetworkRule{
-				{TableFamily: "ip", Chain: "INPUT", RuleContent: "iifname \"eth0\" tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
+				// no ip rule: the peer list has no IPv4 CIDRs
 				{TableFamily: "ip6", Chain: "INPUT", RuleContent: "iifname \"eth0\" ip6 saddr fe80::/10 tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
 			},
 		},
@@ -193,6 +193,33 @@ func TestGenerateRules(t *testing.T) {
 				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
 			},
 		},
+		{
+			name:        "Mixed IPv4 and IPv6 CIDRs",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "8.8.8.8/32"}}, {IPBlock: &tp.IPBlock{CIDR: "2001:4860:4860::8888/128"}}},
+			ports:       []tp.PortType{{Port: "dns", Protocol: "UDP"}},
+			action:      "Audit",
+			policyName:  "dns",
+			policyLevel: "pod",
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 8.8.8.8/32 udp dport 53 log prefix \"dns Egress Audit host\" group 0 accept"},
+				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "ip6 daddr 2001:4860:4860::8888/128 udp dport 53 log prefix \"dns Egress Audit host\" group 0 accept"},
+			},
+		},
+		{
+			name:        "Host Quota with IPv6-only CIDR",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}}}, // quotas ignore CIDRs, so the quota must still be built
+			action:      "Block",
+			policyName:  "hq",
+			limit:       "1MB",
+			duration:    "1h",
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "quota name \"quota_hq_Egress_0\" log prefix \"hq Egress Block host 1MB\" group 0 drop"},
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -219,19 +246,19 @@ func TestGenerateRules(t *testing.T) {
 	}
 }
 
-func TestRulesEqualIgnoresOrder(t *testing.T) {
+func TestRulesEqualDetectsOrder(t *testing.T) {
 	a := []NetworkRule{
 		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r1"},
-		{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "r2"},
+		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r2"},
 	}
-	b := []NetworkRule{a[1], a[0]}
-	if !rulesEqual(a, b) {
-		t.Fatal("expected rules to be equal regardless of order")
+	if !rulesEqual(a, append([]NetworkRule(nil), a...)) {
+		t.Fatal("expected identical rules to be equal")
 	}
-	if a[0].RuleContent != "r1" || b[0].RuleContent != "r2" {
-		t.Fatal("rulesEqual must not mutate its inputs")
+	// nft evaluates rules top to bottom, so a reorder is a change
+	if rulesEqual(a, []NetworkRule{a[1], a[0]}) {
+		t.Fatal("expected reordered rules to be detected")
 	}
-	if rulesEqual(a, []NetworkRule{a[0], {TableFamily: "ip", Chain: "OUTPUT", RuleContent: "changed"}}) {
+	if rulesEqual(a, []NetworkRule{a[0], {TableFamily: "ip", Chain: "INPUT", RuleContent: "changed"}}) {
 		t.Fatal("expected changed rule to be detected")
 	}
 	if rulesEqual(a, a[:1]) {
@@ -239,6 +266,17 @@ func TestRulesEqualIgnoresOrder(t *testing.T) {
 	}
 	if !rulesEqual(nil, []NetworkRule{}) {
 		t.Fatal("nil and empty should be equal")
+	}
+}
+
+func TestGenerateRulesDeterministicOrder(t *testing.T) {
+	ports := []tp.PortType{{Port: "80", Protocol: "TCP"}, {Port: "53", Protocol: "UDP"}, {Port: "9000", Protocol: "SCTP"}}
+	var q []QuotaObj
+	first := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod")
+	for i := 0; i < 50; i++ {
+		if got := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod"); !rulesEqual(first, got) {
+			t.Fatalf("rule order changed between calls:\n%v\n%v", first, got)
+		}
 	}
 }
 
