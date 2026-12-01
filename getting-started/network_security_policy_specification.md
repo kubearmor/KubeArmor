@@ -130,6 +130,8 @@ Now, we will briefly explain how to define a host security policy.
       endPort: [port number]
   ```
 
+  > **Note:** `from`, `iface` and `ports` in one entry must all match. If `from` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
+
 * Egress
 
   Similarly in the Egress section, there are three types of matches: to, iface and ports. You can define destination IP address ranges (IPv4 and IPv6) using the to. A list of network interfaces can be defined using iface. Destination port and protocol can be defined using ports. Port (string) can be defined using name or number, protocol using name and an optional endPort can be defined to specify a port range (from port to endPort).
@@ -145,6 +147,8 @@ Now, we will briefly explain how to define a host security policy.
       port: [http|https|ssh|dns OR "port number"]
       endPort: [port number]
   ```
+
+  > **Note:** `to`, `iface` and `ports` in one entry must all match. If `to` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
 
 * Action
 
