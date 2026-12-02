@@ -2384,7 +2384,6 @@ int kretprobe__inet_csk_accept(struct pt_regs *ctx)
 SEC("kprobe/udp_send_skb")
 int kprobe__udp_send_skb(struct pt_regs *ctx)
 {
-
     if (skip_syscall())
         return 0;
 
