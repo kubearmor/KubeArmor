@@ -28,37 +28,42 @@ var (
 	runtimeSocket   string
 	hookOutputFile  string
 	detached        bool
+	kataMode        bool
 )
+
+func isKataGuestEnv() bool {
+	_, err := os.Stat("/var/run/kata-containers/shared/containers")
+	return err == nil
+}
 
 func main() {
 	flag.StringVar(&kubeArmorSocket, "kubearmor-socket", "/var/run/kubearmor/ka.sock", "KubeArmor socket")
 	flag.StringVar(&runtimeSocket, "runtime-socket", "", "container runtime socket")
 	flag.StringVar(&hookOutputFile, "hook-output", "/opt/kubearmor_hook_output.json", "output file path for Kata container events")
 	flag.BoolVar(&detached, "detached", false, "run detached")
+	flag.BoolVar(&kataMode, "kata", false, "run in Kata guest microVM mode")
 	flag.Parse()
 
-	// Auto-detect Kata Containers microVM environment by checking
-	// for the Kata shared root directory
-	if runtimeSocket == "" && !detached {
-		if _, err := os.Stat("/var/run/kata-containers/shared"); err == nil {
-			input, err := io.ReadAll(os.Stdin)
-			if err != nil {
-				log.Printf("kata hook: failed to read stdin: %v", err)
-				os.Exit(0)
-			}
-
-			var state specs.State
-			if err := json.Unmarshal(input, &state); err != nil {
-				log.Printf("kata hook: failed to unmarshal OCI state: %v", err)
-				os.Exit(0)
-			}
-
-			if err := runKata(state); err != nil {
-				log.Printf("kata hook: %v", err)
-			}
-			// Fail-open so hook issues never block container lifecycle
+	// Run in Kata guest microVM mode when --kata is set or when running
+	// flagless inside a Kata guest (shared/containers only exists in the guest).
+	if !detached && (kataMode || (runtimeSocket == "" && isKataGuestEnv())) {
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			log.Printf("kata hook: failed to read stdin: %v", err)
 			os.Exit(0)
 		}
+
+		var state specs.State
+		if err := json.Unmarshal(input, &state); err != nil {
+			log.Printf("kata hook: failed to unmarshal OCI state: %v", err)
+			os.Exit(0)
+		}
+
+		if err := runKata(state); err != nil {
+			log.Printf("kata hook: %v", err)
+		}
+		// Fail-open so hook issues never block container lifecycle
+		os.Exit(0)
 	}
 	if runtimeSocket == "" && detached {
 		log.Println("runtime socket must be set for detached mode")
@@ -258,11 +263,11 @@ func run(state specs.State) error {
 	// before spawning a detached process
 	if runtimeSocket != "" {
 		handler, err := getRuntimeHandler(runtimeSocket)
-		if err == nil {
-			err = handler.close()
-			if err != nil {
-				log.Printf("failed to close runtime connection: %s", err.Error())
-			}
+		if err != nil {
+			return err
+		}
+		if err = handler.close(); err != nil {
+			log.Printf("failed to close runtime connection: %s", err.Error())
 		}
 	}
 

@@ -474,3 +474,16 @@ func TestWriteFileAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_InvalidRuntimeSocketReturnsError(t *testing.T) {
+	origSock := runtimeSocket
+	runtimeSocket = filepath.Join(t.TempDir(), "missing.sock")
+	t.Cleanup(func() {
+		runtimeSocket = origSock
+	})
+
+	err := run(specs.State{ID: "c1", Status: specs.StateCreated})
+	if err == nil {
+		t.Fatalf("expected error for invalid runtimeSocket, got nil")
+	}
+}

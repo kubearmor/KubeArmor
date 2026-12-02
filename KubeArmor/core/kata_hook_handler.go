@@ -55,8 +55,23 @@ func (dm *KubeArmorDaemon) HandleContainerCreateForKata(container tp.Container) 
 			container.Labels = strings.Join(labels, ",")
 
 			containerLabels, containerIdentities := kl.GetLabelsFromString(container.Labels)
+			endPointEvent := "ADDED"
+			endPointIdx := -1
+
 			dm.EndPointsLock.Lock()
-			dm.CreateEndpoint(&endPoint, container, containerLabels, containerIdentities, "ADDED")
+			for idx, ep := range dm.EndPoints {
+				if container.ContainerName == ep.EndPointName || kl.MatchIdentities(ep.Identities, containerIdentities) {
+					endPointEvent = "UPDATED"
+					endPointIdx = idx
+					endPoint = ep
+					break
+				}
+			}
+
+			dm.CreateEndpoint(&endPoint, container, containerLabels, containerIdentities, endPointEvent)
+			if endPointEvent == "UPDATED" {
+				dm.EndPoints[endPointIdx] = endPoint
+			}
 			dm.EndPointsLock.Unlock()
 		} else if container.NamespaceName == "" {
 			// Match HandleUnknownNamespaceNsMap in kubeUpdate.go when hook fires before Pod informer
@@ -125,6 +140,14 @@ func (dm *KubeArmorDaemon) HandleContainerCreateForKata(container tp.Container) 
 
 	if dm.SystemMonitor != nil && cfg.GlobalCfg.Policy {
 		dm.PopulateMaps(endPoint, container)
+	}
+
+	if !dm.K8sEnabled {
+		dm.ContainersLock.Lock()
+		dm.EndPointsLock.Lock()
+		dm.MatchandUpdateContainerSecurityPolicies(container.ContainerID)
+		dm.EndPointsLock.Unlock()
+		dm.ContainersLock.Unlock()
 	}
 
 	if cfg.GlobalCfg.StateAgent && dm.StateAgent != nil {

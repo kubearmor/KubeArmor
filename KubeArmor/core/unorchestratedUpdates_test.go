@@ -209,3 +209,38 @@ func TestRestoreKubeArmorPolicies_MissingRestorePath(t *testing.T) {
 	}
 }
 
+func TestBackupAndRemovePolicy_RejectsPathTraversal(t *testing.T) {
+	base := t.TempDir()
+	restoreDir := filepath.Join(base, "restore")
+	if err := os.MkdirAll(restoreDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	saveRestoreBackupCfg(t, restoreDir)
+
+	outsideFile := filepath.Join(base, "escape.yaml")
+	if err := os.WriteFile(outsideFile, []byte("keep: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	dm := newTestKataDaemon(t, false)
+	for _, badName := range []string{"", "../escape", "sub/policy", "../../etc/passwd"} {
+		dm.backupKubeArmorContainerPolicy(tp.SecurityPolicy{
+			Metadata: map[string]string{"policyName": badName},
+		})
+		dm.removeBackUpPolicy(badName)
+	}
+
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("expected outside file %s to remain untouched, got stat err: %v", outsideFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "passwd.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected file created outside restore dir")
+	}
+	entries, err := os.ReadDir(restoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected restoreDir to remain empty, got %d entries", len(entries))
+	}
+}
