@@ -104,7 +104,7 @@ func NewNetworkPolicyEnforcer(logger *fd.Feeder) (*NetworkPolicyEnforcer, error)
 	// Open a lasting netlink connection to nftables, closed in DestroyNetworkPolicyEnforcer
 	nftConn, err := newNFTConn()
 	if err != nil {
-		return nil, fmt.Errorf("failed to open nftables connection: %v", err)
+		return nil, fmt.Errorf("failed to open nftables connection: %w", err)
 	}
 
 	ne := &NetworkPolicyEnforcer{}
@@ -1090,24 +1090,17 @@ func rulesEqual(a, b []NetworkRule) bool {
 	return slices.Equal(a, b)
 }
 
-// quotasEqual reports whether two quota sets are equal, ignoring order.
+// quotasEqual reports whether two quota sets are equal, ignoring order and
+// duplicates (a policy-level quota is listed once per IP family of its pods).
 func quotasEqual(a, b []QuotaObj) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	m := make(map[string]string, len(a))
-	for _, q := range a {
-		m[q.Name] = q.Limit
-	}
-	if len(m) != len(a) {
-		return false
-	}
-	for _, q := range b {
-		if limit, ok := m[q.Name]; !ok || limit != q.Limit {
-			return false
+	toMap := func(qs []QuotaObj) map[string]string {
+		m := make(map[string]string, len(qs))
+		for _, q := range qs {
+			m[q.Name] = q.Limit
 		}
+		return m
 	}
-	return true
+	return maps.Equal(toMap(a), toMap(b))
 }
 
 // applyNFTables applies the current rules via netlink (google/nftables). It returns
@@ -1221,7 +1214,7 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 	for _, r := range ruleList {
 		exprs, sets, err := nftRuleExprs(r.chain.Table, r.content, &setID)
 		if err != nil {
-			return false, fmt.Errorf("invalid rule %q: %v", r.content, err)
+			return false, fmt.Errorf("invalid rule %q: %w", r.content, err)
 		}
 		builtRules = append(builtRules, builtRule{&nftables.Rule{Table: r.chain.Table, Chain: r.chain, Exprs: exprs}, sets})
 	}
@@ -1230,7 +1223,7 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 	for _, q := range inetQuotasToAdd {
 		limit, err := strconv.ParseUint(strings.TrimSuffix(q.Limit, " bytes"), 10, 64)
 		if err != nil {
-			return false, fmt.Errorf("invalid quota limit %q: %v", q.Limit, err)
+			return false, fmt.Errorf("invalid quota limit %q: %w", q.Limit, err)
 		}
 		quotaObjs = append(quotaObjs, &nftables.QuotaObj{Table: inetT, Name: q.Name, Bytes: limit, Over: true})
 	}
@@ -1287,7 +1280,7 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 
 	// 4. Send everything to the kernel in a single atomic transaction
 	if err := c.Flush(); err != nil {
-		return false, fmt.Errorf("nftables apply error: %v", err)
+		return false, fmt.Errorf("nftables apply error: %w", err)
 	}
 
 	// Update Delta Engine Cache (only after a successful apply)
@@ -1361,6 +1354,9 @@ func nftRuleExprs(t *nftables.Table, rule string, setID *uint32) ([]expr.Any, []
 	// values reads a single value or a `{ a, b }` list
 	values := func() []string {
 		v := next()
+		if v == "" {
+			return nil // missing value
+		}
 		if v != "{" {
 			return []string{v}
 		}
@@ -1765,8 +1761,12 @@ func (ne *NetworkPolicyEnforcer) DestroyNetworkPolicyEnforcer() error {
 			ne.nftConn.AddTable(t) // add first, so the delete doesn't fail if the table doesn't exist
 			ne.nftConn.DelTable(t)
 		}
-		_ = ne.nftConn.Flush()
-		_ = ne.nftConn.CloseLasting()
+		if err := ne.nftConn.Flush(); err != nil {
+			ne.Logger.Warnf("failed to delete nftables tables: %v", err)
+		}
+		if err := ne.nftConn.CloseLasting(); err != nil {
+			ne.Logger.Warnf("failed to close nftables connection: %v", err)
+		}
 	}
 	ne.RulesLock.Unlock()
 
