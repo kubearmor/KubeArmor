@@ -56,6 +56,10 @@ type Preset struct {
 type MmapEvent struct {
 	Ts uint64
 
+	// process start times (task->start_time, CLOCK_MONOTONIC ns), see get_task_start_time() in the BPF code
+	StartTime       uint64
+	ParentStartTime uint64
+
 	PidID uint32
 	MntID uint32
 
@@ -199,6 +203,9 @@ func (p *Preset) TraceEvents() {
 		log := p.Monitor.BuildLogBase(event.EventID, mon.ContextCombined{
 			ContainerID: containerID,
 			ContextSys: mon.SyscallContext{
+				StartTime:       event.StartTime,
+				ParentStartTime: event.ParentStartTime,
+
 				PID:  event.PID,
 				PPID: event.PPID,
 				UID:  event.UID,
