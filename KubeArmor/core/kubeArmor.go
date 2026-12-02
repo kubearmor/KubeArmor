@@ -1098,7 +1098,7 @@ func KubeArmor() {
 
 				// destroy the daemon
 				dm.DestroyKubeArmorDaemon()
-
+				cancel()
 				os.Exit(1)
 			}
 			dm.Logger.Print("All Kubernetes informer caches synced successfully")
