@@ -107,8 +107,10 @@ func (dm *KubeArmorDaemon) MatchandUpdateContainerSecurityPolicies(cid string) {
 	for idx, ep := range dm.EndPoints {
 		_, containerIdentities := kl.GetLabelsFromString(container.Labels)
 		if ep.EndPointName == dm.Containers[cid].ContainerName || kl.MatchIdentities(ep.Identities, containerIdentities) {
-			ep.Containers = append(ep.Containers, cid)
-			dm.EndPoints[idx] = ep
+			if !kl.ContainsElement(ep.Containers, cid) {
+				ep.Containers = append(ep.Containers, cid)
+				dm.EndPoints[idx] = ep
+			}
 			ctr := dm.Containers[cid]
 			ctr.NamespaceName = ep.NamespaceName
 			ctr.EndPointName = ep.EndPointName
@@ -823,8 +825,19 @@ func ensureRestorePath() bool {
 	return true
 }
 
+// isValidBackupPolicyName checks that a policy name maps to a single local YAML filename under RestorePath.
+func isValidBackupPolicyName(name string) bool {
+	return name != "" && filepath.IsLocal(name+".yaml") && !strings.ContainsRune(name, filepath.Separator)
+}
+
 func (dm *KubeArmorDaemon) backupPolicy(kind string, metadata map[string]string, spec any) {
 	if !ensureRestorePath() {
+		return
+	}
+
+	policyName := metadata["policyName"]
+	if !isValidBackupPolicyName(policyName) {
+		dm.Logger.Errf("invalid policy name %q", policyName)
 		return
 	}
 
@@ -838,7 +851,7 @@ func (dm *KubeArmorDaemon) backupPolicy(kind string, metadata map[string]string,
 		Spec:     spec,
 	}
 
-	filePath := filepath.Clean(filepath.Join(cfg.GlobalCfg.RestorePath, metadata["policyName"]+".yaml"))
+	filePath := filepath.Clean(filepath.Join(cfg.GlobalCfg.RestorePath, policyName+".yaml"))
 	file, err := os.Create(filePath) // #nosec G304
 	if err != nil {
 		dm.Logger.Err(err.Error())
@@ -879,6 +892,7 @@ func (dm *KubeArmorDaemon) restoreKubeArmorPolicies() {
 
 	policyFiles, err := os.ReadDir(cfg.GlobalCfg.RestorePath)
 	if err != nil {
+		kg.Warnf("Failed to read restore path %s: %v", cfg.GlobalCfg.RestorePath, err)
 		return
 	}
 
@@ -962,7 +976,12 @@ func (dm *KubeArmorDaemon) restoreKubeArmorPolicies() {
 }
 
 func (dm *KubeArmorDaemon) removeBackUpPolicy(name string) {
-	fname := filepath.Join(cfg.GlobalCfg.RestorePath, name+".yaml")
+	if !isValidBackupPolicyName(name) {
+		dm.Logger.Errf("invalid policy name %q", name)
+		return
+	}
+
+	fname := filepath.Clean(filepath.Join(cfg.GlobalCfg.RestorePath, name+".yaml"))
 	if _, err := os.Stat(fname); err != nil {
 		kg.Printf("Backup policy [%v] not exist", fname)
 		return

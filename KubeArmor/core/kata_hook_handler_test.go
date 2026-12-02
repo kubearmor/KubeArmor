@@ -822,3 +822,87 @@ func TestWatchKataHookFile(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleContainerCreateForKata_NonK8sReusesEndpointAndMatchesPolicies(t *testing.T) {
+	t.Run("policy added before container reuses endpoint and populates feeder policies", func(t *testing.T) {
+		origPolicy := cfg.GlobalCfg.Policy
+		cfg.GlobalCfg.Policy = true
+		t.Cleanup(func() {
+			cfg.GlobalCfg.Policy = origPolicy
+		})
+
+		dm := newTestKataDaemon(t, false)
+		existingPolicy := tp.SecurityPolicy{
+			Metadata: map[string]string{"policyName": "block-sleep"},
+			Spec: tp.SecuritySpec{
+				Selector: tp.SelectorType{
+					Identities: []string{"namespaceName=container_namespace", "kubearmor.io/container.name=nginx"},
+				},
+				Process: tp.ProcessType{
+					MatchPaths: []tp.ProcessPathType{{Path: "/bin/sleep", Action: "Block"}},
+				},
+				Action: "Block",
+			},
+		}
+		dm.SecurityPolicies = append(dm.SecurityPolicies, existingPolicy)
+		dm.EndPoints = append(dm.EndPoints, tp.EndPoint{
+			EndPointName:     "nginx",
+			ContainerName:    "nginx",
+			NamespaceName:    "container_namespace",
+			Identities:       []string{"namespaceName=container_namespace", "kubearmor.io/container.name=nginx"},
+			PolicyEnabled:    tp.KubeArmorPolicyEnabled,
+			SecurityPolicies: []tp.SecurityPolicy{existingPolicy},
+		})
+
+		ok := dm.HandleContainerCreateForKata(tp.Container{
+			ContainerID:   "cid-1",
+			ContainerName: "nginx",
+			PidNS:         101,
+			MntNS:         201,
+		})
+		if !ok {
+			t.Fatalf("expected HandleContainerCreateForKata to return true")
+		}
+		if len(dm.EndPoints) != 1 {
+			t.Fatalf("expected existing endpoint to be reused (len=1), got %d", len(dm.EndPoints))
+		}
+		if len(dm.EndPoints[0].Containers) != 1 || dm.EndPoints[0].Containers[0] != "cid-1" {
+			t.Fatalf("expected Containers=[cid-1], got %v", dm.EndPoints[0].Containers)
+		}
+		dm.Logger.SecurityPoliciesLock.RLock()
+		mp, found := dm.Logger.SecurityPolicies["container_namespace_nginx"]
+		dm.Logger.SecurityPoliciesLock.RUnlock()
+		if !found || len(mp.Policies) == 0 {
+			t.Fatalf("expected feeder SecurityPolicies to be populated for container_namespace_nginx, got found=%v policies=%+v", found, mp)
+		}
+	})
+
+	t.Run("container restart in non-k8s mode updates existing endpoint", func(t *testing.T) {
+		dm := newTestKataDaemon(t, false)
+
+		if ok := dm.HandleContainerCreateForKata(tp.Container{
+			ContainerID:   "cid-old",
+			ContainerName: "nginx",
+			PidNS:         101,
+			MntNS:         201,
+		}); !ok {
+			t.Fatalf("expected initial create to return true")
+		}
+		dm.HandleContainerDeleteForKata("cid-old")
+
+		if ok := dm.HandleContainerCreateForKata(tp.Container{
+			ContainerID:   "cid-new",
+			ContainerName: "nginx",
+			PidNS:         102,
+			MntNS:         202,
+		}); !ok {
+			t.Fatalf("expected restart create to return true")
+		}
+		if len(dm.EndPoints) != 1 {
+			t.Fatalf("expected 1 endpoint after restart, got %d", len(dm.EndPoints))
+		}
+		if len(dm.EndPoints[0].Containers) != 1 || dm.EndPoints[0].Containers[0] != "cid-new" {
+			t.Fatalf("expected Containers=[cid-new], got %v", dm.EndPoints[0].Containers)
+		}
+	})
+}
