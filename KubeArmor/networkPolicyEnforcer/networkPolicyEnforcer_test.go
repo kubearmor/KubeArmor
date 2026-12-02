@@ -535,8 +535,8 @@ func TestParseAddr(t *testing.T) {
 		t.Errorf("parseAddr /16 = %v, %v", r, err)
 	}
 	r, err = parseAddr("2001:db8::/127", 16)
-	wantTo := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
-	if err != nil || r.from[15] != 0 || !reflect.DeepEqual(r.to, wantTo) {
+	wantEnd := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	if err != nil || r.from[15] != 0 || !reflect.DeepEqual(r.to, wantEnd) {
 		t.Errorf("parseAddr /127 = %v, %v", r, err)
 	}
 	r, err = parseAddr("0.0.0.0/0", 4)
@@ -551,11 +551,11 @@ func TestParseIfname(t *testing.T) {
 		t.Errorf("exact = %v, %v", r, err)
 	}
 	r, err = parseIfname(`"veth*"`)
-	wantTo := ifname("veth")
-	for i := 4; i < len(wantTo); i++ {
-		wantTo[i] = 0xff
+	wantEnd := ifname("veth")
+	for i := 4; i < len(wantEnd); i++ {
+		wantEnd[i] = 0xff
 	}
-	if err != nil || !reflect.DeepEqual(r.from, ifname("veth")) || !reflect.DeepEqual(r.to, wantTo) ||
+	if err != nil || !reflect.DeepEqual(r.from, ifname("veth")) || !reflect.DeepEqual(r.to, wantEnd) ||
 		!reflect.DeepEqual(r.mask, append([]byte{0xff, 0xff, 0xff, 0xff}, make([]byte, 12)...)) {
 		t.Errorf("wildcard = %v, %v", r, err)
 	}
