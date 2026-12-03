@@ -138,14 +138,14 @@ func criSockHasContainer(containerID, sockPath string) (bool, string) {
 		return false, ""
 	}
 
-	runtime, ok := criRuntimeNameToRuntime(criClient, ctx)
+	runtime, ok := criRuntimeNameToRuntime(ctx, criClient)
 	if !ok {
 		return false, ""
 	}
 	return true, runtime
 }
 
-func criRuntimeNameToRuntime(c criV1.RuntimeServiceClient, ctx context.Context) (string, bool) {
+func criRuntimeNameToRuntime(ctx context.Context, c criV1.RuntimeServiceClient) (string, bool) {
 	ver, err := c.Version(ctx, &criV1.VersionRequest{})
 	if err != nil {
 		return "", false
@@ -197,7 +197,8 @@ const (
 	snitchContainerName = "snitch"
 	idRetryAttempts     = 15
 	idRetryInterval     = 2 * time.Second
-	idLookupTimeout     = idRetryAttempts * idRetryInterval
+	// 14 sleeps take 28s; add headroom so slow API calls don't cut off the last attempt.
+	idLookupTimeout = idRetryAttempts*idRetryInterval + 15*time.Second
 )
 
 // snitchContainerID picks the ID of the *currently running* snitch container from the
@@ -243,7 +244,7 @@ func waitForSnitchContainerID(ctx context.Context, getPod func(context.Context) 
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", fmt.Errorf("%w (last error: %w)", ctx.Err(), lastErr)
 		case <-time.After(interval):
 		}
 	}
@@ -279,7 +280,7 @@ func DetectRuntimeViaMap(pathPrefix string, k8sRuntime string, explicitSocket st
 		return cl.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	}, snitchContainerName, idRetryAttempts, idRetryInterval, log)
 	if err != nil {
-		log.Errorf("Error in getting snitch container ID: %v\n", err)
+		log.Errorf("Error in getting snitch container ID: %v", err)
 		return "NA", "NA", "NA"
 	}
 

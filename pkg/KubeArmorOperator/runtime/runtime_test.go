@@ -23,20 +23,20 @@ func running(name, id string) corev1.ContainerStatus {
 }
 
 func TestSnitchContainerID(t *testing.T) {
-	// fix 1: empty / not-yet-published statuses are errors, not "NA"
+	// empty / not-yet-published statuses are errors, not "NA"
 	_, err := snitchContainerID(podWith(), "snitch")
 	assert.Error(t, err)
 
-	// fix 1: running but ID empty
+	// running container with empty ID is an error
 	_, err = snitchContainerID(podWith(running("snitch", "")), "snitch")
 	assert.Error(t, err)
 
-	// fix 2: terminated (stale) container is ignored
+	// terminated (stale) container is ignored
 	stale := corev1.ContainerStatus{Name: "snitch", ContainerID: "docker://old", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}
 	_, err = snitchContainerID(podWith(stale), "snitch")
 	assert.Error(t, err)
 
-	// fix 2: picked by name, not by index
+	// container is picked by name, not by index
 	id, err := snitchContainerID(podWith(running("sidecar", "docker://side"), running("snitch", "docker://abc")), "snitch")
 	assert.NoError(t, err)
 	assert.Equal(t, "abc", id)
@@ -64,6 +64,14 @@ func TestWaitForSnitchContainerID(t *testing.T) {
 	_, err = waitForSnitchContainerID(context.Background(), func(context.Context) (*corev1.Pod, error) { return podWith(), nil }, "snitch", 1, 500*time.Millisecond, *zap.NewNop().Sugar())
 	assert.Error(t, err)
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "last attempt should not sleep for interval")
+
+	// context deadline expiry during backoff preserves both ctx.Err() and the last attempt error
+	apiErr := errors.New("slow api server")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err = waitForSnitchContainerID(ctx, func(context.Context) (*corev1.Pod, error) { return nil, apiErr }, "snitch", 5, time.Second, *zap.NewNop().Sugar())
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, err, apiErr)
 }
 
 func TestMapCRIRuntimeName(t *testing.T) {
@@ -101,7 +109,7 @@ func TestValidateDetection(t *testing.T) {
 	assert.NoError(t, ValidateDetection("containerd", "/run/containerd/containerd.sock"))
 	assert.NoError(t, ValidateDetection("docker", "/run/docker.sock"))
 	assert.NoError(t, ValidateDetection("cri-o", "/run/crio/crio.sock"))
-	// fix 8: the cri-dockerd-as-cri-o combination must be rejected
+	// the cri-dockerd-as-cri-o combination must be rejected
 	assert.Error(t, ValidateDetection("cri-o", "/run/cri-dockerd.sock"))
 	assert.Error(t, ValidateDetection("nri", "/run/nri/nri.sock"))
 	assert.Error(t, ValidateDetection("unknown", "/x.sock"))
