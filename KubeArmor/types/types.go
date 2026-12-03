@@ -326,7 +326,7 @@ type Log struct {
 
 // ProcessExitDataPrefix is the prefix of Log.Data for process exit events.
 // Exit events are telemetry only and are never matched against security policies.
-const ProcessExitDataPrefix = "kprobe=do_exit"
+const ProcessExitDataPrefix = "tracepoint=sched_process_exit"
 
 // IsProcessExitLog reports whether a log describes a process exit
 func IsProcessExitLog(log Log) bool {
