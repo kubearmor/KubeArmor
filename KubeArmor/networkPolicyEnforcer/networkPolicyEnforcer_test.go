@@ -5,9 +5,14 @@ package networkpolicyenforcer
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
+	"golang.org/x/sys/unix"
 	"k8s.io/utils/ptr"
 )
 
@@ -110,7 +115,7 @@ func TestGenerateRules(t *testing.T) {
 			policyLevel: "pod",
 			expected: []NetworkRule{
 				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 192.168.1.0/24 udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
-				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
+				// no ip6 rule: the peer list has no IPv6 CIDRs
 			},
 		},
 		{
@@ -128,7 +133,7 @@ func TestGenerateRules(t *testing.T) {
 			isPodPolicy: false,
 			policyLevel: "pod",
 			expected: []NetworkRule{
-				{TableFamily: "ip", Chain: "INPUT", RuleContent: "iifname \"eth0\" tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
+				// no ip rule: the peer list has no IPv4 CIDRs
 				{TableFamily: "ip6", Chain: "INPUT", RuleContent: "iifname \"eth0\" ip6 saddr fe80::/10 tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
 			},
 		},
@@ -193,6 +198,33 @@ func TestGenerateRules(t *testing.T) {
 				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
 			},
 		},
+		{
+			name:        "Mixed IPv4 and IPv6 CIDRs",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "8.8.8.8/32"}}, {IPBlock: &tp.IPBlock{CIDR: "2001:4860:4860::8888/128"}}},
+			ports:       []tp.PortType{{Port: "dns", Protocol: "UDP"}},
+			action:      "Audit",
+			policyName:  "dns",
+			policyLevel: "pod",
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 8.8.8.8/32 udp dport 53 log prefix \"dns Egress Audit host\" group 0 accept"},
+				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "ip6 daddr 2001:4860:4860::8888/128 udp dport 53 log prefix \"dns Egress Audit host\" group 0 accept"},
+			},
+		},
+		{
+			name:        "Host Quota with IPv6-only CIDR",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}}}, // quotas ignore CIDRs, so the quota must still be built
+			action:      "Block",
+			policyName:  "hq",
+			limit:       "1MB",
+			duration:    "1h",
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "quota name \"quota_hq_Egress_0\" log prefix \"hq Egress Block host 1MB\" group 0 drop"},
+				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -216,5 +248,360 @@ func TestGenerateRules(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRulesEqualDetectsOrder(t *testing.T) {
+	a := []NetworkRule{
+		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r1"},
+		{TableFamily: "ip", Chain: "INPUT", RuleContent: "r2"},
+	}
+	if !rulesEqual(a, append([]NetworkRule(nil), a...)) {
+		t.Fatal("expected identical rules to be equal")
+	}
+	// nft evaluates rules top to bottom, so a reorder is a change
+	if rulesEqual(a, []NetworkRule{a[1], a[0]}) {
+		t.Fatal("expected reordered rules to be detected")
+	}
+	if rulesEqual(a, []NetworkRule{a[0], {TableFamily: "ip", Chain: "INPUT", RuleContent: "changed"}}) {
+		t.Fatal("expected changed rule to be detected")
+	}
+	if rulesEqual(a, a[:1]) {
+		t.Fatal("expected length difference to be detected")
+	}
+	if !rulesEqual(nil, []NetworkRule{}) {
+		t.Fatal("nil and empty should be equal")
+	}
+}
+
+func TestGenerateRulesDeterministicOrder(t *testing.T) {
+	ports := []tp.PortType{{Port: "80", Protocol: "TCP"}, {Port: "53", Protocol: "UDP"}, {Port: "9000", Protocol: "SCTP"}}
+	var q []QuotaObj
+	first := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod")
+	for i := 0; i < 50; i++ {
+		if got := generateRules("Ingress", nil, ports, nil, "Block", "p", "", "", 0, &q, nil, false, "pod"); !rulesEqual(first, got) {
+			t.Fatalf("rule order changed between calls:\n%v\n%v", first, got)
+		}
+	}
+}
+
+func TestQuotasEqual(t *testing.T) {
+	a := []QuotaObj{{Name: "q1", Limit: "1 mbytes"}, {Name: "q2", Limit: "2 mbytes"}}
+	if !quotasEqual(a, []QuotaObj{a[1], a[0]}) {
+		t.Fatal("expected equal regardless of order")
+	}
+	if quotasEqual(a, []QuotaObj{a[0], {Name: "q2", Limit: "3 mbytes"}}) {
+		t.Fatal("expected limit change to be detected")
+	}
+	if quotasEqual(a, []QuotaObj{a[0], {Name: "q3", Limit: "2 mbytes"}}) {
+		t.Fatal("expected name change to be detected")
+	}
+	// a policy-level quota is listed once per IP family; duplicates must not break equality
+	dup := []QuotaObj{a[0], a[1], a[1]}
+	if !quotasEqual(dup, append([]QuotaObj(nil), dup...)) || !quotasEqual(dup, a) {
+		t.Fatal("expected duplicated quota names to compare equal")
+	}
+	if quotasEqual(a, []QuotaObj{a[0], a[0]}) {
+		t.Fatal("expected a missing quota to be detected despite equal lengths")
+	}
+}
+
+func TestApplyNFTablesSkipsWhenUnchanged(t *testing.T) {
+	rules := []NetworkRule{{TableFamily: "ip", Chain: "INPUT", RuleContent: "r1"}}
+	quotas := []QuotaObj{{Name: "q1", Limit: "1 mbytes"}}
+	ne := &NetworkPolicyEnforcer{
+		Rules:             rules,
+		ActiveRules:       append([]NetworkRule(nil), rules...),
+		ActiveQuotas:      append([]QuotaObj(nil), quotas...),
+		ActiveChainPolicy: "accept",
+		Initialized:       true,
+	}
+	applied, err := ne.applyNFTables(false, quotas)
+	if err != nil || applied {
+		t.Fatalf("expected skip without error, got applied=%v err=%v", applied, err)
+	}
+}
+
+// helpers to build the expected expressions in the nftRuleExprs tests
+func be16(v uint16) []byte { return binaryutil.BigEndian.PutUint16(v) }
+
+func ifname(s string) []byte {
+	b := make([]byte, unix.IFNAMSIZ)
+	copy(b, s)
+	return b
+}
+
+// ifnameEnd is the exclusive interval end of an exact name: the padded name + 1
+func ifnameEnd(s string) []byte {
+	b := ifname(s)
+	b[len(b)-1] = 1
+	return b
+}
+
+func cmpEq(data []byte) expr.Any { return &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data} }
+
+func l4Dport(proto byte) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		cmpEq([]byte{proto}),
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+	}
+}
+
+func netAddr(nfproto byte, offset, size uint32) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		cmpEq([]byte{nfproto}),
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: size},
+	}
+}
+
+func masked(mask, network []byte) []expr.Any {
+	return []expr.Any{
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: uint32(len(mask)), Mask: mask, Xor: make([]byte, len(mask))},
+		cmpEq(network),
+	}
+}
+
+var (
+	accept    = &expr.Verdict{Kind: expr.VerdictAccept}
+	drop      = &expr.Verdict{Kind: expr.VerdictDrop}
+	lookupSet = &expr.Lookup{SourceRegister: 1, SetName: "__set%d", SetID: 1}
+)
+
+func cat(parts ...any) []expr.Any {
+	var out []expr.Any
+	for _, p := range parts {
+		switch v := p.(type) {
+		case expr.Any:
+			out = append(out, v)
+		case []expr.Any:
+			out = append(out, v...)
+		}
+	}
+	return out
+}
+
+func TestNFTRuleExprs(t *testing.T) {
+	logPrefix := &expr.Log{Key: 1<<unix.NFTA_LOG_PREFIX | 1<<unix.NFTA_LOG_GROUP, Group: 0, Data: []byte("p Egress Block host")}
+
+	tests := []struct {
+		name  string
+		rule  string
+		want  []expr.Any
+		elems []nftables.SetElement // elements of the single anonymous set, if any
+		key   nftables.SetDatatype
+	}{
+		{name: "single port", rule: "tcp dport 80 accept",
+			want: cat(l4Dport(unix.IPPROTO_TCP), cmpEq(be16(80)), accept)},
+		{name: "port range", rule: "udp dport 3000-4000 drop",
+			want: cat(l4Dport(unix.IPPROTO_UDP), &expr.Range{Op: expr.CmpOpEq, Register: 1, FromData: be16(3000), ToData: be16(4000)}, drop)},
+		{name: "sctp port", rule: "sctp dport 9000 accept",
+			want: cat(l4Dport(unix.IPPROTO_SCTP), cmpEq(be16(9000)), accept)},
+		{name: "port set with range", rule: "tcp dport { 80, 443, 8000-8100 } accept",
+			want: cat(l4Dport(unix.IPPROTO_TCP), lookupSet, accept), key: nftables.TypeInetService,
+			elems: []nftables.SetElement{{Key: be16(80)}, {Key: be16(81), IntervalEnd: true}, {Key: be16(443)}, {Key: be16(444), IntervalEnd: true},
+				{Key: be16(8000)}, {Key: be16(8101), IntervalEnd: true}}},
+		{name: "ipv4 host saddr", rule: "ip saddr 10.0.0.1 accept",
+			want: cat(netAddr(unix.NFPROTO_IPV4, 12, 4), cmpEq([]byte{10, 0, 0, 1}), accept)},
+		{name: "ipv4 cidr daddr", rule: "ip daddr 192.168.1.0/24 drop",
+			want: cat(netAddr(unix.NFPROTO_IPV4, 16, 4), masked([]byte{255, 255, 255, 0}, []byte{192, 168, 1, 0}), drop)},
+		{name: "ipv4 cidr not on network boundary is masked", rule: "ip daddr 10.1.2.3/8 drop",
+			want: cat(netAddr(unix.NFPROTO_IPV4, 16, 4), masked([]byte{255, 0, 0, 0}, []byte{10, 0, 0, 0}), drop)},
+		{name: "ipv6 cidr saddr", rule: "ip6 saddr fe80::/10 accept",
+			want: cat(netAddr(unix.NFPROTO_IPV6, 8, 16),
+				masked([]byte{0xff, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}), accept)},
+		{name: "ipv6 host daddr", rule: "ip6 daddr 2001:db8::1 drop",
+			want: cat(netAddr(unix.NFPROTO_IPV6, 24, 16), cmpEq([]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), drop)},
+		{name: "ipv4 cidr set", rule: "ip daddr { 10.0.0.0/8, 192.168.1.5 } drop",
+			want: cat(netAddr(unix.NFPROTO_IPV4, 16, 4), lookupSet, drop), key: nftables.TypeIPAddr,
+			elems: []nftables.SetElement{{Key: []byte{10, 0, 0, 0}}, {Key: []byte{11, 0, 0, 0}, IntervalEnd: true},
+				{Key: []byte{192, 168, 1, 5}}, {Key: []byte{192, 168, 1, 6}, IntervalEnd: true}}},
+		{name: "iifname exact", rule: `iifname "eth0" accept`,
+			want: cat(&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1}, cmpEq(ifname("eth0")), accept)},
+		{name: "oifname wildcard compares the prefix only", rule: `oifname "eth*" accept`,
+			want: cat(&expr.Meta{Key: expr.MetaKeyOIFNAME, Register: 1}, cmpEq([]byte("eth")), accept)},
+		{name: "ifname set", rule: `iifname { "eth0", "lo" } accept`,
+			want: cat(&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1}, lookupSet, accept), key: nftables.TypeIFName,
+			elems: []nftables.SetElement{{Key: ifname("eth0")}, {Key: ifnameEnd("eth0"), IntervalEnd: true},
+				{Key: ifname("lo")}, {Key: ifnameEnd("lo"), IntervalEnd: true}}},
+		{name: "quota", rule: `quota name "quota_p_Egress_0" drop`,
+			want: cat(&expr.Objref{Type: unix.NFT_OBJECT_QUOTA, Name: "quota_p_Egress_0"}, drop)},
+		{name: "log prefix with spaces", rule: `log prefix "p Egress Block host" group 0 drop`,
+			want: cat(logPrefix, drop)},
+		{name: "ct state", rule: "ct state { established, related } accept",
+			want: cat(&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED), Xor: make([]byte, 4)},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)}, accept)},
+		{name: "full generated rule", rule: `ip daddr 192.168.1.0/24 udp dport 3000-4000 log prefix "p Egress Block host" group 0 drop`,
+			want: cat(netAddr(unix.NFPROTO_IPV4, 16, 4), masked([]byte{255, 255, 255, 0}, []byte{192, 168, 1, 0}),
+				l4Dport(unix.IPPROTO_UDP), &expr.Range{Op: expr.CmpOpEq, Register: 1, FromData: be16(3000), ToData: be16(4000)}, logPrefix, drop)},
+		{name: "bare verdict", rule: "accept", want: cat(accept)},
+	}
+
+	table := &nftables.Table{Family: nftables.TableFamilyINet, Name: "kubearmor"}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var setID uint32
+			got, sets, err := nftRuleExprs(table, tt.rule, &setID)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("expressions mismatch\n got: %#v\nwant: %#v", got, tt.want)
+			}
+			if tt.elems == nil {
+				if len(sets) != 0 {
+					t.Fatalf("expected no sets, got %d", len(sets))
+				}
+				return
+			}
+			if len(sets) != 1 {
+				t.Fatalf("expected 1 set, got %d", len(sets))
+			}
+			s := sets[0].set
+			if !s.Anonymous || !s.Constant || !s.Interval || s.ID != 1 || s.Name != "__set%d" || s.KeyType != tt.key || s.Table != table {
+				t.Fatalf("unexpected set definition: %+v", s)
+			}
+			if !reflect.DeepEqual(sets[0].elems, tt.elems) {
+				t.Fatalf("set elements mismatch\n got: %v\nwant: %v", sets[0].elems, tt.elems)
+			}
+		})
+	}
+}
+
+func TestNFTRuleExprsErrors(t *testing.T) {
+	for _, rule := range []string{
+		"foo accept",                             // unknown token
+		"tcp dport 90-80 accept",                 // reversed range
+		"tcp dport nosuchservice accept",         // unknown service
+		"tcp sport 80 accept",                    // unsupported selector
+		"tcp dport",                              // missing value
+		"ip saddr 300.0.0.1 accept",              // invalid address
+		"ip saddr fe80::1 accept",                // IPv6 address in an IPv4 match
+		"ip6 daddr 10.0.0.1 accept",              // IPv4 address in an IPv6 match
+		"ip ttl 64 accept",                       // unsupported ip selector
+		`iifname "averyveryverylongname" accept`, // longer than IFNAMSIZ-1
+		"iifname eth0 accept",                    // unquoted interface name
+		"ct state { invalid } accept",            // unsupported ct state
+		`quota "q1" drop`,                        // missing "name"
+		`log group 0 drop`,                       // missing prefix
+		`log prefix "x" group abc drop`,          // invalid group
+	} {
+		var setID uint32
+		if _, _, err := nftRuleExprs(&nftables.Table{Name: "kubearmor"}, rule, &setID); err == nil {
+			t.Errorf("expected an error for %q", rule)
+		}
+	}
+}
+
+func TestNFTRuleExprsSetIDs(t *testing.T) {
+	// each anonymous set in a batch needs its own ID for the lookup to reference
+	var setID uint32
+	_, sets, err := nftRuleExprs(&nftables.Table{Name: "kubearmor"}, "ip daddr { 10.0.0.1, 10.0.0.2 } tcp dport { 80, 443 } accept", &setID)
+	if err != nil || len(sets) != 2 || sets[0].set.ID != 1 || sets[1].set.ID != 2 || setID != 2 {
+		t.Fatalf("expected two sets with IDs 1 and 2, got %d sets (err=%v)", len(sets), err)
+	}
+}
+
+func TestTokenizeNFTRule(t *testing.T) {
+	got := tokenizeNFTRule(`iifname { "eth0", "a b" } tcp dport { 80,443 } log prefix "p \"q\" r" group 0 drop`)
+	want := []string{"iifname", "{", `"eth0"`, `"a b"`, "}", "tcp", "dport", "{", "80", "443", "}", "log", "prefix", `"p \"q\" r"`, "group", "0", "drop"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}
+
+func TestParsePort(t *testing.T) {
+	tests := []struct {
+		in       string
+		from, to uint16
+	}{
+		{"80", 80, 80},
+		{"3000-4000", 3000, 4000},
+		{"smtp", 25, 25}, // service name
+	}
+	for _, tt := range tests {
+		r, err := parsePort("tcp", tt.in)
+		if err != nil || !reflect.DeepEqual(r.from, be16(tt.from)) || !reflect.DeepEqual(r.to, be16(tt.to)) || r.mask != nil {
+			t.Errorf("parsePort(%q) = %v, %v", tt.in, r, err)
+		}
+	}
+}
+
+func TestParseAddr(t *testing.T) {
+	r, err := parseAddr("10.1.2.3/16", 4)
+	if err != nil || !reflect.DeepEqual(r.from, []byte{10, 1, 0, 0}) || !reflect.DeepEqual(r.to, []byte{10, 1, 255, 255}) || !reflect.DeepEqual(r.mask, []byte{255, 255, 0, 0}) {
+		t.Errorf("parseAddr /16 = %v, %v", r, err)
+	}
+	r, err = parseAddr("2001:db8::/127", 16)
+	wantEnd := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	if err != nil || r.from[15] != 0 || !reflect.DeepEqual(r.to, wantEnd) {
+		t.Errorf("parseAddr /127 = %v, %v", r, err)
+	}
+	r, err = parseAddr("0.0.0.0/0", 4)
+	if err != nil || !reflect.DeepEqual(r.from, []byte{0, 0, 0, 0}) || !reflect.DeepEqual(r.to, []byte{255, 255, 255, 255}) {
+		t.Errorf("parseAddr /0 = %v, %v", r, err)
+	}
+}
+
+func TestParseIfname(t *testing.T) {
+	r, err := parseIfname(`"eth0"`)
+	if err != nil || !reflect.DeepEqual(r.from, ifname("eth0")) || !reflect.DeepEqual(r.to, ifname("eth0")) || r.mask != nil {
+		t.Errorf("exact = %v, %v", r, err)
+	}
+	r, err = parseIfname(`"veth*"`)
+	wantEnd := ifname("veth")
+	for i := 4; i < len(wantEnd); i++ {
+		wantEnd[i] = 0xff
+	}
+	if err != nil || !reflect.DeepEqual(r.from, ifname("veth")) || !reflect.DeepEqual(r.to, wantEnd) ||
+		!reflect.DeepEqual(r.mask, append([]byte{0xff, 0xff, 0xff, 0xff}, make([]byte, 12)...)) {
+		t.Errorf("wildcard = %v, %v", r, err)
+	}
+	if _, err := parseIfname(`"0123456789abcdef"`); err == nil { // 16 chars, no room for the NUL
+		t.Error("expected error for a 16 char name")
+	}
+}
+
+func TestIntervalElems(t *testing.T) {
+	port := func(from, to uint16) valRange { return valRange{from: be16(from), to: be16(to)} }
+	start := func(v uint16) nftables.SetElement { return nftables.SetElement{Key: be16(v)} }
+	end := func(v uint16) nftables.SetElement { return nftables.SetElement{Key: be16(v), IntervalEnd: true} }
+
+	tests := []struct {
+		name   string
+		ranges []valRange
+		want   []nftables.SetElement
+	}{
+		{"disjoint, unsorted input", []valRange{port(443, 443), port(80, 80)}, []nftables.SetElement{start(80), end(81), start(443), end(444)}},
+		{"overlapping and duplicates merge", []valRange{port(80, 80), port(79, 81), port(80, 80)}, []nftables.SetElement{start(79), end(82)}},
+		{"adjacent ranges merge", []valRange{port(1, 2), port(3, 4)}, []nftables.SetElement{start(1), end(5)}},
+		{"contained range", []valRange{port(10, 100), port(20, 30), port(101, 101)}, []nftables.SetElement{start(10), end(102)}},
+		{"range to max has no end element", []valRange{port(65000, 65535), port(80, 80)}, []nftables.SetElement{start(80), end(81), start(65000)}},
+		{"everything after max merges", []valRange{port(0, 65535), port(5, 6)}, []nftables.SetElement{start(0)}},
+	}
+	for _, tt := range tests {
+		if got := intervalElems(tt.ranges); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s:\n got: %v\nwant: %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestNextKey(t *testing.T) {
+	tests := []struct {
+		in, want []byte
+		overflow bool
+	}{
+		{[]byte{0, 1}, []byte{0, 2}, false},
+		{[]byte{0, 0xff}, []byte{1, 0}, false},
+		{[]byte{0xff, 0xff}, []byte{0, 0}, true},
+	}
+	for _, tt := range tests {
+		in := append([]byte(nil), tt.in...)
+		got, overflow := nextKey(in)
+		if !reflect.DeepEqual(got, tt.want) || overflow != tt.overflow || !reflect.DeepEqual(in, tt.in) {
+			t.Errorf("nextKey(%v) = %v, %v (input mutated: %v)", tt.in, got, overflow, !reflect.DeepEqual(in, tt.in))
+		}
 	}
 }
