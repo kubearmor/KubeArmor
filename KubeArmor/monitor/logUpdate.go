@@ -87,6 +87,10 @@ func (mon *SystemMonitor) BuildLogBase(eventID int32, msg ContextCombined, readl
 		log.PID = int32(msg.ContextSys.PID)
 		log.UID = int32(msg.ContextSys.UID)
 
+		// process start times; the feeder derives ProcessGUID/ParentGUID from them
+		log.ProcessStartTime = msg.ContextSys.StartTime
+		log.ParentStartTime = msg.ContextSys.ParentStartTime
+
 		log.ProcessName = mon.GetExecPath(msg.ContainerID, msg.ContextSys, readlink)
 		log.ParentProcessName = mon.GetParentExecPath(msg.ContainerID, msg.ContextSys, readlink, false)
 
