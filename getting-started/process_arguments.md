@@ -9,6 +9,22 @@ To enable or disable this feature, you must modify the KubeArmor configuration (
 * **Enable:** Add `matchArgs=true`
 * **Disable:** Remove the flag or set `matchArgs=false`
 
+### KubeArmorConfig custom resource
+
+When KubeArmor is deployed with the KubeArmor operator, the same setting is exposed as the `matchArgs` field of the `KubeArmorConfig` custom resource. The operator writes the value into the `kubearmor-config` ConfigMap, so changing the custom resource is enough — there is no need to edit the DaemonSet arguments or the ConfigMap by hand.
+
+```yaml
+apiVersion: operator.kubearmor.com/v1
+kind: KubeArmorConfig
+metadata:
+  name: kubearmor-default
+  namespace: kubearmor
+spec:
+  matchArgs: true
+```
+
+`matchArgs` is enabled by default, which matches the default of the operator.
+
 ### Limitations
 
 Please note the following constraints when using Process Argument Matching:
