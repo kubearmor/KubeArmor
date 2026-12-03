@@ -1203,6 +1203,44 @@ func (fd *Feeder) UpdateDefaultPosture(action string, namespace string, defaultP
 	}
 }
 
+// matchSource reports whether a process or file rule applies to the source of the log
+func matchSource(secPolicy tp.MatchPolicy, log tp.Log) bool {
+	return !secPolicy.IsFromSource || secPolicy.Source == log.ParentProcessName || secPolicy.Source == log.ProcessName
+}
+
+// matchProcessFileResource reports whether the resource of a process or file rule matches the log
+func matchProcessFileResource(secPolicy tp.MatchPolicy, log tp.Log) bool {
+	switch secPolicy.ResourceType {
+	case "Glob":
+		// Match using a globbing syntax very similar to the AppArmor's
+		fileMatch, _ := filepath.Match(secPolicy.Resource, log.Resource)
+		procMatch, _ := filepath.Match(secPolicy.Resource, log.ProcessName) // pattern (secPolicy.Resource) -> string (log.Resource)
+		if fileMatch || procMatch {
+			return true
+		}
+	case "Regexp":
+		if secPolicy.Regexp != nil {
+			// Match using compiled regular expression
+			fileMatch := secPolicy.Regexp.MatchString(log.Resource)    // regexp (secPolicy.Regexp) -> string (log.Resource)
+			procMatch := secPolicy.Regexp.MatchString(log.ProcessName) // pattern (secPolicy.Resource) -> string (log.Resource)
+			if fileMatch || procMatch {
+				return true
+			}
+		}
+	case "ExecName":
+		// match binary against ProcessName, ExecEvent (comm), or Resource (for scripts)
+		firstResource := strings.Split(log.Resource, " ")[0]
+		procMatch := strings.HasSuffix(log.ProcessName, "/"+secPolicy.Resource)
+		resMatch := strings.HasSuffix(firstResource, "/"+secPolicy.Resource)
+		execMatch := log.ExecEvent.ExecutableName == secPolicy.Resource
+		if procMatch || resMatch || execMatch {
+			return true
+		}
+	}
+
+	return matchResources(secPolicy, log)
+}
+
 // MatchResources function
 func matchResources(secPolicy tp.MatchPolicy, log tp.Log) bool {
 	// match process and file resources
@@ -1424,6 +1462,19 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 		// for "Device" case below we use specificity to match the log with the most specifically defined policy
 		specificity := 0
 
+		// for "Process" and "File" cases below, a rule scoped to the source of the event with fromSource
+		// takes precedence over global rules matching the same resource, the same as the enforcers do
+		fromSourceMatched := false
+		if log.Operation == "Process" || log.Operation == "File" {
+			for _, secPolicy := range secPolicies {
+				if secPolicy.IsFromSource && secPolicy.Operation == log.Operation &&
+					matchSource(secPolicy, log) && matchProcessFileResource(secPolicy, log) {
+					fromSourceMatched = true
+					break
+				}
+			}
+		}
+
 		for rule, secPolicy := range secPolicies {
 			if secPolicy.Action == "Allow" || secPolicy.Action == "Audit (Allow)" {
 				if secPolicy.Operation == "Process" || secPolicy.Operation == "File" {
@@ -1453,34 +1504,15 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 					break // break, so that once source is matched for a log it doesn't look for other cases
 				}
 
+				// a fromSource rule already matched this event, so global rules do not apply to it
+				if fromSourceMatched && !secPolicy.IsFromSource {
+					continue
+				}
+
 				// match sources
-				if (!secPolicy.IsFromSource) || (secPolicy.IsFromSource && (secPolicy.Source == log.ParentProcessName || secPolicy.Source == log.ProcessName)) {
-					matchedRegex := false
-
-					switch secPolicy.ResourceType {
-					case "Glob":
-						// Match using a globbing syntax very similar to the AppArmor's
-						fileMatch, _ := filepath.Match(secPolicy.Resource, log.Resource)
-						procMatch, _ := filepath.Match(secPolicy.Resource, log.ProcessName) // pattern (secPolicy.Resource) -> string (log.Resource)
-						matchedRegex = fileMatch || procMatch
-					case "Regexp":
-						if secPolicy.Regexp != nil {
-							// Match using compiled regular expression
-							fileMatch := secPolicy.Regexp.MatchString(log.Resource)    // regexp (secPolicy.Regexp) -> string (log.Resource)
-							procMatch := secPolicy.Regexp.MatchString(log.ProcessName) // pattern (secPolicy.Resource) -> string (log.Resource)
-							matchedRegex = fileMatch || procMatch
-						}
-					case "ExecName":
-						// match binary against ProcessName, ExecEvent (comm), or Resource (for scripts)
-						firstResource := strings.Split(log.Resource, " ")[0]
-						procMatch := strings.HasSuffix(log.ProcessName, "/"+secPolicy.Resource)
-						resMatch := strings.HasSuffix(firstResource, "/"+secPolicy.Resource)
-						execMatch := log.ExecEvent.ExecutableName == secPolicy.Resource
-						matchedRegex = procMatch || resMatch || execMatch
-					}
-
+				if matchSource(secPolicy, log) {
 					// match resources
-					if matchedRegex || matchResources(secPolicy, log) {
+					if matchProcessFileResource(secPolicy, log) {
 
 						matchedFlags := false
 
