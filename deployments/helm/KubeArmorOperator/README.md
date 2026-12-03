@@ -76,42 +76,41 @@ spec:
     kubearmorImage:
         image: [image-repo:tag]                                # DEFAULT - kubearmor/kubearmor:stable
         imagePullPolicy: [image pull policy]                   # DEFAULT - Always
-        args: []                                               # DEFAULT - [] (extra args for the container)
-        env: []                                                # DEFAULT - [] (extra env vars for the container)
-        imagePullSecrets: []                                   # DEFAULT - [] (secrets to pull the image)
-        nodeSelector: {}                                       # DEFAULT - {} (restrict pods to matching nodes)
-        tolerations: []                                        # DEFAULT - [] (tolerate tainted nodes)
+        args: []                                               # DEFAULT - [] (extra CLI arguments appended to the component container's command)
+        env: []                                                # DEFAULT - [] (extra environment variables injected into the component container)
+        imagePullSecrets: []                                   # DEFAULT - [] (imagePullSecrets to pull a private image; name references a kubernetes.io/dockerconfigjson secret)
+        nodeSelector: {}                                       # DEFAULT - {} (key=value labels; restricts component pods to nodes matching these labels)
+        tolerations: []                                        # DEFAULT - [] (k8s tolerations allowing component pods to be scheduled on tainted nodes)
 
     # KubeArmor init image and pull policy
     kubearmorInitImage:
         image: [image-repo:tag]                                # DEFAULT - kubearmor/kubearmor-init:stable
         imagePullPolicy: [image pull policy]                   # DEFAULT - Always
-        args: []                                               # DEFAULT - [] (extra args for the container)
-        env: []                                                # DEFAULT - [] (extra env vars for the container)
-        imagePullSecrets: []                                   # DEFAULT - [] (secrets to pull the image)
-        tolerations: []                                        # DEFAULT - [] (tolerate tainted nodes)
+        args: []                                               # DEFAULT - [] (extra CLI arguments appended to the component container's command)
+        env: []                                                # DEFAULT - [] (extra environment variables injected into the component container)
+        imagePullSecrets: []                                   # DEFAULT - [] (imagePullSecrets to pull a private image; name references a kubernetes.io/dockerconfigjson secret)
+        tolerations: []                                        # DEFAULT - [] (k8s tolerations allowing component pods to be scheduled on tainted nodes)
 
     # KubeArmor relay image and pull policy
     kubearmorRelayImage:
         image: [image-repo:tag]                                # DEFAULT - kubearmor/kubearmor-relay-server:latest
         imagePullPolicy: [image pull policy]                   # DEFAULT - Always
-        args: []                                               # DEFAULT - [] (extra args for the container)
-        env: []                                                # DEFAULT - [] (extra env vars for the container)
-        imagePullSecrets: []                                   # DEFAULT - [] (secrets to pull the image)
-        nodeSelector: {}                                       # DEFAULT - {} (restrict pods to matching nodes)
-        tolerations: []                                        # DEFAULT - [] (tolerate tainted nodes)
+        args: []                                               # DEFAULT - [] (extra CLI arguments appended to the component container's command)
+        env: []                                                # DEFAULT - [] (extra environment variables injected into the component container)
+        imagePullSecrets: []                                   # DEFAULT - [] (imagePullSecrets to pull a private image; name references a kubernetes.io/dockerconfigjson secret)
+        nodeSelector: {}                                       # DEFAULT - {} (key=value labels; restricts component pods to nodes matching these labels)
+        tolerations: []                                        # DEFAULT - [] (k8s tolerations allowing component pods to be scheduled on tainted nodes)
 
     # KubeArmor controller image and pull policy
     kubearmorControllerImage:
         image: [image-repo:tag]                                # DEFAULT - kubearmor/kubearmor-controller:latest
         imagePullPolicy: [image pull policy]                   # DEFAULT - Always
-        args: []                                               # DEFAULT - [] (extra args for the container)
-        env: []                                                # DEFAULT - [] (extra env vars for the container)
-        imagePullSecrets: []                                   # DEFAULT - [] (secrets to pull the image)
-        nodeSelector: {}                                       # DEFAULT - {} (restrict pods to matching nodes)
-        tolerations: []                                        # DEFAULT - [] (tolerate tainted nodes)
-
-
+        args: []                                               # DEFAULT - [] (extra CLI arguments appended to the component container's command)
+        env: []                                                # DEFAULT - [] (extra environment variables injected into the component container)
+        imagePullSecrets: []                                   # DEFAULT - [] (imagePullSecrets to pull a private image; name references a kubernetes.io/dockerconfigjson secret)
+        nodeSelector: {}                                       # DEFAULT - {} (key=value labels; restricts component pods to nodes matching these labels)
+        tolerations: []                                        # DEFAULT - [] (k8s tolerations allowing component pods to be scheduled on tainted nodes)
+```
 
 ## Verify if all the resources are up and running
 If a valid configuration is received, the operator will deploy jobs to your nodes to get the environment information and then start installing KubeArmor components.
