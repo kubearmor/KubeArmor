@@ -26,6 +26,10 @@ func parseUpdatedTime(t *testing.T, s string) time.Time {
 	return ts
 }
 
+// tolerance is how far a converted time may be from the expected one; it covers
+// the time between taking the reference and running the conversion.
+const tolerance = 100 * time.Millisecond
+
 func assertNear(t *testing.T, got, want time.Time, tolerance time.Duration) {
 	t.Helper()
 	if d := got.Sub(want); d > tolerance || d < -tolerance {
@@ -35,7 +39,6 @@ func assertNear(t *testing.T, got, want time.Time, tolerance time.Duration) {
 
 func TestGetDateTimeFromKernelTime(t *testing.T) {
 	const mono = int64(1_000 * time.Second) // monotonic "now": 1000s since boot
-	const tolerance = 100 * time.Millisecond
 
 	tests := []struct {
 		name    string
@@ -92,5 +95,5 @@ func TestGetDateTimeFromKernelTimeRealClock(t *testing.T) {
 	}
 
 	_, updated := GetDateTimeFromKernelTime(uint64(monoNow - int64(time.Second)))
-	assertNear(t, parseUpdatedTime(t, updated), time.Now().UTC().Add(-time.Second), 100*time.Millisecond)
+	assertNear(t, parseUpdatedTime(t, updated), time.Now().UTC().Add(-time.Second), tolerance)
 }

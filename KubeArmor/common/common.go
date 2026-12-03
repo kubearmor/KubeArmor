@@ -221,6 +221,7 @@ func GetDateTimeFromKernelTime(ktimeNs uint64) (int64, string) {
 
 	monoNow, err := monotonicNowNs()
 	if err != nil {
+		kg.Debugf("Failed to read CLOCK_MONOTONIC, using the current time for the event (%s)", err.Error())
 		return GetDateTimeNow()
 	}
 	now := time.Now()
