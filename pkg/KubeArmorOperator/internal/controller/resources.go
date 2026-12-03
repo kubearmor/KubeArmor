@@ -199,7 +199,9 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &daemonset.Spec.Template.Spec.Tolerations)
 	}
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, ociArgs...)
-	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
+	if LsmOrder != "" {
+		daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
+	}
 	daemonset.Spec.Template.Spec.InitContainers[0].Image = common.GetApplicationImage(common.KubeArmorInitName)
 	daemonset.Spec.Template.Spec.InitContainers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorInitImagePullPolicy)
 
@@ -224,8 +226,8 @@ func runtimeSocketPath(runtime, socketLabel string) (string, bool) {
 }
 
 // setCriSocket forces -criSocket to the socket the snitch detected. The socket
-// directory is mounted at the same path inside the container (genRuntimeVolumes),
-// so the host path is valid there.
+// directory (or file, for shared runtime dirs) is mounted at the same path inside
+// the container (genRuntimeVolumes), so the host path is valid there.
 func setCriSocket(runtime, socketLabel string, args *[]string) {
 	socket, ok := runtimeSocketPath(runtime, socketLabel)
 	if args == nil || !ok {
@@ -253,29 +255,61 @@ func genEnforcerVolumes(enforcer string) (vol []corev1.Volume, volMnt []corev1.V
 	return
 }
 
+// isSharedRunDir reports whether dir is a top-level runtime directory that also holds
+// unrelated container paths (e.g. /var/run/secrets) and so must not be bind mounted.
+func isSharedRunDir(dir string) bool {
+	switch filepath.Clean(dir) {
+	case "/run", "/var/run", "/var", "/":
+		return true
+	}
+	return false
+}
+
 func genRuntimeVolumes(runtime, runtimeSocket, nriSocket string) (vol []corev1.Volume, volMnt []corev1.VolumeMount) {
 	// lookup socket
 	if socket, ok := runtimeSocketPath(runtime, runtimeSocket); ok {
-		// Mount the socket's parent directory instead of the file.
-		// Socket files are recreated on runtime restart (new inode),
-		// so file mounts can become stale, while directory mounts stay valid.
-		// The directory is mounted at its host path so that the socket path
-		// passed via -criSocket is the same on the host and in the container.
 		socketDir := filepath.Dir(socket)
-		vol = append(vol, corev1.Volume{
-			Name: runtime + "-socket",
-			VolumeSource: corev1.VolumeSource{
-				HostPath: &corev1.HostPathVolumeSource{
-					Path: socketDir,
-					Type: &common.HostPathDirectory,
+		if isSharedRunDir(socketDir) {
+			// The socket (e.g. /run/docker.sock or /var/run/docker.sock) lives directly in /run
+			// or /var/run. Mounting that whole directory at its host path would shadow
+			// /var/run/secrets/kubernetes.io/serviceaccount, and mounting it under an alternate
+			// prefix (like /host/run) breaks DockerHandler in KubeArmor (which initializes the
+			// Docker client via client.FromEnv and dials /var/run/docker.sock rather than
+			// -criSocket). Mount the socket file directly; on a dockerd restart, kubelet
+			// recreates the container sandbox and re-mounts the new socket inode.
+			vol = append(vol, corev1.Volume{
+				Name: runtime + "-socket",
+				VolumeSource: corev1.VolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{
+						Path: socket,
+						Type: &common.HostPathSocket,
+					},
 				},
-			},
-		})
-		volMnt = append(volMnt, corev1.VolumeMount{
-			Name:      runtime + "-socket",
-			MountPath: socketDir,
-			ReadOnly:  true,
-		})
+			})
+			volMnt = append(volMnt, corev1.VolumeMount{
+				Name:      runtime + "-socket",
+				MountPath: socket,
+				ReadOnly:  true,
+			})
+		} else {
+			// For runtime-owned subdirectories (e.g. /run/containerd, /run/k3s/containerd,
+			// /run/crio), mount the parent directory at its host path so socket recreation
+			// on daemon restart stays valid and -criSocket matches the host path.
+			vol = append(vol, corev1.Volume{
+				Name: runtime + "-socket",
+				VolumeSource: corev1.VolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{
+						Path: socketDir,
+						Type: &common.HostPathDirectory,
+					},
+				},
+			})
+			volMnt = append(volMnt, corev1.VolumeMount{
+				Name:      runtime + "-socket",
+				MountPath: socketDir,
+				ReadOnly:  true,
+			})
+		}
 	}
 	if nriSocket != "" && common.NRIEnabled {
 		runtime = "nri"

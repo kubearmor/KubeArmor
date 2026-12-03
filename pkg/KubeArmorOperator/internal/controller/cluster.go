@@ -571,9 +571,39 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 				kubearmorResources := resolveResources(common.KubeArmorResources, defaultDS.Spec.Template.Spec.Containers[0].Resources)
 				initResources := resolveResources(common.KubeArmorInitResources, defaultDS.Spec.Template.Spec.InitContainers[0].Resources)
 				for _, ds := range dsList.Items {
+					useOCIHooks := slices.Contains(ds.Spec.Template.Spec.Containers[0].Args, "--useOCIHooks")
+					if !useOCIHooks {
+						for _, vol := range ds.Spec.Template.Spec.Volumes {
+							if vol.Name == "kubearmor-path" {
+								useOCIHooks = true
+								break
+							}
+						}
+					}
 					ds.Spec.Template.Spec.Containers[0].Image = common.GetApplicationImage(common.KubeArmorName)
 					ds.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorImagePullPolicy)
-					ds.Spec.Template.Spec.Containers[0].Args = common.KubeArmorArgs
+					ds.Spec.Template.Spec.Containers[0].Args = append([]string(nil), common.KubeArmorArgs...)
+					if common.EnableTls {
+						common.AddOrReplaceArg("-tlsEnabled=true", "-tlsEnabled=false", &ds.Spec.Template.Spec.Containers[0].Args)
+					} else {
+						common.AddOrReplaceArg("-tlsEnabled=false", "-tlsEnabled=true", &ds.Spec.Template.Spec.Containers[0].Args)
+					}
+					if useOCIHooks {
+						ds.Spec.Template.Spec.Containers[0].Args = append(ds.Spec.Template.Spec.Containers[0].Args, "--useOCIHooks", "true")
+					}
+					if LsmOrder != "" {
+						ds.Spec.Template.Spec.Containers[0].Args = append(ds.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
+					}
+					dsRuntime := ds.Spec.Selector.MatchLabels[common.RuntimeLabel]
+					dsSocket := ds.Spec.Selector.MatchLabels[common.SocketLabel]
+					setCriSocket(dsRuntime, dsSocket, &ds.Spec.Template.Spec.Containers[0].Args)
+					if !useOCIHooks {
+						runtimeVols, runtimeVolMnts := genRuntimeVolumes(dsRuntime, dsSocket, "")
+						if len(runtimeVols) > 0 {
+							common.AddOrRemoveVolume(&runtimeVols, &ds.Spec.Template.Spec.Volumes, common.AddAction)
+							common.AddOrRemoveVolumeMount(&runtimeVolMnts, &ds.Spec.Template.Spec.Containers[0].VolumeMounts, common.AddAction)
+						}
+					}
 					ds.Spec.Template.Spec.ImagePullSecrets = common.KubeArmorImagePullSecrets
 					ds.Spec.Template.Spec.Containers[0].Resources = *kubearmorResources.DeepCopy()
 					if len(ds.Spec.Template.Spec.ImagePullSecrets) < 1 {
