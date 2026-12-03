@@ -356,7 +356,7 @@ Now, we will briefly explain how to define a cluster security policy.
         - path: [absolute executable path]
   ```
 
-  In each match, there are two options.
+  In each match, there are two options, along with the per rule options (severity, tags, message, and action).
 
   * domain
 
