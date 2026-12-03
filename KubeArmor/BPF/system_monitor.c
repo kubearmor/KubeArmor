@@ -2384,7 +2384,6 @@ int kretprobe__inet_csk_accept(struct pt_regs *ctx)
 SEC("kprobe/udp_send_skb")
 int kprobe__udp_send_skb(struct pt_regs *ctx)
 {
-
     if (skip_syscall())
         return 0;
 
@@ -2396,26 +2395,21 @@ int kprobe__udp_send_skb(struct pt_regs *ctx)
     if (skb == NULL || fl4 == NULL)
         return 0;
 
-    struct sock *sk = NULL;
-    bpf_probe_read(&sk, sizeof(sk), &skb->sk);
+    struct sock *sk = READ_KERN(skb->sk);
     if (sk == NULL)
         return 0;
 
-    __u16 dport = 0;
-    bpf_probe_read(&dport, sizeof(dport), &fl4->uli.ports.dport);
+    __u16 dport = READ_KERN(fl4->uli.ports.dport);
     dport = ntohs(dport);
     if (dport != 53)
         return 0;
 
-    __u32 skb_len = 0;
-    bpf_probe_read(&skb_len, sizeof(skb_len), &skb->len);
-    if (skb_len > 512 + UDPHDR_LEN) // MAX_DNS_SIZE + udp header
+    __u32 skb_len = READ_KERN(skb->len);
+    if (skb_len > 512 + UDPHDR_LEN)
         return 0;
 
-    unsigned char *head = NULL;
-    __u16 trans_off = 0;
-    bpf_probe_read(&head, sizeof(head), &skb->head);
-    bpf_probe_read(&trans_off, sizeof(trans_off), &skb->transport_header);
+    unsigned char *head = READ_KERN(skb->head);
+    __u16 trans_off = READ_KERN(skb->transport_header);
     void *data = head + trans_off + UDPHDR_LEN;
 
     sys_context_t context = {};
@@ -2436,7 +2430,7 @@ int kprobe__udp_send_skb(struct pt_regs *ctx)
     struct sock_common conn = READ_KERN(sk->__sk_common);
     struct sockaddr_in sockv4 = {};
     sockv4.sin_family = conn.skc_family;
-    bpf_probe_read(&sockv4.sin_addr.s_addr, sizeof(sockv4.sin_addr.s_addr), &fl4->daddr);
+    sockv4.sin_addr.s_addr = READ_KERN(fl4->daddr);
     sockv4.sin_port = dport;
 
     save_to_buffer(bufs_p, DNS_BUF_TYPE, (void *)&sockv4, sizeof(struct sockaddr_in), SOCKADDR_T);
