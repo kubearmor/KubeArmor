@@ -77,7 +77,7 @@ nfpms:
       - dst: /var/log/kubearmor
         type: dir
         file_info:
-          mode: 0755
+          mode: 0750
       - src: ./BPF/*
         dst: /opt/kubearmor/BPF
       - src: ./templates/*

@@ -37,8 +37,8 @@ func TestLoadConfigPackagingDefaults(t *testing.T) {
 	if GlobalCfg.LogPath != "/var/log/kubearmor/kubearmor.log" {
 		t.Fatalf("expected LogPath=/var/log/kubearmor/kubearmor.log, got %q", GlobalCfg.LogPath)
 	}
-	if GlobalCfg.HostVisibility != "process,network,capabilities" {
-		t.Fatalf("expected HostVisibility=process,network,capabilities, got %q", GlobalCfg.HostVisibility)
+	if GlobalCfg.HostVisibility != "process,file,network,capabilities" {
+		t.Fatalf("expected HostVisibility=process,file,network,capabilities, got %q", GlobalCfg.HostVisibility)
 	}
 	if !GlobalCfg.HostPolicy || GlobalCfg.K8sEnv {
 		t.Fatalf("unexpected systemd defaults: HostPolicy=%v K8sEnv=%v", GlobalCfg.HostPolicy, GlobalCfg.K8sEnv)

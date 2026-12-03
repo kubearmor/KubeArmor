@@ -99,3 +99,14 @@ karmor logs --gRPC=:32767 --json
 "Cwd":"/"
 }
 ```
+
+## Event Log File and Rotation
+
+In systemd mode, KubeArmor writes policy alerts and telemetry to `/var/log/kubearmor/kubearmor.log` by default (set via `logPath` in `/opt/kubearmor/kubearmor.yaml`). `/var/log/kubearmor` is created with mode `0750` and `kubearmor.service` sets `UMask=0027` so the log file stays readable only by `root`.
+
+Packages and release archives also install `/etc/logrotate.d/kubearmor`, configured to rotate `/var/log/kubearmor/kubearmor.log` `daily` or once it reaches `maxsize 100M` (keeping `7` compressed rotated logs).
+
+> Note:
+> - Installing with `apt --no-install-recommends` skips `logrotate`. Install `logrotate` separately if you want automatic rotation.
+> - On Ubuntu/Debian, systemd's `logrotate.timer` runs `daily` by default, so `maxsize 100M` is checked once a day and logs can grow larger intra-day on busy hosts. To enforce the size cap hourly, run `logrotate /etc/logrotate.d/kubearmor` from an hourly cron job (`/etc/cron.hourly`) or an hourly systemd timer.
+> - `/etc/logrotate.d/kubearmor` uses `copytruncate` so `kubearmor` keeps appending without reopening its descriptor. Events written in the brief window between copying and truncating during rotation can be lost.
