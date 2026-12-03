@@ -7,3 +7,4 @@ k8s: false
 alertThrottling: true
 maxAlertPerSec: 10
 throttleSec: 30
+logPath: "/var/log/kubearmor/kubearmor.log"

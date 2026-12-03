@@ -1,5 +1,6 @@
 # KubeArmor
 kubearmor
+!KubeArmor/packaging/logrotate/kubearmor
 karmor
 snitch
 kubearmor-operator
