@@ -231,6 +231,14 @@ func (ae *AppArmorEnforcer) SetNetworkMatchProtocols(proto tp.NetworkProtocolTyp
 	//forcing the protocol to lowercase
 	proto.Protocol = strings.ToLower(proto.Protocol)
 
+	// address families: AppArmor names them without "af_" (network unix, network netlink)
+	if strings.HasPrefix(proto.Protocol, "af_") {
+		proto.Protocol = strings.TrimPrefix(proto.Protocol, "af_")
+		if proto.Protocol == "local" {
+			proto.Protocol = "unix"
+		}
+	}
+
 	// handle icmpv6 protocol same as icmp
 	if proto.Protocol == "icmpv6" {
 		proto.Protocol = "icmp"

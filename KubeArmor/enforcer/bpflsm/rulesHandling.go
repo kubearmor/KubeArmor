@@ -355,6 +355,15 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 			} else if val, ok := netType[strings.ToUpper(net.Protocol)]; ok {
 				key.Path[0] = byte(TYPE)
 				key.Path[1] = byte(val)
+			} else if val, ok := mon.GetSocketDomainNumber(net.Protocol); ok && val > 0 && val < 256 {
+				// address family (AF_UNIX, AF_NETLINK, AF_RDS, ...)
+				key.Path[0] = byte(FAMILY)
+				key.Path[1] = byte(val)
+			} else if strings.EqualFold(net.Protocol, "all") {
+				continue // expanded into socket types by handleAllNetworkRule
+			} else {
+				be.Logger.Warnf("unknown network protocol %q in policy %s, rule ignored", net.Protocol, secPolicy.Metadata["policyName"])
+				continue
 			}
 
 			if net.Pts != nil && !*net.Pts {

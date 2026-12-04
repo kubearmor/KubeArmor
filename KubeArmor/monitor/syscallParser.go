@@ -508,6 +508,25 @@ var socketDomains = map[uint32]string{
 	44: "AF_XDP",
 }
 
+// GetSocketDomain returns the name of an address family (AF_UNIX, AF_INET, ...)
+func GetSocketDomain(sd uint32) string {
+	return getSocketDomain(sd)
+}
+
+// GetSocketDomainNumber returns the number of an address family name (AF_LOCAL = AF_UNIX)
+func GetSocketDomainNumber(name string) (uint32, bool) {
+	name = strings.ToUpper(name)
+	if name == "AF_LOCAL" {
+		name = "AF_UNIX"
+	}
+	for num, sd := range socketDomains {
+		if strings.ToUpper(sd) == name {
+			return num, true
+		}
+	}
+	return 0, false
+}
+
 // getSocketDomain Function
 func getSocketDomain(sd uint32) string {
 	// readSocketDomain prints the `domain` bitmask argument of the `socket` syscall

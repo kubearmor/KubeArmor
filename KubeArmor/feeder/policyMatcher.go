@@ -57,10 +57,31 @@ func GetProtocolFromType(proto int32) string {
 	}
 }
 
+// fetchAddressFamily returns the address family of a network log ("af_unix"), or ""
+func fetchAddressFamily(resource string) string {
+	for _, part := range strings.Fields(resource) {
+		if strings.HasPrefix(part, "domain=") {
+			return strings.ToLower(strings.TrimPrefix(part, "domain="))
+		}
+	}
+	return ""
+}
+
+// isIPFamily reports whether a log is for an IP socket (or doesn't say)
+func isIPFamily(resource string) bool {
+	switch fetchAddressFamily(resource) {
+	case "", "af_inet", "af_inet6":
+		return true
+	}
+	return false
+}
+
 func fetchProtocol(resource string) string {
-	if strings.Contains(resource, "protocol=TCP") || (strings.Contains(resource, "SOCK_STREAM") && strings.Contains(resource, "protocol=HOPOPT")) {
+	// protocol 0 (HOPOPT) is the default TCP/UDP only for IP sockets, not for Unix sockets
+	defaultProto := isIPFamily(resource) && strings.Contains(resource, "protocol=HOPOPT")
+	if strings.Contains(resource, "protocol=TCP") || (strings.Contains(resource, "SOCK_STREAM") && defaultProto) {
 		return "tcp"
-	} else if strings.Contains(resource, "protocol=UDP") || (strings.Contains(resource, "SOCK_DGRAM") && strings.Contains(resource, "protocol=HOPOPT")) {
+	} else if strings.Contains(resource, "protocol=UDP") || (strings.Contains(resource, "SOCK_DGRAM") && defaultProto) {
 		return "udp"
 	} else if strings.Contains(resource, "protocol=IPv6-ICMP") {
 		return "icmpv6"
@@ -1704,6 +1725,13 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 						protocol = fetchProtocol(log.Resource)
 						if protocol == secPolicy.Resource || secPolicy.Resource == "all" {
 							matchedFlags = true
+						} else if strings.HasPrefix(secPolicy.Resource, "af_") {
+							// address family rule (AF_LOCAL is AF_UNIX)
+							family := secPolicy.Resource
+							if family == "af_local" {
+								family = "af_unix"
+							}
+							matchedFlags = fetchAddressFamily(log.Resource) == family
 						}
 						if secPolicy.Pts != nil && !*secPolicy.Pts {
 							if log.TTY == "" {
