@@ -479,14 +479,15 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range path.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, path)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -501,14 +502,15 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range dir.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, dir)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -546,14 +548,15 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range path.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, path)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -568,14 +571,15 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range dir.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, dir)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -620,9 +624,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range proto.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -631,6 +634,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 
@@ -653,9 +658,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range dns.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -664,6 +668,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -685,9 +691,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 
 			for _, src := range cap.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -696,6 +701,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -837,14 +844,15 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range path.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(fd.Node.PolicyEnabled, policyName, fromSource, path)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -859,14 +867,15 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range dir.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(fd.Node.PolicyEnabled, policyName, fromSource, dir)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -904,14 +913,15 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range path.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(fd.Node.PolicyEnabled, policyName, fromSource, path)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -926,14 +936,15 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range dir.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
 				match := fd.newMatchPolicy(fd.Node.PolicyEnabled, policyName, fromSource, dir)
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -978,9 +989,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range proto.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -989,6 +999,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -1010,9 +1022,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range dns.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -1021,6 +1032,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -1057,9 +1070,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 
 			for _, src := range cap.FromSource {
-				if len(src.Path) > 0 {
-					fromSource = src.Path
-				} else {
+				fromSource, sourceDir, ok := getFromSource(src)
+				if !ok {
 					continue
 				}
 
@@ -1068,6 +1080,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 					continue
 				}
 				match.IsFromSource = len(fromSource) > 0
+				match.SourceDir = sourceDir
+				match.SourceRecursive = sourceDir && src.Recursive
 				matches.Policies = append(matches.Policies, match)
 			}
 		}
@@ -1411,6 +1425,35 @@ func setLogFields(log *tp.Log, existAllowPolicy bool, defaultPosture string, vis
 // == Policy Matches == //
 // ==================== //
 
+// getFromSource returns the source to match for a fromSource entry, and whether it is a directory.
+// Directories are normalized to end with a trailing slash. ok is false for an empty entry.
+func getFromSource(src tp.MatchSourceType) (source string, isDir bool, ok bool) {
+	if len(src.Path) > 0 {
+		return src.Path, false, true
+	}
+	if len(src.Dir) > 0 {
+		if !strings.HasSuffix(src.Dir, "/") {
+			return src.Dir + "/", true, true
+		}
+		return src.Dir, true, true
+	}
+	return "", false, false
+}
+
+// matchSourceDir checks whether any of the given executables is located in the policy's source
+// directory, including nested directories when the source is recursive
+func matchSourceDir(secPolicy tp.MatchPolicy, executables ...string) bool {
+	for _, exe := range executables {
+		if len(exe) <= len(secPolicy.Source) || !strings.HasPrefix(exe, secPolicy.Source) {
+			continue
+		}
+		if secPolicy.SourceRecursive || !strings.Contains(exe[len(secPolicy.Source):], "/") {
+			return true
+		}
+	}
+	return false
+}
+
 func getDirectoryPart(path string) string {
 	dir := filepath.Dir(path)
 	if strings.HasPrefix(dir, "/") {
@@ -1489,7 +1532,9 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 				}
 
 				// match sources
-				if (!secPolicy.IsFromSource) || (secPolicy.IsFromSource && (secPolicy.Source == log.ParentProcessName || secPolicy.Source == log.ProcessName)) {
+				if (!secPolicy.IsFromSource) ||
+					(secPolicy.SourceDir && matchSourceDir(secPolicy, log.ParentProcessName, log.ProcessName)) ||
+					(!secPolicy.SourceDir && (secPolicy.Source == log.ParentProcessName || secPolicy.Source == log.ProcessName)) {
 					matchedRegex := false
 
 					switch secPolicy.ResourceType {
@@ -1734,7 +1779,9 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 				}
 
 				// match sources
-				if (!secPolicy.IsFromSource) || (secPolicy.IsFromSource && (strings.HasPrefix(log.Source, secPolicy.Source+" ") || secPolicy.Source == log.ProcessName)) {
+				if (!secPolicy.IsFromSource) ||
+					(secPolicy.SourceDir && matchSourceDir(secPolicy, strings.Split(log.Source, " ")[0], log.ProcessName)) ||
+					(!secPolicy.SourceDir && (strings.HasPrefix(log.Source, secPolicy.Source+" ") || secPolicy.Source == log.ProcessName)) {
 					matchedFlags := false
 
 					protocol := "unknown"
@@ -2089,7 +2136,9 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 					continue
 				}
 				// match sources
-				if (!secPolicy.IsFromSource) || (secPolicy.IsFromSource && (strings.HasPrefix(log.Source, secPolicy.Source+" ") || secPolicy.Source == log.ProcessName)) {
+				if (!secPolicy.IsFromSource) ||
+					(secPolicy.SourceDir && matchSourceDir(secPolicy, strings.Split(log.Source, " ")[0], log.ProcessName)) ||
+					(!secPolicy.SourceDir && (strings.HasPrefix(log.Source, secPolicy.Source+" ") || secPolicy.Source == log.ProcessName)) {
 					skip := false
 
 					for matchCapability := range strings.SplitSeq(secPolicy.Resource, ",") {

@@ -49,6 +49,12 @@ int BPF_PROG(enforce_proc, struct linux_binprm *bprm, int ret)
   if (pk == NULL)
     return 0;
 
+  // "srcdir" holds the directory source of the parent binary, if any
+  u32 three = 3;
+  bufs_k *srcdir = bpf_map_lookup_elem(&bufk, &three);
+  if (srcdir == NULL)
+    return 0;
+
   // Extract full path from file structure provided by LSM Hook
   bufs_t *path_buf = get_buf(PATH_BUFFER);
   if (path_buf == NULL)
@@ -76,6 +82,7 @@ int BPF_PROG(enforce_proc, struct linux_binprm *bprm, int ret)
   bool recursivebuthint = false;
   bool fromSourceCheck = true;
   bool goToDecision = false;
+  bool hasSourceDir = false;
 
   // Extract full path of the source binary from the parent task structure
   struct task_struct *parent_task = BPF_CORE_READ(t, parent);
@@ -118,79 +125,101 @@ int BPF_PROG(enforce_proc, struct linux_binprm *bprm, int ret)
   {
     bpf_probe_read_str(store->source, MAX_STRING_SIZE, src_ptr);
 
-    val = bpf_map_lookup_elem(inner, store);
-    if (val && (val->processmask & RULE_EXEC))
-    {
-      match = true;
-      goto decision;
-    }
+    // match the rules of the source itself first, then the rules of its
+    // most specific directory source (see resolve_source_dir)
+    bufs_k *key = store;
 
 #pragma unroll
-    for (int i = 0; i < 64; i++)
+    for (int s = 0; s < 2; s++)
     {
-      if (store->path[i] == '\0')
-        break;
-
-      if (store->path[i] == '/')
+      if (s == 1)
       {
-        bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
+        if (!resolve_source_dir(inner, store, srcdir, z))
+          break;
+        hasSourceDir = true;
+        bpf_probe_read_str(srcdir->path, MAX_STRING_SIZE, store->path);
+        key = srcdir;
+      }
 
-        match = false;
+      match = false;
+      recursivebuthint = false;
+      goToDecision = false;
+      dirval = NULL;
 
-        u32 len = i + 2;
-        if (len > MAX_STRING_SIZE)
-          len = MAX_STRING_SIZE;
+      val = bpf_map_lookup_elem(inner, key);
+      if (val && (val->processmask & RULE_EXEC))
+      {
+        match = true;
+        goto decision;
+      }
 
-        // Check Subdir with From Source
-        bpf_probe_read_str(pk->path, len, store->path);
-        bpf_probe_read_str(pk->source, MAX_STRING_SIZE, store->source);
-        dirval = bpf_map_lookup_elem(inner, pk);
-        if (dirval)
+#pragma unroll
+      for (int i = 0; i < 64; i++)
+      {
+        if (store->path[i] == '\0')
+          break;
+
+        if (store->path[i] == '/')
         {
-          if ((dirval->processmask & RULE_DIR) &&
-              (dirval->processmask & RULE_EXEC))
+          bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
+
+          match = false;
+
+          u32 len = i + 2;
+          if (len > MAX_STRING_SIZE)
+            len = MAX_STRING_SIZE;
+
+          // Check Subdir with From Source
+          bpf_probe_read_str(pk->path, len, store->path);
+          bpf_probe_read_str(pk->source, MAX_STRING_SIZE, key->source);
+          dirval = bpf_map_lookup_elem(inner, pk);
+          if (dirval)
           {
-            match = true;
-            if ((dirval->processmask & RULE_RECURSIVE) &&
-                (~dirval->processmask & RULE_HINT))
-            { // true directory match and not a hint suggests
-              // there are no possibility of child dir
-              val = dirval;
-              goToDecision = true; // to please the holy verifier
-              break;
-            }
-            else if (dirval->processmask & RULE_RECURSIVE)
-            { // It's a directory match but also a
-              // hint, it's possible that a
-              // subdirectory exists that can also
-              // match so we continue the loop to look
-              // for a true match in subdirectories
-              recursivebuthint = true;
-              val = dirval;
-            }
-            else
+            if ((dirval->processmask & RULE_DIR) &&
+                (dirval->processmask & RULE_EXEC))
             {
-              continue; // We continue the loop to see if we have more nested
-                        // directories and set match to false
+              match = true;
+              if ((dirval->processmask & RULE_RECURSIVE) &&
+                  (~dirval->processmask & RULE_HINT))
+              { // true directory match and not a hint suggests
+                // there are no possibility of child dir
+                val = dirval;
+                goToDecision = true; // to please the holy verifier
+                break;
+              }
+              else if (dirval->processmask & RULE_RECURSIVE)
+              { // It's a directory match but also a
+                // hint, it's possible that a
+                // subdirectory exists that can also
+                // match so we continue the loop to look
+                // for a true match in subdirectories
+                recursivebuthint = true;
+                val = dirval;
+              }
+              else
+              {
+                continue; // We continue the loop to see if we have more nested
+                          // directories and set match to false
+              }
             }
           }
-        }
-        else
-        {
-          break;
+          else
+          {
+            break;
+          }
         }
       }
-    }
 
-    if (recursivebuthint || goToDecision)
-    {
-      match = true;
-      goto decision;
-    }
-    if (match && dirval)
-    { // to please the holy verifier
-      val = dirval;
-      goto decision;
+      if (recursivebuthint || goToDecision)
+      {
+        match = true;
+        goto decision;
+      }
+      if (match && dirval)
+      { // to please the holy verifier
+        val = dirval;
+        goto decision;
+      }
     }
   }
   bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
@@ -219,6 +248,22 @@ int BPF_PROG(enforce_proc, struct linux_binprm *bprm, int ret)
     {
       match = true;
       goto decision;
+    }
+
+    // match exec name with the directory source of the parent binary
+    if (hasSourceDir)
+    {
+      bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
+      bpf_probe_read_str(pk->path, MAX_STRING_SIZE, d_name.name);
+      bpf_probe_read_str(pk->source, MAX_STRING_SIZE, srcdir->source);
+
+      val = bpf_map_lookup_elem(inner, pk);
+
+      if (val && (val->processmask & RULE_EXEC))
+      {
+        match = true;
+        goto decision;
+      }
     }
   }
   // match exec name without fromSource
@@ -499,6 +544,12 @@ static inline int match_net_rules(int type, int protocol, u32 eventID)
   if (store == NULL)
     return 0;
 
+  // "srcdir" holds the directory source of the binary, if any
+  u32 three = 3;
+  bufs_k *srcdir = bpf_map_lookup_elem(&bufk, &three);
+  if (srcdir == NULL)
+    return 0;
+
   bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
   int p0_t, p1_t;
   int p0_p, p1_p;
@@ -584,6 +635,30 @@ static inline int match_net_rules(int type, int protocol, u32 eventID)
     p->path[0] = p0_p;
     p->path[1] = p1_p;
     bpf_probe_read_str(store->source, MAX_STRING_SIZE, p->source);
+    val = bpf_map_lookup_elem(inner, p);
+    if (val)
+    {
+      match = true;
+      goto decision;
+    }
+  }
+
+  // socket type and protocol checks with the directory source of the binary
+  if (fromSourceCheck && resolve_source_dir(inner, store, srcdir, z))
+  {
+    bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
+    bpf_probe_read_str(p->source, MAX_STRING_SIZE, srcdir->source);
+    p->path[0] = p0_t;
+    p->path[1] = p1_t;
+    val = bpf_map_lookup_elem(inner, p);
+    if (val)
+    {
+      match = true;
+      goto decision;
+    }
+
+    p->path[0] = p0_p;
+    p->path[1] = p1_p;
     val = bpf_map_lookup_elem(inner, p);
     if (val)
     {
@@ -794,6 +869,12 @@ int BPF_PROG(enforce_cap, const struct cred *cred, struct user_namespace *ns,
   if (store == NULL)
     return 0;
 
+  // "srcdir" holds the directory source of the binary, if any
+  u32 three = 3;
+  bufs_k *srcdir = bpf_map_lookup_elem(&bufk, &three);
+  if (srcdir == NULL)
+    return 0;
+
   bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
   int p0;
   int p1;
@@ -822,6 +903,22 @@ int BPF_PROG(enforce_cap, const struct cred *cred, struct user_namespace *ns,
   {
     bpf_probe_read_str(p->source, MAX_STRING_SIZE, ptr);
     bpf_probe_read_str(store->source, MAX_STRING_SIZE, p->source);
+    p->path[0] = p0;
+    p->path[1] = p1;
+    val = bpf_map_lookup_elem(inner, p);
+
+    if (val)
+    {
+      match = true;
+      goto decision;
+    }
+  }
+
+  // check with the directory source of the binary
+  if (fromSourceCheck && resolve_source_dir(inner, store, srcdir, z))
+  {
+    bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
+    bpf_probe_read_str(p->source, MAX_STRING_SIZE, srcdir->source);
     p->path[0] = p0;
     p->path[1] = p1;
     val = bpf_map_lookup_elem(inner, p);
@@ -993,6 +1090,22 @@ static inline int match_dns_rules(char *dns_name, u32 eventID)
     {
       match = true;
       goto decision;
+    }
+
+    // check with the directory source of the binary, resolved into scratch_pad
+    if (resolve_source_dir(inner, store, scratch_pad, z))
+    {
+      bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
+      bpf_probe_read_str(p->path, MAX_STRING_SIZE, dns_name);
+      bpf_probe_read_str(p->source, MAX_STRING_SIZE, scratch_pad->source);
+      bpf_map_update_elem(&bufk, &three, z, BPF_ANY);
+
+      val = match_domain_subdomain(inner, p, z, scratch_pad);
+      if (val)
+      {
+        match = true;
+        goto decision;
+      }
     }
   }
 
