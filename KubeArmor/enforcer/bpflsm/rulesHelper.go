@@ -16,9 +16,9 @@ func handleAllNetworkRule(protocols *[]tp.NetworkProtocolType) {
 	allWithNoFromSourceBlock := false
 	allWithNoFromSourceAudit := false
 
-	sourcesBlock := map[string]string{}
-	sourcesAllow := map[string]string{}
-	sourcesAudit := map[string]string{}
+	sourcesBlock := map[tp.MatchSourceType]string{}
+	sourcesAllow := map[tp.MatchSourceType]string{}
+	sourcesAudit := map[tp.MatchSourceType]string{}
 
 	for _, net := range *protocols {
 		if strings.ToUpper(net.Protocol) == "ALL" {
@@ -50,14 +50,14 @@ func handleAllNetworkRule(protocols *[]tp.NetworkProtocolType) {
 				}
 			} else {
 				for _, src := range net.FromSource {
-					if _, ok := sourcesAllow[src.Path]; !ok && net.Action == "Allow" {
-						sourcesAllow[src.Path] = net.Action
+					if _, ok := sourcesAllow[src]; !ok && net.Action == "Allow" {
+						sourcesAllow[src] = net.Action
 					}
-					if _, ok := sourcesBlock[src.Path]; !ok && net.Action == "Block" {
-						sourcesBlock[src.Path] = net.Action
+					if _, ok := sourcesBlock[src]; !ok && net.Action == "Block" {
+						sourcesBlock[src] = net.Action
 					}
-					if _, ok := sourcesAudit[src.Path]; !ok && net.Action == "Audit" {
-						sourcesAudit[src.Path] = net.Action
+					if _, ok := sourcesAudit[src]; !ok && net.Action == "Audit" {
+						sourcesAudit[src] = net.Action
 					}
 				}
 			}
@@ -69,9 +69,7 @@ func handleAllNetworkRule(protocols *[]tp.NetworkProtocolType) {
 	if len(sourcesAllow) > 0 {
 		sources := []tp.MatchSourceType{}
 		for src := range sourcesAllow {
-			sources = append(sources, tp.MatchSourceType{
-				Path: src,
-			})
+			sources = append(sources, src)
 		}
 		for r := range netType {
 			allProtocols = append(allProtocols, tp.NetworkProtocolType{
@@ -85,9 +83,7 @@ func handleAllNetworkRule(protocols *[]tp.NetworkProtocolType) {
 	if len(sourcesBlock) > 0 {
 		sources := []tp.MatchSourceType{}
 		for src := range sourcesBlock {
-			sources = append(sources, tp.MatchSourceType{
-				Path: src,
-			})
+			sources = append(sources, src)
 		}
 		for r := range netType {
 			allProtocols = append(allProtocols, tp.NetworkProtocolType{
@@ -101,9 +97,7 @@ func handleAllNetworkRule(protocols *[]tp.NetworkProtocolType) {
 	if len(sourcesAudit) > 0 {
 		sources := []tp.MatchSourceType{}
 		for src := range sourcesAudit {
-			sources = append(sources, tp.MatchSourceType{
-				Path: src,
-			})
+			sources = append(sources, src)
 		}
 		for r := range netType {
 			allProtocols = append(allProtocols, tp.NetworkProtocolType{
