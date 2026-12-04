@@ -9,7 +9,6 @@ apiVersion: security.kubearmor.com/v1
 kind:KubeArmorNetworkPolicy
 metadata:
   name: [policy name]
-  namespace: [namespace name]              # --> only for pod policies (selector)
 
 spec:
   severity: [1-10]                         # --> optional 
@@ -128,7 +127,7 @@ Now, we will briefly explain how to define a host security policy.
 
 * Selector
 
-  Instead of a node selector, you can use the selector to apply a policy to pods. Pods in the namespace of the policy (`metadata.namespace`) are selected based on their labels.
+  Instead of a node selector, you can use the selector to apply a policy to pods. Pods are selected based on their labels across the entire cluster; since `KubeArmorNetworkPolicy` is a cluster-scoped resource, pods are not filtered by namespace.
 
   ```text
     selector:
@@ -194,7 +193,7 @@ Now, we will briefly explain how to define a host security policy.
 
   The limit and duration parts are optional and can be set in any ingress or egress rule to define a network bandwidth quota. Both of them need to be specified together; otherwise, no quota is enforced.
 
-  * `limit` is the total amount of data allowed for the rule (inbound for ingress, outbound for egress). It must be a number followed by an optional unit: `KB` (or `K`), `MB` (or `M`), or `GB` (or `G`), e.g., `500KB`, `10MB`, `2GB`. If no unit is given, `GB` is used.
+  * `limit` is the total amount of data allowed for the pod or node IP (inbound for ingress, outbound for egress). It must be a number followed by an optional unit: `KB` (or `K`), `MB` (or `M`), or `GB` (or `G`), e.g., `500KB`, `10MB`, `2GB`. If no unit is given, `GB` is used.
   * `duration` is the time interval after which the quota counter is reset. It accepts Go duration strings, such as `45s`, `30m`, `2h`, or `1h30m`.
 
   ```text
@@ -202,6 +201,8 @@ Now, we will briefly explain how to define a host security policy.
   - limit: "2MB"
     duration: "20m"
   ```
+
+  > **Note:** Quotas restrict the total bandwidth for the pod or node IP. They do not enforce per-port or per-CIDR rate limits.
 
   Once the limit is exceeded within the duration window, traffic matching the rule is dropped if the action is `Block`, or a single alert is generated without dropping traffic if the action is `Audit`. The quota is reset at the end of the duration window. For more details and examples, see [Network Bandwidth Quotas](network_bandwidth_quota.md).
 
