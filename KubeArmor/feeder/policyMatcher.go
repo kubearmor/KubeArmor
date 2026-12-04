@@ -429,6 +429,13 @@ func (fd *Feeder) newMatchPolicy(policyEnabled int, policyName, src string, mp a
 	return match
 }
 
+// DeleteSecurityPolicies removes the match policies kept for a deleted pod
+func (fd *Feeder) DeleteSecurityPolicies(namespaceName, endPointName string) {
+	fd.SecurityPoliciesLock.Lock()
+	delete(fd.SecurityPolicies, namespaceName+"_"+endPointName)
+	fd.SecurityPoliciesLock.Unlock()
+}
+
 // UpdateSecurityPolicies Function
 func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 	name := endPoint.NamespaceName + "_" + endPoint.EndPointName

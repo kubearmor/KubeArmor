@@ -463,3 +463,46 @@ func TestAlertThrottlingAppArmor(t *testing.T) {
 		t.Fatalf("expected AlertThreshold to preserve PolicyName='ksp-block-shadow' and Enforcer='AppArmor', got PolicyName=%q Enforcer=%q", throttleAlert.PolicyName, throttleAlert.Enforcer)
 	}
 }
+
+func TestDeleteSecurityPolicies(t *testing.T) {
+	fd := &Feeder{
+		SecurityPolicies:     map[string]tp.MatchPolicies{},
+		SecurityPoliciesLock: new(sync.RWMutex),
+	}
+
+	newEndPoint := func(podName string) tp.EndPoint {
+		return tp.EndPoint{
+			NamespaceName: "default",
+			EndPointName:  podName,
+			PolicyEnabled: tp.KubeArmorPolicyEnabled,
+			SecurityPolicies: []tp.SecurityPolicy{
+				{
+					Metadata: map[string]string{
+						"namespaceName": "default",
+						"policyName":    "ksp-audit-shadow",
+					},
+					Spec: tp.SecuritySpec{
+						Action: "Audit",
+						File: tp.FileType{
+							MatchPaths: []tp.FilePathType{
+								{Path: "/etc/shadow", Action: "Audit"},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	fd.UpdateSecurityPolicies("ADDED", newEndPoint("pod-a"))
+	fd.UpdateSecurityPolicies("ADDED", newEndPoint("pod-b"))
+
+	fd.DeleteSecurityPolicies("default", "pod-a")
+
+	if _, ok := fd.SecurityPolicies["default_pod-a"]; ok {
+		t.Fatalf("expected match policies of the deleted pod to be removed")
+	}
+	if got := len(fd.SecurityPolicies["default_pod-b"].Policies); got != 1 {
+		t.Fatalf("expected match policies of the remaining pod to be kept, got %d", got)
+	}
+}

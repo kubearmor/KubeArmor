@@ -580,6 +580,11 @@ func (dm *KubeArmorDaemon) UpdateEndPointWithPod(action string, pod tp.K8sPod) {
 			idx++
 		}
 		dm.EndPointsLock.Unlock()
+
+		if cfg.GlobalCfg.Policy {
+			// drop the feeder's match policies for the deleted pod
+			dm.Logger.DeleteSecurityPolicies(pod.Metadata["namespaceName"], pod.Metadata["podName"])
+		}
 	}
 
 	if cfg.GlobalCfg.NetworkPolicyEnforcer && dm.NetworkPolicyEnforcer != nil {
