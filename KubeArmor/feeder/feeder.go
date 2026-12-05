@@ -245,6 +245,10 @@ type OuterKey struct {
 	// pid/mnt namespace key, so without it every host alert on the node would
 	// share the {0, 0} bucket and one noisy host process could throttle all others.
 	HostProcess string
+
+	// ContainerID is only set for container alerts whose namespaces are not
+	// known (yet), so they are throttled per container instead of sharing {0, 0}.
+	ContainerID string
 }
 
 type AlertThrottleState struct {
@@ -269,6 +273,10 @@ type Feeder struct {
 
 	AlertMap     map[OuterKey]AlertThrottleState
 	AlertMapLock sync.RWMutex
+
+	// lastAlertMapSweep is when stale host/container ID keys were last removed
+	// from AlertMap, guarded by AlertMapLock.
+	lastAlertMapSweep uint64
 
 	ContainerNsKey     map[string]common.OuterKey
 	ContainerNsKeyLock sync.RWMutex
@@ -967,8 +975,9 @@ func loadTLSCredentials(ip string) (credentials.TransportCredentials, error) {
 // alert should go through throttling at all.
 //   - host policy alerts get one bucket per host process
 //   - container alerts get one bucket per container (pid ns, mnt ns)
-//   - container alerts whose namespaces are not known yet are not throttled,
-//     so they can't fall into (and share) the zero-value {0, 0} bucket
+//   - container alerts whose namespaces are not known yet get one bucket per
+//     container ID, so they can't fall into (and share) the zero-value {0, 0} bucket
+//   - alerts with neither are not throttled
 func (fd *Feeder) alertThrottleKey(log tp.Log) (OuterKey, bool) {
 	if log.Type == "MatchedHostPolicy" {
 		return OuterKey{HostProcess: log.ProcessName}, true
@@ -978,19 +987,19 @@ func (fd *Feeder) alertThrottleKey(log tp.Log) (OuterKey, bool) {
 	nsKey, ok := fd.ContainerNsKey[log.ContainerID]
 	fd.ContainerNsKeyLock.RUnlock()
 
-	if !ok || (nsKey.PidNs == 0 && nsKey.MntNs == 0) {
-		return OuterKey{}, false
+	if ok && (nsKey.PidNs != 0 || nsKey.MntNs != 0) {
+		return OuterKey{PidNs: nsKey.PidNs, MntNs: nsKey.MntNs}, true
 	}
 
-	return OuterKey{PidNs: nsKey.PidNs, MntNs: nsKey.MntNs}, true
+	if log.ContainerID != "" {
+		return OuterKey{ContainerID: log.ContainerID}, true
+	}
+
+	return OuterKey{}, false
 }
 
-// ShouldDropAlertsPerContainer reports whether the alert for the given container
-// should be turned into an AlertThreshold event (first bool) and dropped (second bool).
-func (fd *Feeder) ShouldDropAlertsPerContainer(pidNs, mntNs uint32) (bool, bool) {
-	return fd.shouldDropAlerts(OuterKey{PidNs: pidNs, MntNs: mntNs})
-}
-
+// shouldDropAlerts reports whether the alert for the given bucket should be
+// turned into an AlertThreshold event (first bool) and dropped (second bool).
 func (fd *Feeder) shouldDropAlerts(key OuterKey) (bool, bool) {
 	currentTimestamp := kl.GetCurrentTimeStamp()
 
@@ -1004,6 +1013,8 @@ func (fd *Feeder) shouldDropAlerts(key OuterKey) (bool, bool) {
 	state, ok := fd.AlertMap[key]
 
 	if !ok {
+		fd.sweepStaleAlertKeys(currentTimestamp)
+
 		newState := AlertThrottleState{
 			EventCount:          1,
 			FirstEventTimestamp: currentTimestamp,
@@ -1042,6 +1053,38 @@ func (fd *Feeder) shouldDropAlerts(key OuterKey) (bool, bool) {
 
 	fd.AlertMap[key] = state
 	return false, false
+}
+
+// sweepStaleAlertKeys removes host process and container ID buckets whose
+// 1 s window and throttle period have both run out. Nothing else deletes
+// them (DeleteAlertMapKey only knows pid/mnt namespace keys), so without this
+// AlertMap would grow by one entry per distinct host executable or unknown
+// container ever seen. A removed bucket behaves exactly like an expired one:
+// the next alert starts a new window with a count of 1. Runs at most once per
+// second, on a new key only, and must be called with AlertMapLock held.
+func (fd *Feeder) sweepStaleAlertKeys(now uint64) {
+	const second = uint64(1000000000)
+
+	if now >= fd.lastAlertMapSweep && now-fd.lastAlertMapSweep < second {
+		return
+	}
+	fd.lastAlertMapSweep = now
+
+	throttleNs := uint64(cfg.GlobalCfg.ThrottleSec) * second
+	for key, state := range fd.AlertMap {
+		if key.HostProcess == "" && key.ContainerID == "" {
+			continue
+		}
+		if state.FirstEventTimestamp > now {
+			// now was read before taking the lock, another alert may be newer
+			continue
+		}
+		age := now - state.FirstEventTimestamp
+		if age < second || (state.Throttle && age < throttleNs) {
+			continue
+		}
+		delete(fd.AlertMap, key)
+	}
 }
 
 func (fd *Feeder) DeleteAlertMapKey(outkey kl.OuterKey) {
