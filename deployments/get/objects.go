@@ -571,6 +571,9 @@ func GetKubeArmorControllerDeployment(namespace string) *appsv1.Deployment {
 								"--leader-elect",
 								"--health-probe-bind-address=:8081",
 								"--annotateExisting=false",
+								"--kata-init-image=kubearmor/kubearmor-init:stable",
+								"--kata-kubearmor-image=kubearmor/kubearmor:stable",
+								"--kata-hook-file-path=/opt/kubearmor_hook_output.json",
 							},
 							Command: []string{"/manager"},
 							Ports: []corev1.ContainerPort{
@@ -664,6 +667,11 @@ func GetKubeArmorControllerClusterRole() *rbacv1.ClusterRole {
 				APIGroups: []string{"security.kubearmor.com"},
 				Resources: []string{"kubearmorpolicies/status", "kubearmorclusterpolicies/status", "kubearmorhostpolicies/status"},
 				Verbs:     []string{"get", "patch", "update"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"namespaces"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 		},
 	}

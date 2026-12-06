@@ -51,6 +51,9 @@ func main() {
 	var enableHTTP2 bool
 	var annotateExisting bool
 	var webhookPort int
+	var kataInitImage string
+	var kataKubeArmorImage string
+	var kataHookFilePath string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -65,6 +68,9 @@ func main() {
 	flag.BoolVar(&annotateExisting, "annotateExisting", false,
 		"If 'true', controller will restart and annotate existing resources with required annotations")
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "The address the webhook server binds to.")
+	flag.StringVar(&kataInitImage, "kata-init-image", "docker.io/kubearmor/kubearmor-init:stable", "KubeArmor init container image for Kata sidecar injection.")
+	flag.StringVar(&kataKubeArmorImage, "kata-kubearmor-image", "docker.io/kubearmor/kubearmor:stable", "KubeArmor sidecar container image for Kata sidecar injection.")
+	flag.StringVar(&kataHookFilePath, "kata-hook-file-path", "/opt/kubearmor_hook_output.json", "OCI hook container info output file path for Kata sidecar injection.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -167,11 +173,14 @@ func main() {
 	setupLog.Info("Adding mutation webhook")
 	mgr.GetWebhookServer().Register("/mutate-pods", &webhook.Admission{
 		Handler: &handlers.PodAnnotator{
-			Client:    mgr.GetClient(),
-			Logger:    setupLog,
-			Decoder:   admission.NewDecoder(mgr.GetScheme()),
-			Cluster:   &cluster,
-			ClientSet: client,
+			Client:             mgr.GetClient(),
+			Logger:             setupLog,
+			Decoder:            admission.NewDecoder(mgr.GetScheme()),
+			Cluster:            &cluster,
+			ClientSet:          client,
+			KataInitImage:      kataInitImage,
+			KataKubeArmorImage: kataKubeArmorImage,
+			KataHookFilePath:   kataHookFilePath,
 		},
 	})
 

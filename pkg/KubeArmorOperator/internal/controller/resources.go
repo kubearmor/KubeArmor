@@ -945,6 +945,12 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 	controller := deployments.GetKubeArmorControllerDeployment(common.Namespace)
 
 	relayServer := deployments.GetRelayDeployment(common.Namespace)
+
+	UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, []string{
+		"--kata-init-image=" + common.GetApplicationImage(common.KubeArmorInitName),
+		"--kata-kubearmor-image=" + common.GetApplicationImage(common.KubeArmorName),
+	})
+
 	// update args, imagePullSecrets and tolerations
 	UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, common.KubeArmorControllerArgs)
 
