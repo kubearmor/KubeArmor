@@ -105,6 +105,7 @@ spec:
         args:
         - "-untrackedNs="
         - "-useOCIHooks=true"
+        - "-useKataHooks=true"
         - "-hookFilePath=/opt/kubearmor_hook_output.json"
         env:
         - name: KUBEARMOR_NODENAME
