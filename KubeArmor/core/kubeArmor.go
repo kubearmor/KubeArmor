@@ -764,7 +764,7 @@ func KubeArmor() {
 
 			// monitor containers
 			if cfg.GlobalCfg.UseOCIHooks {
-				if cfg.GlobalCfg.HookFilePath != "" {
+				if cfg.GlobalCfg.UseKataHooks {
 					go dm.WatchKataHookFile(cfg.GlobalCfg.HookFilePath)
 					dm.Logger.Printf("Using Kata OCI hook file %s for monitoring containers", cfg.GlobalCfg.HookFilePath)
 				} else {
@@ -807,7 +807,7 @@ func KubeArmor() {
 	}
 
 	if dm.K8sEnabled && cfg.GlobalCfg.Policy {
-		if cfg.GlobalCfg.UseOCIHooks && cfg.GlobalCfg.HookFilePath != "" {
+		if cfg.GlobalCfg.UseOCIHooks && cfg.GlobalCfg.UseKataHooks {
 			go dm.WatchKataHookFile(cfg.GlobalCfg.HookFilePath)
 			dm.Logger.Printf("Using Kata OCI hook file %s for monitoring containers", cfg.GlobalCfg.HookFilePath)
 		} else if cfg.GlobalCfg.UseOCIHooks &&

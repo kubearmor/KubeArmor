@@ -62,8 +62,9 @@ type KubearmorConfig struct {
 	InitTimeout        string       // Timeout for main thread init stages
 
 	SystemMonitor bool // enable system monitor
-	UseOCIHooks bool   // Use OCI hooks for container visibility instead of CRI socket
-	HookFilePath    string // OCI hook path to use
+	UseOCIHooks  bool   // Use OCI hooks for container visibility instead of CRI socket
+	UseKataHooks bool
+	HookFilePath string // OCI hook path to use
 	StateAgent  bool   // enable KubeArmor state agent
 	RestorePath string // Path to restore policies from
 
@@ -126,6 +127,7 @@ const (
 	ConfigK8sEnv                         string = "k8s"
 	ConfigDebug                          string = "debug"
 	UseOCIHooks                          string = "useOCIHooks"
+	UseKataHooks                         string = "useKataHooks"
 	HookFilePath                         string = "hookFilePath"
 	RestorePath                          string = "restorePath"
 	ConfigUntrackedNs                    string = "untrackedNs"
@@ -206,7 +208,9 @@ func readCmdLineParams() {
 
 	useOCIHooks := flag.Bool(UseOCIHooks, false, "Use OCI hooks to get new containers instead of using container runtime socket")
 
-	hookFilePath := flag.String(HookFilePath, "", "OCI hook container info output file path to use")
+	useKataHooks := flag.Bool(UseKataHooks, false, "Watch Kata OCI hook output file instead of UNIX socket OCI hooks")
+
+	hookFilePath := flag.String(HookFilePath, "/opt/kubearmor_hook_output.json", "OCI hook container info output file path to use")
 
 	restorePath := flag.String(RestorePath, PolicyDir, "Path to restore policies from")
 
@@ -296,6 +300,8 @@ func readCmdLineParams() {
 	viper.SetDefault(ConfigStateAgent, *stateAgent)
 
 	viper.SetDefault(UseOCIHooks, *useOCIHooks)
+
+	viper.SetDefault(UseKataHooks, *useKataHooks)
 
 	viper.SetDefault(HookFilePath, *hookFilePath)
 
@@ -462,6 +468,8 @@ func LoadDynamicConfig() {
 	GlobalCfg.StateAgent = viper.GetBool(ConfigStateAgent)
 
 	GlobalCfg.UseOCIHooks = viper.GetBool(UseOCIHooks)
+
+	GlobalCfg.UseKataHooks = viper.GetBool(UseKataHooks)
 
 	GlobalCfg.HookFilePath = viper.GetString(HookFilePath)
 
