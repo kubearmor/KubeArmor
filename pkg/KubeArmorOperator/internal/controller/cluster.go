@@ -573,7 +573,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 				for _, ds := range dsList.Items {
 					ds.Spec.Template.Spec.Containers[0].Image = common.GetApplicationImage(common.KubeArmorName)
 					ds.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorImagePullPolicy)
-					ds.Spec.Template.Spec.Containers[0].Args = common.KubeArmorArgs
+					UpdateArgsIfDefinedAndUpdated(&ds.Spec.Template.Spec.Containers[0].Args, common.KubeArmorArgs)
 					ds.Spec.Template.Spec.ImagePullSecrets = common.KubeArmorImagePullSecrets
 					ds.Spec.Template.Spec.Containers[0].Resources = *kubearmorResources.DeepCopy()
 					if len(ds.Spec.Template.Spec.ImagePullSecrets) < 1 {
@@ -629,6 +629,14 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 						// update daemonset volumeMount and volumes
 						common.AddOrRemoveVolumeMount(&NRIVolumeMount, &ds.Spec.Template.Spec.Containers[0].VolumeMounts, common.DeleteAction)
 						common.AddOrRemoveVolume(&NRIVolume, &ds.Spec.Template.Spec.Volumes, common.DeleteAction)
+					}
+
+					if common.EnableAPIObserver {
+						common.AddOrRemoveVolumeMount(&common.APIObserverTracingVolumeMount, &ds.Spec.Template.Spec.Containers[0].VolumeMounts, common.AddAction)
+						common.AddOrRemoveVolume(&common.APIObserverTracingVolume, &ds.Spec.Template.Spec.Volumes, common.AddAction)
+					} else {
+						common.AddOrRemoveVolumeMount(&common.APIObserverTracingVolumeMount, &ds.Spec.Template.Spec.Containers[0].VolumeMounts, common.DeleteAction)
+						common.AddOrRemoveVolume(&common.APIObserverTracingVolume, &ds.Spec.Template.Spec.Volumes, common.DeleteAction)
 					}
 
 					_, err = clusterWatcher.Client.AppsV1().DaemonSets(common.Namespace).Update(context.Background(), &ds, v1.UpdateOptions{})
@@ -1144,25 +1152,49 @@ func UpdateResourceRequirementsIfDefinedAndUpdated(common *corev1.ResourceRequir
 	return false
 }
 
+func UpdateAPIObserverConfig(config *opv1.KubeArmorConfigSpec) bool {
+	updated := false
+	if config.EnableAPIObserver != common.EnableAPIObserver {
+		common.EnableAPIObserver = config.EnableAPIObserver
+		common.SetOrReplaceFlagArg(common.ConfigEnableAPIObserver, strconv.FormatBool(config.EnableAPIObserver), &common.KubeArmorArgs)
+		updated = true
+	} else if config.EnableAPIObserver {
+		common.SetOrReplaceFlagArg(common.ConfigEnableAPIObserver, "true", &common.KubeArmorArgs)
+	}
+	if config.ApiAllowNamespaces != common.ApiAllowNamespaces {
+		common.ApiAllowNamespaces = config.ApiAllowNamespaces
+		common.SetOrReplaceFlagArg(common.ConfigApiAllowNamespaces, config.ApiAllowNamespaces, &common.KubeArmorArgs)
+		updated = true
+	} else if config.ApiAllowNamespaces != "" {
+		common.SetOrReplaceFlagArg(common.ConfigApiAllowNamespaces, config.ApiAllowNamespaces, &common.KubeArmorArgs)
+	}
+	if config.ApiBlockNamespaces != common.ApiBlockNamespaces {
+		common.ApiBlockNamespaces = config.ApiBlockNamespaces
+		common.SetOrReplaceFlagArg(common.ConfigApiBlockNamespaces, config.ApiBlockNamespaces, &common.KubeArmorArgs)
+		updated = true
+	} else if config.ApiBlockNamespaces != "" {
+		common.SetOrReplaceFlagArg(common.ConfigApiBlockNamespaces, config.ApiBlockNamespaces, &common.KubeArmorArgs)
+	}
+	return updated
+}
+
 func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 	updatedImages := []string{}
-
-	// kubearmor
-	changed := UpdateIfDefinedAndUpdated(&common.KubeArmorImage, config.KubeArmorImage.Image)
-	changed = UpdateIfDefinedAndUpdated(&common.KubeArmorImagePullPolicy, config.KubeArmorImage.ImagePullPolicy) || changed
-	changed = UpdateArgsIfDefinedAndUpdated(&common.KubeArmorArgs, config.KubeArmorImage.Args) || changed
-	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorImagePullSecrets, config.KubeArmorImage.ImagePullSecrets) || changed
-	changed = UpdateTolerationsIfDefinedAndUpdated(&common.KubeArmorTolerations, config.KubeArmorImage.Tolerations) || changed
-	changed = UpdateNRIAvailabilityIfDefinedAndUpdated(&common.NRIEnabled, config.EnableNRI) || changed
-	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.KubeArmorNodeSelector, config.KubeArmorImage.NodeSelector) || changed
-	changed = UpdateEnvIfDefinedAndUpdated(&common.KubeArmorEnv, config.KubeArmorImage.Env) || changed
-	changed = UpdateResourceRequirementsIfDefinedAndUpdated(&common.KubeArmorResources, config.KubeArmorImage.Resources) || changed
-	if changed {
+	// if kubearmor image or imagePullPolicy got updated
+	kaUpdated := UpdateIfDefinedAndUpdated(&common.KubeArmorImage, config.KubeArmorImage.Image) ||
+		UpdateIfDefinedAndUpdated(&common.KubeArmorImagePullPolicy, config.KubeArmorImage.ImagePullPolicy) ||
+		UpdateArgsIfDefinedAndUpdated(&common.KubeArmorArgs, config.KubeArmorImage.Args) ||
+		UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorImagePullSecrets, config.KubeArmorImage.ImagePullSecrets) ||
+		UpdateTolerationsIfDefinedAndUpdated(&common.KubeArmorTolerations, config.KubeArmorImage.Tolerations) ||
+		UpdateNRIAvailabilityIfDefinedAndUpdated(&common.NRIEnabled, config.EnableNRI) ||
+		UpdateNodeSelectorIfDefinedAndUpdated(common.KubeArmorNodeSelector, config.KubeArmorImage.NodeSelector) ||
+		UpdateEnvIfDefinedAndUpdated(&common.KubeArmorEnv, config.KubeArmorImage.Env)
+	if UpdateAPIObserverConfig(config) || kaUpdated {
 		updatedImages = append(updatedImages, "kubearmor")
 	}
 
 	// kubearmor-init
-	changed = UpdateIfDefinedAndUpdated(&common.KubeArmorInitImage, config.KubeArmorInitImage.Image)
+	changed := UpdateIfDefinedAndUpdated(&common.KubeArmorInitImage, config.KubeArmorInitImage.Image)
 	changed = UpdateIfDefinedAndUpdated(&common.KubeArmorInitImagePullPolicy, config.KubeArmorInitImage.ImagePullPolicy) || changed
 	changed = UpdateArgsIfDefinedAndUpdated(&common.KubeArmorInitArgs, config.KubeArmorInitImage.Args) || changed
 	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorInitImagePullSecrets, config.KubeArmorInitImage.ImagePullSecrets) || changed
@@ -1620,6 +1652,37 @@ func UpdateConfigMapData(config *opv1.KubeArmorConfigSpec) bool {
 		updated = true
 	}
 	configMapData += fmt.Sprintf("%s: %t\n", common.ConfigArgMatching, config.MatchArgs)
+
+	EnableAPIObserverStr := strconv.FormatBool(config.EnableAPIObserver)
+	if common.ConfigMapData[common.ConfigEnableAPIObserver] != EnableAPIObserverStr {
+		common.ConfigMapData[common.ConfigEnableAPIObserver] = EnableAPIObserverStr
+		updated = true
+	}
+	configMapData += fmt.Sprintf("%s: %t\n", common.ConfigEnableAPIObserver, config.EnableAPIObserver)
+
+	if common.ConfigMapData[common.ConfigApiAllowNamespaces] != config.ApiAllowNamespaces {
+		common.ConfigMapData[common.ConfigApiAllowNamespaces] = config.ApiAllowNamespaces
+		updated = true
+	}
+	configMapData += fmt.Sprintf("%s: %q\n", common.ConfigApiAllowNamespaces, config.ApiAllowNamespaces)
+
+	if common.ConfigMapData[common.ConfigApiBlockNamespaces] != config.ApiBlockNamespaces {
+		common.ConfigMapData[common.ConfigApiBlockNamespaces] = config.ApiBlockNamespaces
+		updated = true
+	}
+	configMapData += fmt.Sprintf("%s: %q\n", common.ConfigApiBlockNamespaces, config.ApiBlockNamespaces)
+
+	if common.ConfigMapData[common.ConfigApiBlockedAuthorities] != config.ApiBlockedAuthorities {
+		common.ConfigMapData[common.ConfigApiBlockedAuthorities] = config.ApiBlockedAuthorities
+		updated = true
+	}
+	configMapData += fmt.Sprintf("%s: %q\n", common.ConfigApiBlockedAuthorities, config.ApiBlockedAuthorities)
+
+	if common.ConfigMapData[common.ConfigApiExcludedPorts] != config.ApiExcludedPorts {
+		common.ConfigMapData[common.ConfigApiExcludedPorts] = config.ApiExcludedPorts
+		updated = true
+	}
+	configMapData += fmt.Sprintf("%s: %q\n", common.ConfigApiExcludedPorts, config.ApiExcludedPorts)
 
 	common.ConfigMapData[common.KubeArmorConfigFileName] = configMapData
 

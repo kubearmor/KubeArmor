@@ -634,6 +634,9 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		path = req.Path
 		method = req.Method
 		ua = req.Headers["user-agent"]
+		if ua == "" {
+			ua = req.Headers["User-Agent"]
+		}
 		grpcService = req.GrpcService
 		authority = req.Headers[":authority"]
 	}
@@ -657,6 +660,42 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		ao.Logger.Debugf("[FILTER] DROP infra traffic src=%s dst=%s authority=%q grpcService=%q",
 			srcIP, dstIP, authority, grpcService)
 		return
+	}
+
+	if evt.Source != nil && ao.resolvePodFn != nil {
+		ns, name := ao.resolvePodFn(evt.Source.Ip)
+		if ns != "" {
+			evt.Source.Namespace = ns
+			evt.Source.Name = name
+		}
+	}
+	if evt.Destination != nil && ao.resolvePodFn != nil {
+		ns, name := ao.resolvePodFn(evt.Destination.Ip)
+		if ns != "" {
+			evt.Destination.Namespace = ns
+			evt.Destination.Name = name
+		}
+	}
+
+	// Userspace namespace allow/block enforcement (covers cross-namespace traffic
+	// where the peer's cgroup captured the packet or TLS chunk).
+	if ao.nsFilterMode != nsFilterDisabled {
+		srcNS := ""
+		dstNS := ""
+		if evt.Source != nil {
+			srcNS = evt.Source.Namespace
+		}
+		if evt.Destination != nil {
+			dstNS = evt.Destination.Namespace
+			if dstNS == "" {
+				dstNS = namespaceFromServiceFQDN(evt.Destination.Ip)
+			}
+		}
+		if ao.shouldDropByNamespace(srcNS, dstNS) {
+			ao.Logger.Debugf("[FILTER] DROP namespace srcNS=%q dstNS=%q mode=%d src=%s dst=%s",
+				srcNS, dstNS, ao.nsFilterMode, srcIP, dstIP)
+			return
+		}
 	}
 
 	// Deduplication.
@@ -687,26 +726,52 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		}
 	}
 
-	if evt.Source != nil && ao.resolvePodFn != nil {
-		ns, name := ao.resolvePodFn(evt.Source.Ip)
-		if ns != "" {
-			evt.Source.Namespace = ns
-			evt.Source.Name = name
-		}
-	}
-	if evt.Destination != nil && ao.resolvePodFn != nil {
-		ns, name := ao.resolvePodFn(evt.Destination.Ip)
-		if ns != "" {
-			evt.Destination.Namespace = ns
-			evt.Destination.Name = name
-		}
-	}
-
 	ao.Logger.Debugf("[FILTER] PASS src=%s:%d dst=%s:%d method=%s path=%s status=%s protocol=%s",
 		srcIP, srcPort, dstIP, dstPort, method, path, respStatus, evt.Protocol)
 
 	atomic.AddInt64(&ao.dbgFilterPassed, 1)
 	ao.bufferEvent(evt)
+}
+
+// namespaceFromServiceFQDN extracts <ns> from "<svc>.<ns>.svc.cluster.local".
+func namespaceFromServiceFQDN(host string) string {
+	const suffix = ".svc.cluster.local"
+	if !strings.HasSuffix(host, suffix) {
+		return ""
+	}
+	trimmed := strings.TrimSuffix(host, suffix)
+	if idx := strings.LastIndexByte(trimmed, '.'); idx >= 0 && idx+1 < len(trimmed) {
+		return trimmed[idx+1:]
+	}
+	return ""
+}
+
+// shouldDropByNamespace evaluates userspace namespace allow/block rules against
+// the resolved source and destination namespaces.
+func (ao *APIObserver) shouldDropByNamespace(srcNS, dstNS string) bool {
+	switch ao.nsFilterMode {
+	case nsFilterBlocklist:
+		if srcNS != "" && slices.Contains(ao.blockedNamespaces, srcNS) {
+			return true
+		}
+		if dstNS != "" && slices.Contains(ao.blockedNamespaces, dstNS) {
+			return true
+		}
+		if srcNS == "" && dstNS == "" && slices.Contains(ao.blockedNamespaces, "host") {
+			return true
+		}
+		return false
+	case nsFilterAllowlist:
+		if srcNS != "" && slices.Contains(ao.allowedNamespaces, srcNS) {
+			return false
+		}
+		if dstNS != "" && slices.Contains(ao.allowedNamespaces, dstNS) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // Emit path

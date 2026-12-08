@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -317,11 +318,23 @@ func (d *Dissector) HandleTlsChunk(chunk *events.TlsChunkEvent) {
 			readStr, chunk.Len, chunk.Recorded, dataPreview)
 	}
 
+	srcIP := chunk.SrcIPString()
+	dstIP := chunk.DstIPString()
+	srcPort := chunk.SrcPort
+	dstPort := chunk.DstPort
+	if !chunk.IsClient() {
+		// On server-side TLS captures (accept()), struct sock's local address is
+		// the server and remote address is the client. Swap so Source is always
+		// the client and Destination is always the server.
+		srcIP, dstIP = dstIP, srcIP
+		srcPort, dstPort = dstPort, srcPort
+	}
+
 	info := streamInfo{
-		srcIP:     chunk.SrcIPString(),
-		dstIP:     chunk.DstIPString(),
-		srcPort:   chunk.SrcPort,
-		dstPort:   chunk.DstPort,
+		srcIP:     srcIP,
+		dstIP:     dstIP,
+		srcPort:   srcPort,
+		dstPort:   dstPort,
 		isSSL:     true,
 		isRequest: (chunk.IsClient() && !chunk.IsRead()) || (!chunk.IsClient() && chunk.IsRead()),
 		cgroupID:  uint64(chunk.CgroupID),
@@ -590,10 +603,11 @@ type h1Pending struct {
 	cgroupID         uint64
 	isSSL            bool
 
-	method  string
-	url     string
-	reqHdrs map[string]string
-	reqBody string
+	method   string
+	url      string
+	reqProto string
+	reqHdrs  map[string]string
+	reqBody  string
 }
 
 // maxH1Pending caps the per-connection request queue so a connection that
@@ -658,10 +672,13 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 		}
 		reqBody := d.readBody(req.Body)
 		hdrs := headersToMap(req.Header)
-		// Go's http.ReadRequest strips "Host" from req.Header into req.Host.
-		// Re-insert it so buildHTTP1Event can map it to :authority.
+		// Go's http.ReadRequest strips "Host" from req.Header into req.Host
+		// and "Transfer-Encoding" into req.TransferEncoding. Re-insert them.
 		if req.Host != "" {
 			hdrs["Host"] = req.Host
+		}
+		if len(req.TransferEncoding) > 0 {
+			hdrs["Transfer-Encoding"] = strings.Join(req.TransferEncoding, ", ")
 		}
 		urlStr := req.URL.String()
 
@@ -680,6 +697,7 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 			isSSL:    info.isSSL,
 			method:   req.Method,
 			url:      urlStr,
+			reqProto: req.Proto,
 			reqHdrs:  hdrs,
 			reqBody:  reqBody,
 		})
@@ -718,6 +736,9 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 
 	respBody := d.readBody(resp.Body)
 	respHdrs := headersToMap(resp.Header)
+	if len(resp.TransferEncoding) > 0 {
+		respHdrs["Transfer-Encoding"] = strings.Join(resp.TransferEncoding, ", ")
+	}
 
 	evt := d.buildHTTP1Event(req, resp, respHdrs, respBody, info)
 	if d.handler != nil {
@@ -727,7 +748,7 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 	}
 }
 
-func (d *Dissector) buildHTTP1Event(req h1Pending, resp *http.Response, respHdrs map[string]string, respBody string, _ streamInfo) *pb.APIEvent {
+func (d *Dissector) buildHTTP1Event(req h1Pending, resp *http.Response, respHdrs map[string]string, respBody string, respInfo streamInfo) *pb.APIEvent {
 	dstLabel := req.dstIP
 	if fqdn := d.svcFn(dstLabel); fqdn != "" {
 		dstLabel = fqdn
@@ -735,8 +756,17 @@ func (d *Dissector) buildHTTP1Event(req h1Pending, resp *http.Response, respHdrs
 
 	statusCode := int32(resp.StatusCode)
 	proto := "HTTP/1.1"
-	if resp.Proto != "" {
+	if req.reqProto == "HTTP/1.0" || resp.Proto == "HTTP/1.0" {
+		proto = "HTTP/1.0"
+	} else if resp.Proto != "" {
 		proto = resp.Proto
+	}
+
+	var latencyMs uint32
+	if !req.ts.IsZero() && !respInfo.timestamp.IsZero() {
+		if dur := respInfo.timestamp.Sub(req.ts); dur >= 0 {
+			latencyMs = uint32(dur.Milliseconds())
+		}
 	}
 
 	if req.reqHdrs == nil {
@@ -772,7 +802,8 @@ func (d *Dissector) buildHTTP1Event(req h1Pending, resp *http.Response, respHdrs
 			Headers:    respHdrs,
 			Body:       capString(respBody, d.cfg.MaxBodySize),
 		},
-		Protocol: proto,
+		Protocol:  proto,
+		LatencyMs: latencyMs,
 	}
 }
 
@@ -1079,7 +1110,7 @@ func (d *Dissector) processH2Frame(conn *h2Conn, frame http2.Frame, info streamI
 	case *http2.RSTStreamFrame:
 		// Emit whatever we have on stream reset.
 		if s, ok := conn.streams[f.StreamID]; ok {
-			d.emitH2Event(s)
+			d.emitH2Event(s, info.timestamp)
 			delete(conn.streams, f.StreamID)
 		}
 	}
@@ -1120,6 +1151,7 @@ func (d *Dissector) processH2Headers(conn *h2Conn, f *http2.MetaHeadersFrame, in
 		conn.key, sid, isReqFrame, f.StreamEnded(), len(f.Fields))
 
 	if isReqFrame {
+		s.ts = info.timestamp
 		for _, hf := range f.Fields {
 			switch hf.Name {
 			case ":method":
@@ -1157,7 +1189,7 @@ func (d *Dissector) processH2Headers(conn *h2Conn, f *http2.MetaHeadersFrame, in
 			}
 		}
 		if f.StreamEnded() {
-			d.emitH2Event(s)
+			d.emitH2Event(s, info.timestamp)
 			delete(conn.streams, sid)
 		}
 	}
@@ -1190,14 +1222,14 @@ func (d *Dissector) processH2Data(conn *h2Conn, f *http2.DataFrame, info streamI
 			s.respBodyBuf.Write(data)
 		}
 		if f.StreamEnded() {
-			d.emitH2Event(s)
+			d.emitH2Event(s, info.timestamp)
 			delete(conn.streams, f.StreamID)
 		}
 	}
 }
 
 // emitH2Event builds and delivers a pb.APIEvent for a completed HTTP/2 stream.
-func (d *Dissector) emitH2Event(s *h2Stream) {
+func (d *Dissector) emitH2Event(s *h2Stream, respTs time.Time) {
 	if s.reqMethod == "" && s.reqPath == "" {
 		d.log.Debugf("[TLS][HTTP2] DROP emitH2Event: incomplete stream src=%s:%d dst=%s:%d (no method or path)",
 			s.srcIP, s.srcPort, s.dstIP, s.dstPort)
@@ -1287,6 +1319,13 @@ func (d *Dissector) emitH2Event(s *h2Stream) {
 		}
 	}
 
+	var latencyMs uint32
+	if !s.ts.IsZero() && !respTs.IsZero() {
+		if dur := respTs.Sub(s.ts); dur >= 0 {
+			latencyMs = uint32(dur.Milliseconds())
+		}
+	}
+
 	evt := &pb.APIEvent{
 		Source: &pb.Workload{
 			Ip:   s.srcIP,
@@ -1312,7 +1351,8 @@ func (d *Dissector) emitH2Event(s *h2Stream) {
 			GrpcStatusCode:    s.grpcStatus,
 			GrpcStatusMessage: grpcMsg,
 		},
-		Protocol: proto,
+		Protocol:  proto,
+		LatencyMs: latencyMs,
 	}
 	if d.handler != nil {
 		d.log.Debugf("[TLS][HTTP2] EMIT proto=%s method=%s path=%s status=%s src=%s:%d dst=%s:%d ssl=%v",
@@ -1342,6 +1382,9 @@ func (d *Dissector) readBody(body io.ReadCloser) string {
 	lr := io.LimitReader(body, int64(d.cfg.MaxBodySize))
 	b, err := io.ReadAll(lr)
 	if err != nil {
+		if len(b) > 0 && errors.Is(err, io.ErrUnexpectedEOF) {
+			return string(b)
+		}
 		return ""
 	}
 	return string(b)
@@ -1365,7 +1408,7 @@ func isHTTPRequest(payload []byte) bool {
 	if len(payload) < 4 {
 		return false
 	}
-	methods := []string{"GET ", "POST", "PUT ", "DEL ", "HEAD", "OPTI", "PATC", "CONN", "TRAC", "PRI "}
+	methods := []string{"GET ", "POST", "PUT ", "DELE", "HEAD", "OPTI", "PATC", "CONN", "TRAC", "PRI "}
 	for _, m := range methods {
 		if len(payload) >= len(m) && string(payload[:len(m)]) == m {
 			return true
@@ -1539,6 +1582,7 @@ func (d *Dissector) buildH2APIEvent(
 	grpcService, grpcMethod string,
 	grpcStatus int32,
 	grpcMsg string,
+	latencyMs uint32,
 ) *pb.APIEvent {
 	return &pb.APIEvent{
 		Source: &pb.Workload{
@@ -1565,6 +1609,7 @@ func (d *Dissector) buildH2APIEvent(
 			GrpcStatusCode:    grpcStatus,
 			GrpcStatusMessage: grpcMsg,
 		},
-		Protocol: proto,
+		Protocol:  proto,
+		LatencyMs: latencyMs,
 	}
 }

@@ -81,6 +81,11 @@ type asmConn struct {
 	// but read lock-free by flushAll so idle connections cost one atomic load
 	// per tick instead of two mutex acquisitions.
 	hasPending atomic.Bool
+
+	// Last BPF ktime_get_ns written into reqWriter / respWriter, used to
+	// compute per-stream LatencyMs accurately despite the 50ms reorder window.
+	lastReqTS  atomic.Int64
+	lastRespTS atomic.Int64
 }
 
 // asmChunk is a chunk waiting to be sorted and flushed.
@@ -331,8 +336,10 @@ func (asm *TlsStreamAssembler) flushConn(conn *asmConn) {
 	for _, c := range toFlush {
 		var w *io.PipeWriter
 		if c.isRequest {
+			conn.lastReqTS.Store(int64(c.timestamp))
 			w = conn.reqWriter
 		} else {
+			conn.lastRespTS.Store(int64(c.timestamp))
 			w = conn.respWriter
 		}
 
@@ -454,6 +461,7 @@ func (asm *TlsStreamAssembler) processFrame(conn *asmConn, frame http2.Frame, is
 		}
 		conn.mu.Unlock()
 		if ok {
+			s.respEndNS = conn.lastRespTS.Load()
 			asm.emitEvent(s, conn)
 		}
 	case *http2.SettingsFrame:
@@ -470,6 +478,8 @@ func (asm *TlsStreamAssembler) processFrame(conn *asmConn, frame http2.Frame, is
 // h2AsmStream tracks a single HTTP/2 stream within an assembled connection.
 type h2AsmStream struct {
 	ts               time.Time
+	reqStartNS       int64 // BPF ktime_get_ns when request HEADERS arrived
+	respEndNS        int64 // BPF ktime_get_ns when response stream ended
 	srcIP, dstIP     string
 	srcPort, dstPort uint16
 	cgroupID         uint64
@@ -534,6 +544,7 @@ func (asm *TlsStreamAssembler) processHeaders(conn *asmConn, f *http2.MetaHeader
 	}
 
 	if isReqFrame {
+		s.reqStartNS = conn.lastReqTS.Load()
 		for _, hf := range f.Fields {
 			switch hf.Name {
 			case ":method":
@@ -571,6 +582,7 @@ func (asm *TlsStreamAssembler) processHeaders(conn *asmConn, f *http2.MetaHeader
 			}
 		}
 		if f.StreamEnded() {
+			s.respEndNS = conn.lastRespTS.Load()
 			toEmit = s
 			delete(conn.streams, sid)
 		}
@@ -609,6 +621,7 @@ func (asm *TlsStreamAssembler) processData(conn *asmConn, f *http2.DataFrame, is
 			s.respBodyBuf.Write(data)
 		}
 		if f.StreamEnded() {
+			s.respEndNS = conn.lastRespTS.Load()
 			toEmit = s
 			delete(conn.streams, f.StreamID)
 		}
@@ -707,13 +720,19 @@ func (asm *TlsStreamAssembler) emitEvent(s *h2AsmStream, conn *asmConn) {
 		}
 	}
 
+	var latencyMs uint32
+	if s.reqStartNS > 0 && s.respEndNS >= s.reqStartNS {
+		latencyMs = uint32((s.respEndNS - s.reqStartNS) / int64(time.Millisecond))
+	}
+
 	evt := d.buildH2APIEvent(s.ts, s.srcIP, s.dstIP, dstLabel, s.srcPort, s.dstPort,
 		s.cgroupID, true, /* isSSL */
 		s.reqMethod, s.reqPath, s.contentType,
 		reqHdrs, respHdrs,
 		reqBodyStr, respBodyStr,
 		statusCode, proto,
-		s.grpcService, s.grpcMethod, s.grpcStatus, grpcMsg)
+		s.grpcService, s.grpcMethod, s.grpcStatus, grpcMsg,
+		latencyMs)
 
 	if d.handler != nil {
 		asm.log.Debugf("[TLS-ASM] EMIT proto=%s method=%s path=%s status=%s src=%s:%d dst=%s:%d",

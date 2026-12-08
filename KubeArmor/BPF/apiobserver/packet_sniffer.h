@@ -254,8 +254,8 @@ static __always_inline int ka_filter_packets(struct __sk_buff *skb, __u8 directi
         }
     }
 
-    /* Cgroup targeting check. */
-    if (!ka_should_target_cgroup(cgroup_id)) return 1;
+    /* Cgroup targeting & namespace filter check. */
+    if (!ka_should_target_cgroup(cgroup_id) || is_ns_filtered_cgroup(cgroup_id)) return 1;
 
     /* Port exclusion check (BPF-level, loaded from port_exclusion_map). */
     if (ka_is_port_excluded(skb)) return 1;

@@ -198,7 +198,7 @@ func readCmdLineParams() {
 
 	coverageTestB := flag.Bool(ConfigCoverageTest, false, "enabling CoverageTest")
 
-	untrackedNs := flag.String(ConfigUntrackedNs, "kube-system,kubearmor,agents", "Namespaces which are not being tracked, default untracked:[kube-system, kubearmor, agents]")
+	untrackedNs := flag.String(ConfigUntrackedNs, "kube-system,kubearmor", "Namespaces which are not being tracked, default untracked:[kube-system, kubearmor]")
 
 	apiBlockedAuthorities := flag.String(ConfigApiBlockedAuthorities, "", "API Observer: comma-separated :authority prefixes to block (e.g. frontend,test-server.default.svc)")
 	apiExcludedPorts := flag.String(ConfigApiExcludedPorts, "", "API Observer: comma-separated ports to exclude (e.g. 6443,2379,10250)")

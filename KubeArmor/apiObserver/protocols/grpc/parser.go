@@ -205,7 +205,7 @@ func renderUnknownBytes(raw []byte, indent string, depth int, budget *int) strin
 			}
 
 			var nested string
-			if depth < maxProtoNestingDepth {
+			if depth < maxProtoNestingDepth && !looksLikeASCIIText(b) {
 				nested = renderProtoUnknown(b, indent+"  ", depth+1, budget)
 			}
 			if nested != "" {
@@ -240,6 +240,44 @@ func renderUnknownBytes(raw []byte, indent string, depth int, budget *int) strin
 	}
 
 	return sb.String()
+}
+
+// looksLikeASCIIText reports whether b consists entirely of printable ASCII bytes
+// that would only parse as a nested protobuf message by interpreting text bytes
+// as fixed32/fixed64 fields (for example "e5b-1" where 'e' = 0x65 = field 12,
+// wire type 5, followed by 4 ASCII bytes).
+func looksLikeASCIIText(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	rest := b
+	for len(rest) > 0 {
+		_, typ, n := protowire.ConsumeTag(rest)
+		if n < 0 {
+			return false
+		}
+		rest = rest[n:]
+		switch typ {
+		case protowire.Fixed32Type:
+			if len(rest) < 4 {
+				return false
+			}
+			rest = rest[4:]
+		case protowire.Fixed64Type:
+			if len(rest) < 8 {
+				return false
+			}
+			rest = rest[8:]
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // DecodePBToText converts raw protobuf bytes to a human-readable text format

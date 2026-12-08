@@ -140,7 +140,7 @@ func isNonRoutable(ip string) bool {
 // ShouldTraceConnection returns true when the connection endpoints pass
 // namespace/pod exclusion filters.
 // Skips traffic where EITHER endpoint is in an untracked namespace
-// (configured via ConfigUntrackedNs, default: kube-system, kubearmor, agents).
+// (configured via ConfigUntrackedNs, default: kube-system, kubearmor).
 // This prevents KubeArmor from observing its own control-plane traffic.
 // NOTE: currently we are not resolving IPs to namespace
 func (f *Filterer) ShouldTraceConnection(srcName, dstName, srcNS, dstNS string) bool {

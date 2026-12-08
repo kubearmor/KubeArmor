@@ -110,17 +110,20 @@ static __attribute__((always_inline)) int is_loopback(__u32 ip) {
 #define NS_FILTER_ALLOWLIST 1
 #define NS_FILTER_BLOCKLIST 2
 
-static __attribute__((always_inline)) int is_ns_filtered(void) {
+static __attribute__((always_inline)) int is_ns_filtered_cgroup(__u64 cgroup_id) {
   __u32 zero = 0;
   __u8 *mode = bpf_map_lookup_elem(&ns_filter_config, &zero);
   if (!mode || *mode == NS_FILTER_DISABLED)
     return 0;
 
-  __u64 cgroup_id = bpf_get_current_cgroup_id();
   __u8 *found = bpf_map_lookup_elem(&ns_cgroup_map, &cgroup_id);
 
   if (*mode == NS_FILTER_ALLOWLIST)
     return found == NULL ? 1 : 0;
 
   return found != NULL ? 1 : 0;
+}
+
+static __attribute__((always_inline)) int is_ns_filtered(void) {
+  return is_ns_filtered_cgroup(bpf_get_current_cgroup_id());
 }
