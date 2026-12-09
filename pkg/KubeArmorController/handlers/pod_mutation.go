@@ -63,28 +63,25 @@ func (a *PodAnnotator) Handle(ctx context.Context, req admission.Request) admiss
 		if err != nil {
 			a.Logger.Error(err, "failed to get pod info")
 		}
-		nodename := binding.Target.Name
-		annotate := false
-		// == Apparmor annotations == //
-		a.Cluster.ClusterLock.RLock()
-		// homogenousApparmor := a.Cluster.HomogenousApparmor
-		if _, exist := a.Cluster.Nodes[nodename]; exist {
-			if a.Cluster.Nodes[nodename].KubeArmorActive {
-				annotate = true
+		if err == nil && !isKataPod(pod) {
+			nodename := binding.Target.Name
+			annotate := false
+			a.Cluster.ClusterLock.RLock()
+			if _, exist := a.Cluster.Nodes[nodename]; exist {
+				if a.Cluster.Nodes[nodename].KubeArmorActive {
+					annotate = true
+				}
+			}
+			a.Cluster.ClusterLock.RUnlock()
+			if annotate {
+				common.AppArmorAnnotator(pod, binding, true)
 			}
 		}
-		a.Cluster.ClusterLock.RUnlock()
-		if annotate {
-			common.AppArmorAnnotator(pod, binding, true)
-		}
-		// == //
-		// send the mutation response
 		marshaledPod, err := json.Marshal(binding)
 		if err != nil {
 			return admission.Errored(http.StatusInternalServerError, err)
 		}
 		return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
-
 	}
 	// If it is pod CreateEvent
 	pod := &corev1.Pod{}
@@ -102,21 +99,20 @@ func (a *PodAnnotator) Handle(ctx context.Context, req admission.Request) admiss
 		if pod.Namespace == "" {
 			pod.Namespace = req.Namespace
 		}
-		// == common annotations == //
 		common.AddCommonAnnotations(&pod.ObjectMeta)
-		nodename := pod.Spec.NodeName
-		annotate := false
-		// == Apparmor annotations == //
-		a.Cluster.ClusterLock.RLock()
-		// homogenousApparmor := a.Cluster.HomogenousApparmor
-		if _, exist := a.Cluster.Nodes[nodename]; exist {
-			if a.Cluster.Nodes[nodename].KubeArmorActive {
-				annotate = true
+		if !isKataPod(pod) {
+			nodename := pod.Spec.NodeName
+			annotate := false
+			a.Cluster.ClusterLock.RLock()
+			if _, exist := a.Cluster.Nodes[nodename]; exist {
+				if a.Cluster.Nodes[nodename].KubeArmorActive {
+					annotate = true
+				}
 			}
-		}
-		a.Cluster.ClusterLock.RUnlock()
-		if annotate {
-			common.AppArmorAnnotator(pod, nil, false)
+			a.Cluster.ClusterLock.RUnlock()
+			if annotate {
+				common.AppArmorAnnotator(pod, nil, false)
+			}
 		}
 		mutated = true
 	}
@@ -149,6 +145,24 @@ func (a *PodAnnotator) Handle(ctx context.Context, req admission.Request) admiss
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
 }
 
+func isKataRuntime(pod *corev1.Pod) bool {
+	if pod == nil || pod.Spec.RuntimeClassName == nil {
+		return false
+	}
+	rc := strings.ToLower(*pod.Spec.RuntimeClassName)
+	return strings.Contains(rc, "kata") || strings.Contains(rc, "coco")
+}
+
+func isKataPod(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if pod.Labels[kataSidecarLabel] == "true" {
+		return true
+	}
+	return isKataRuntime(pod)
+}
+
 func (a *PodAnnotator) shouldInjectKata(ctx context.Context, pod *corev1.Pod, ns string) bool {
 	if _, isKA := pod.Labels["kubearmor-app"]; isKA {
 		return false
@@ -163,11 +177,7 @@ func (a *PodAnnotator) shouldInjectKata(ctx context.Context, pod *corev1.Pod, ns
 			return false
 		}
 	}
-	if pod.Spec.RuntimeClassName == nil {
-		return false
-	}
-	rc := strings.ToLower(*pod.Spec.RuntimeClassName)
-	if !strings.Contains(rc, "kata") && !strings.Contains(rc, "coco") {
+	if !isKataRuntime(pod) {
 		return false
 	}
 
