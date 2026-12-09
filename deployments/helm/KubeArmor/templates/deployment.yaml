@@ -94,6 +94,11 @@ spec:
       containers:
       - args:
         - --annotateExisting=false
+        {{- if .Values.kata.enabled }}
+        - {{ printf "--kata-init-image=%s" (.Values.kata.initImage | default (printf "%s:%s" .Values.kubearmorInit.image.repository .Values.kubearmorInit.image.tag)) | quote }}
+        - {{ printf "--kata-kubearmor-image=%s" (.Values.kata.kubearmorImage | default (printf "%s:%s" .Values.kubearmor.image.repository .Values.kubearmor.image.tag)) | quote }}
+        - {{ printf "--kata-hook-file-path=%s" .Values.kata.hookFilePath | quote }}
+        {{- end }}
         command:
         - /manager
         image: {{printf "%s:%s" .Values.kubearmorController.image.repository .Values.kubearmorController.image.tag}}

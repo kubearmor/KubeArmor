@@ -1,18 +1,18 @@
 # KubeArmor for Kata Containers & Confidential Containers
 
-KubeArmor protects Kata Containers and Confidential Containers (CoCo) workloads by running as a sidecar inside each Kata microVM alongside a lightweight guest OCI hook binary (`pkg/KubeArmorOperator/hook`).
+KubeArmor protects Kata Containers and Confidential Containers (CoCo) workloads by running as a sidecar inside each Kata microVM alongside a lightweight guest OCI hook binary.
 
 ---
 
 ## 1. Overview & Architecture
 
-In standard Kubernetes nodes, KubeArmor runs as a host DaemonSet and observes container syscalls through the shared host Linux kernel. In **Kata Containers**, each Pod runs inside its own hardware-isolated microVM with a **dedicated guest Linux kernel**—syscalls executed by workload containers never traverse the host kernel, and UNIX domain sockets on the host cannot directly bridge across the microVM boundary.
+On standard Kubernetes nodes, KubeArmor runs as a host DaemonSet and observes container syscalls through the shared host Linux kernel. In **Kata Containers**, each Pod runs inside a hardware-isolated microVM with its own **guest Linux kernel**—syscalls executed by workload containers never reach the host kernel, and host UNIX sockets cannot cross the microVM boundary.
 
-To enforce policies inside the guest kernel, KubeArmor uses a **sidecar + guest OCI hook** model:
+To enforce policies inside the guest kernel, KubeArmor uses a **sidecar + guest OCI hook** architecture:
 
-1. **Guest OCI Hooks (`prestart` and `poststop`):** `kata-agent` invokes the KubeArmor OCI hook binary inside the microVM whenever a container starts (`prestart`) or stops (`poststop`). When `--kata` is passed or `/var/run/kata-containers/shared/containers` is present (and `--runtime-socket` is unset), the hook switches to Kata rootfs-injection mode (in standard host setups, it streams events over `/var/run/kubearmor/ka.sock`).
-2. **Metadata & Rootfs Bridge (`/opt/kubearmor_hook_output.json`):** The hook skips pause sandboxes and KubeArmor itself (identified by container name `kubearmor` or `Args[0] == "/KubeArmor/kubearmor"`), maintains an active container map in `/tmp/output.json`, and atomically writes `map[string]types.Container` (containing `ContainerID`, `ContainerName`, `EndPointName`, `NamespaceName`, `PidNS`, `MntNS`, and `AppArmorProfile`) into KubeArmor's container rootfs at `/opt/kubearmor_hook_output.json`.
-3. **In-Guest Enforcement:** The `kubearmor` sidecar runs with `-useOCIHooks=true`, `-useKataHooks=true`, and `-hookFilePath=/opt/kubearmor_hook_output.json`, watches `/opt/kubearmor_hook_output.json` via `fsnotify`, maps container namespace IDs (`PidNS`/`MntNS`) into its eBPF maps, and enforces `KubeArmorPolicy` rules directly inside the guest kernel.
+1. **Automatic Sidecar Injection:** `kubearmor-controller`'s `/mutate-pods` webhook injects `kubearmor-init`, the `kubearmor` sidecar, `hostPID: true`, the `kubearmor.io/kata-sidecar: "true"` label, and the required BPF/kernel mounts into matching Kata/CoCo Pods.
+2. **Guest OCI Hooks (`prestart` and `poststop`):** `kata-agent` invokes the KubeArmor OCI hook inside the microVM whenever a container starts or stops. In Kata mode, the hook tracks active workload containers (skipping pause sandboxes and the `kubearmor` sidecar) and atomically writes their metadata (`ContainerID`, `ContainerName`, `EndPointName`, `NamespaceName`, `PidNS`, `MntNS`) into the `kubearmor` sidecar's rootfs at `/opt/kubearmor_hook_output.json`.
+3. **In-Guest Enforcement:** The `kubearmor` sidecar watches `/opt/kubearmor_hook_output.json`, updates its eBPF maps with each container's `PidNS`/`MntNS`, and enforces `KubeArmorPolicy` rules directly inside the guest kernel.
 
 ```text
 +------------------------------------------------------------------------------+
@@ -50,28 +50,26 @@ To enforce policies inside the guest kernel, KubeArmor uses a **sidecar + guest 
 
 ## 2. Supported Enforcers
 
-* **BPF-LSM (`bpf`)** is the supported enforcer for Kata Containers and Confidential Containers. It requires a Kata guest kernel built with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`, with `bpf` enabled in the kernel LSM list.
-* **SELinux** (not supported for container-level policies / disabled in Kubernetes mode) and **AppArmor** (not enabled or attached by stock Kata guest kernels and `kata-agent`) are not supported.
-* If the guest kernel lacks BPF-LSM, KubeArmor falls back to **eBPF Monitor** (observability/telemetry only, without blocking enforcement).
+* **BPF-LSM (`bpf`)** is the supported enforcer for Kata Containers and Confidential Containers. It requires a Kata guest kernel compiled with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`, with `bpf` active in the LSM chain.
+* **AppArmor** and **SELinux** are not supported inside Kata guest kernels.
+* If the guest kernel lacks BPF-LSM, KubeArmor falls back to **eBPF Monitor** (visibility/telemetry only, without blocking enforcement).
 
 ---
 
-## 3. Build Steps (Prerequisites)
+## 3. Prerequisites: Prepare the Kata Guest Kernel & OCI Hook
 
 ### Step 1: Build the Guest OCI Hook Binary
 
-The hook source lives under `pkg/KubeArmorOperator/hook/` (using the module at `pkg/KubeArmorOperator/go.mod`). Build a **static Linux binary** so it runs inside minimal Kata guest rootfs/`initrd` images without `glibc` mismatches:
+Build a static Linux binary from `pkg/KubeArmorOperator/` so it runs inside minimal Kata guest rootfs/`initrd` images without glibc dependencies:
 
 ```bash
 cd pkg/KubeArmorOperator
 CGO_ENABLED=0 GOOS=linux go build -o hook/hook ./hook
 ```
 
-*(You can also run `make hook` in `pkg/KubeArmorOperator/` for a default native build via `pkg/KubeArmorOperator/Makefile`.)*
+### Step 2: Configure a BPF-LSM Kata Guest Kernel
 
-### Step 2: Build / Configure a BPF-LSM Kata Guest Kernel
-
-Ensure the Kata guest kernel is compiled with the following options enabled:
+Ensure the Kata guest kernel has the following options enabled:
 
 ```kconfig
 CONFIG_BPF=y
@@ -80,15 +78,16 @@ CONFIG_BPF_LSM=y
 CONFIG_DEBUG_INFO_BTF=y
 ```
 
-Activate `bpf` in the kernel LSM chain either at compile time or at boot time:
-* **Built-in kernel config:** `CONFIG_LSM="lockdown,yama,integrity,bpf"`
-* **Boot parameter (`kernel_params`):** `lsm=lockdown,yama,integrity,bpf`
+Enable `bpf` in the kernel LSM list via either:
+* Kernel config: `CONFIG_LSM="lockdown,yama,integrity,bpf"`
+* Boot parameter (`kernel_params`): `lsm=lockdown,yama,integrity,bpf`
 
-### Step 3: Bundle the OCI Hook into the Kata Guest `initrd` / Image
+### Step 3: Bundle the OCI Hook into the Kata Guest Image or `initrd`
 
-Place the compiled `hook` binary under **both** `prestart/` and `poststop/` inside your configured `guest_hook_path` (the same binary handles container creation and removal based on OCI state):
+Install the compiled `hook` binary under **both** `prestart/` and `poststop/` inside your configured `guest_hook_path` (the same binary handles both lifecycle events based on OCI state):
 
-* **If using a rootfs disk image (`kata-containers.img`):**
+* **Rootfs disk image (`kata-containers.img`):**
+
   ```bash
   sudo kpartx -av /opt/kata/share/kata-containers/kata-containers.img
   sudo mount /dev/mapper/loop0p1 /mnt
@@ -100,7 +99,8 @@ Place the compiled `hook` binary under **both** `prestart/` and `poststop/` insi
   sudo kpartx -dv /opt/kata/share/kata-containers/kata-containers.img
   ```
 
-* **If using a compressed `initrd` (`kata-containers-initrd.img`):**
+* **Compressed `initrd` (`kata-containers-initrd.img`):**
+
   ```bash
   mkdir -p /tmp/kata-initrd && cd /tmp/kata-initrd
   gzip -dc /opt/kata/share/kata-containers/kata-containers-initrd.img | cpio -idmv
@@ -111,7 +111,7 @@ Place the compiled `hook` binary under **both** `prestart/` and `poststop/` insi
   find . | cpio -o -H newc | gzip -9 > /opt/kata/share/kata-containers/kata-containers-initrd-kubearmor.img
   ```
 
-Next, configure Kata (for example, `/opt/kata/share/defaults/kata-containers/configuration-qemu.toml`) to use the BPF-LSM kernel, updated `initrd`/`image`, `guest_hook_path`, and `lsm` kernel parameter:
+Update your Kata runtime configuration (for example, `/opt/kata/share/defaults/kata-containers/configuration-qemu.toml`) to reference the BPF-LSM kernel, updated guest image/`initrd`, `guest_hook_path`, and `lsm` boot parameter:
 
 ```toml
 [hypervisor.qemu]
@@ -121,63 +121,63 @@ guest_hook_path = "/usr/share/oci/hooks"
 kernel_params = "lsm=lockdown,yama,integrity,bpf"
 ```
 
-Restart the container runtime / node service so the updated Kata configuration takes effect (e.g., `sudo systemctl restart k3s.service` or `containerd`).
-
-### Step 4: Build KubeArmor Image from Source (Optional / Pre-release)
-
-> **Note:** Official `stable` images will include Kata support after the next release. Until then, use `latest` (post-merge) or build locally from the repository root and override the image tag at deploy time.
-
-```bash
-docker build --target kubearmor -t docker.io/kubearmor/kubearmor:kata-test -f Dockerfile .
-```
-
-If using k3s, import the locally built image into k3s containerd (`docker save docker.io/kubearmor/kubearmor:kata-test | sudo k3s ctr images import -`).
+Restart your container runtime so the updated Kata configuration takes effect (for example, `sudo systemctl restart containerd` or `sudo systemctl restart k3s`).
 
 ---
 
 ## 4. Deployment
 
-> **Prerequisite:** Make sure KubeArmor CRDs (`KubeArmorPolicy`, `KubeArmorClusterPolicy`, `KubeArmorHostPolicy`, `KubeArmorNetworkPolicy` under `deployments/CRD/`) are already installed in your cluster.
+### Option A: Helm Chart with Automatic Sidecar Injection (Recommended)
 
-### Option A: Helm Chart (Recommended) — `deployments/helm/KubeArmorKata`
+The `kubearmor` Helm chart installs the CRDs, `kubearmor-controller`, `kubearmor-relay`, and Kata workload RBAC automatically.
 
-Install the shared RBAC (`ClusterRole` and `ClusterRoleBinding`) and `ServiceAccount` prerequisites, then enable automatic sidecar injection on your workload Namespace or Pod with `kubearmor.io/kata-inject: "true"`:
+* **Mixed cluster** (`runc` + Kata/CoCo nodes):
+
+  ```bash
+  helm upgrade --install kubearmor ./deployments/helm/KubeArmor \
+    --namespace kubearmor --create-namespace \
+    --set kata.enabled=true
+  ```
+
+* **Pure Kata/CoCo cluster** (no host DaemonSet):
+
+  ```bash
+  helm upgrade --install kubearmor ./deployments/helm/KubeArmor \
+    --namespace kubearmor --create-namespace \
+    --set kubearmor.enabled=false \
+    --set kata.enabled=true
+  ```
+
+Enable injection by labeling either the target Namespace or individual Kata/CoCo Pods with `kubearmor.io/kata-inject: "true"` (a Pod-level label overrides the Namespace label):
 
 ```bash
-helm install kubearmor-kata ./deployments/helm/KubeArmorKata \
-  --namespace kubearmor --create-namespace
+kubectl label namespace default kubearmor.io/kata-inject=true
 ```
 
-See [deployments/helm/KubeArmorKata/README.md](../../../deployments/helm/KubeArmorKata/README.md) for the standalone sample `nginx` Kata `Deployment` manifest to test automatic injection.
+Any newly created Pod with a `runtimeClassName` containing `kata` or `coco` (case-insensitive) automatically receives the `kubearmor-init` and `kubearmor` sidecar containers. Configure `kata.serviceAccounts` if your workloads use a `ServiceAccount` other than `default/default`. See [deployments/helm/KubeArmor/README.md](../../../deployments/helm/KubeArmor/README.md) for all chart values.
 
-#### Key `values.yaml` Options
+### Option B: Manual Sidecar Manifest
 
-| Key | Default | Description |
-| :--- | :--- | :--- |
-| `serviceAccount.create` | `true` | Create the `ServiceAccount` used by Kata Pods. |
-| `serviceAccount.name` | `""` | Override the `ServiceAccount` name (defaults to release fullname). |
-| `rbac.create` | `true` | Create the `ClusterRole` and `ClusterRoleBinding` for the sidecar. |
-
-### Option B: Raw Sample Manifest — `pkg/KubeArmorOperator/hook/sample/kubearmor-kata.yaml`
-
-Update `runtimeClassName`, `nodeSelector`, and the `init` / `kubearmor` container images in [kubearmor-kata.yaml](sample/kubearmor-kata.yaml) for your cluster, then apply from the repository root:
+If you are not using automatic webhook injection, ensure KubeArmor CRDs (`deployments/CRD/`) are installed in your cluster, update `runtimeClassName`, `nodeSelector`, and images in [kubearmor-kata.yaml](sample/kubearmor-kata.yaml), and apply it:
 
 ```bash
 kubectl apply -f pkg/KubeArmorOperator/hook/sample/kubearmor-kata.yaml
 ```
 
-When adapting the `kubearmor` sidecar into your own Kata Pods, keep the following required fields:
-* **Sidecar container name `kubearmor`:** The guest OCI hook identifies KubeArmor by `name: kubearmor` (or `Args[0] == "/KubeArmor/kubearmor"`).
-* **`hostPID: true`:** Required on the Pod spec so KubeArmor can observe sibling containers inside the microVM.
-* **`init` container & volumes:** Include the `init` container sharing the `bpf` `emptyDir` (`/opt/kubearmor/BPF`) along with `/lib/modules`, `/sys/fs/bpf`, `/sys/kernel/debug`, and `/usr/src` mounts.
-* **Sidecar flags & env:** Keep `-useOCIHooks=true`, `-useKataHooks=true`, `-hookFilePath=/opt/kubearmor_hook_output.json`, and `KUBEARMOR_NODENAME` (from `spec.nodeName`).
-* **Discovery label:** Keep `kubearmor.io/kata-sidecar: "true"` on the Pod template metadata for `kubearmor-relay`.
+When adding the sidecar manually to your own Kata Pods, keep these required fields:
+* **Container name `kubearmor`:** Used by the guest OCI hook to locate the KubeArmor container rootfs.
+* **`hostPID: true`:** Allows KubeArmor to inspect sibling containers inside the microVM.
+* **Init container & volumes:** Include the init container sharing the `/opt/kubearmor/BPF` `emptyDir` along with `/lib/modules`, `/sys/fs/bpf`, `/sys/kernel/debug`, and `/usr/src` mounts.
+* **Sidecar flags & env:** `-useOCIHooks=true`, `-useKataHooks=true`, `-hookFilePath=/opt/kubearmor_hook_output.json`, and `KUBEARMOR_NODENAME` (from `spec.nodeName`).
+* **Discovery label:** `kubearmor.io/kata-sidecar: "true"` on Pod metadata for `kubearmor-relay`.
 
 ---
 
-## 5. End-to-End Sample Test
+## 5. End-to-End Verification
 
-1. **Wait for the Pod to become `2/2 Running` and inspect KubeArmor logs:**
+The steps below use the sample `kubearmor-kata` Deployment in the `kubearmor` namespace (adapt the namespace, label selector, and deployment name if testing your own auto-injected Kata Pod).
+
+1. **Wait for the Pod to reach `2/2 Running` and inspect KubeArmor logs:**
 
    ```bash
    kubectl rollout status deployment/kubearmor-kata -n kubearmor --timeout=120s
@@ -187,7 +187,7 @@ When adapting the `kubearmor` sidecar into your own Kata Pods, keep the followin
 
    Confirm the logs show BPF-LSM initialization (`Initialized BPF-LSM Enforcer`) and container detection (`Detected a container (added/.../pidns=.../mntns=...)`).
 
-2. **Apply a `KubeArmorPolicy` blocking `/usr/bin/sleep` on the `kubearmor-kata` Pod:**
+2. **Apply a `KubeArmorPolicy` blocking `/usr/bin/sleep`:**
 
    ```bash
    kubectl apply -f - <<'EOF'
@@ -208,13 +208,13 @@ When adapting the `kubearmor` sidecar into your own Kata Pods, keep the followin
    EOF
    ```
 
-3. **Verify enforcement inside the `nginx` container:**
+3. **Verify enforcement inside the workload container:**
 
    ```bash
    kubectl exec -n kubearmor deploy/kubearmor-kata -c nginx -- /usr/bin/sleep 1
    ```
 
-   Expected result: command fails with **Permission denied** and **exit code `13`**.
+   Expected result: execution is blocked with **Permission denied** (**exit code `13`**).
 
 4. **Verify enforcement persists across a container restart:**
 
@@ -224,7 +224,7 @@ When adapting the `kubearmor` sidecar into your own Kata Pods, keep the followin
    kubectl exec -n kubearmor deploy/kubearmor-kata -c nginx -- /usr/bin/sleep 1
    ```
 
-   The poststop + prestart hooks update `/opt/kubearmor_hook_output.json` with the restarted container's new `PidNS`/`MntNS`, and `/usr/bin/sleep 1` still fails with **exit code `13`**.
+   The poststop and prestart hooks update `/opt/kubearmor_hook_output.json` with the restarted container's new `PidNS`/`MntNS`, and `/usr/bin/sleep 1` remains blocked.
 
 5. **Delete the policy and confirm execution succeeds again:**
 
@@ -239,13 +239,13 @@ When adapting the `kubearmor` sidecar into your own Kata Pods, keep the followin
 
 ## 6. Log & Alert Aggregation
 
-Each KubeArmor sidecar serves its gRPC `LogService` (`WatchAlerts`, `WatchLogs`, `WatchMessages`) on port `32767`. Kata sidecar Pod templates carry the dedicated label:
+Each KubeArmor sidecar serves its gRPC `LogService` (`WatchAlerts`, `WatchLogs`, `WatchMessages`) on port `32767`. Pods running a KubeArmor sidecar carry the label:
 
 ```yaml
 kubearmor.io/kata-sidecar: "true"
 ```
 
-`kubearmor-relay` discovers Pods labeled with `kubearmor.io/kata-sidecar: "true"` alongside standard DaemonSet Pods (`kubearmor-app=kubearmor`), aggregating alerts and telemetry from all Kata sidecars into the central `kubearmor` Relay Service. Using a dedicated `kubearmor.io/kata-sidecar` label avoids triggering `kubearmor-app` exemptions in `KubeArmorController` (which would otherwise force `kubearmor-policy: audited` on the workload Pod).
+`kubearmor-relay` discovers Pods with `kubearmor.io/kata-sidecar: "true"` alongside standard DaemonSet Pods (`kubearmor-app=kubearmor`) and aggregates alerts and telemetry into the central `kubearmor` Relay Service. Using a dedicated `kubearmor.io/kata-sidecar` label avoids triggering `kubearmor-app` exemptions in `kubearmor-controller`.
 
 ---
 
@@ -253,10 +253,22 @@ kubearmor.io/kata-sidecar: "true"
 
 The same sidecar + guest OCI hook + BPF-LSM architecture works inside Confidential Containers (CoCo) confidential VMs (CVMs) when the BPF-LSM kernel, static `hook` binary, and `lsm=...,bpf` kernel parameter are included in the measured guest image/`initrd`.
 
-### Current Caveats & Roadmap
+* **CoCo `kata-agent` policy (`genpolicy`):** Hardened CoCo deployments enforce a Rego policy inside `kata-agent` that restricts allowed containers, args, mounts, and privileged execution. Update the Pod's `kata-agent` policy to permit the `kubearmor-init` and `kubearmor` sidecar containers and their required BPF/kernel mounts.
+* **Policy Delivery:** Policies are currently watched from the Kubernetes API server (`-k8s=true`) or loaded from local YAML files (`-k8s=false -restorePath=<dir>`).
+* **Planned:** Attested policy delivery for confidential Pods via `cc_init_data` / Trustee KBS without requiring direct Kubernetes API access from inside the CVM.
 
-* **CoCo `kata-agent` policy (`genpolicy`):** Hardened CoCo deployments enforce a Rego policy inside `kata-agent` that restricts allowed containers, args, mounts, and privileged execution. You must update the Pod's `kata-agent` policy to permit the `init` and `kubearmor` sidecar containers and their required BPF/kernel mounts.
-* **Policy Delivery:** Policies are currently watched from the Kubernetes API server (`-k8s=true`) or restored from local YAML files (`-k8s=false -restorePath=<dir>`).
-* **Automatic Sidecar Injection (Implemented):** `kubearmor-controller`'s `/mutate-pods` mutating webhook automatically injects `kubearmor-init`, the `kubearmor` sidecar, `hostPID: true`, `kubearmor.io/kata-sidecar: "true"`, and the required BPF/kernel mounts when a Pod has a `kata` or `coco` `runtimeClassName` and `kubearmor.io/kata-inject: "true"` is set on the Pod or its Namespace (configurable via `--kata-init-image`, `--kata-kubearmor-image`, and `--kata-hook-file-path`).
-* **Planned Improvements:**
-  * Attested policy delivery for confidential pods via `cc_init_data` / Trustee KBS without relying on direct K8s API access from inside the CVM.
+---
+
+## 8. Building KubeArmor Locally (Optional)
+
+To build a custom KubeArmor image from source for development or testing:
+
+```bash
+docker build --target kubearmor -t docker.io/kubearmor/kubearmor:dev -f Dockerfile .
+```
+
+Override the sidecar image during Helm installation with `--set kata.kubearmorImage=docker.io/kubearmor/kubearmor:dev`. On k3s, import the local image directly into containerd:
+
+```bash
+docker save docker.io/kubearmor/kubearmor:dev | sudo k3s ctr images import -
+```

@@ -126,6 +126,7 @@ kubearmorConfigMap:
 
 #volume mounts and volumes
 kubearmor:
+  enabled: true
   # https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
   tolerations: ""
   image:
@@ -753,3 +754,12 @@ kubearmor:
     requests:
       cpu: 10m
       memory: 64Mi
+
+kata:
+  enabled: false
+  initImage: ""
+  kubearmorImage: ""
+  hookFilePath: "/opt/kubearmor_hook_output.json"
+  serviceAccounts:
+  - name: default
+    namespace: default

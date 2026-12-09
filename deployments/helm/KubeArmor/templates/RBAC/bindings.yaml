@@ -50,4 +50,21 @@ subjects:
 - kind: ServiceAccount
   name: {{ .Values.kubearmorController.name }}
   namespace: {{ .Release.Namespace }}
+{{- if and .Values.kata.enabled .Values.kata.serviceAccounts }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubearmor-kata-sidecar-clusterrolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubearmor-clusterrole
+subjects:
+{{- range .Values.kata.serviceAccounts }}
+- kind: ServiceAccount
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+{{- end }}
+{{- end }}
 

@@ -12,10 +12,39 @@ cd deployments/helm/KubeArmor
 helm upgrade --install kubearmor . -n kubearmor --create-namespace
 ```
 
+### Kata Containers / Confidential Containers (CoCo)
+
+Install KubeArmor with Kata/CoCo sidecar injection enabled:
+
+- **Mixed clusters** (host DaemonSet for `runc` nodes + sidecar injection for Kata/CoCo Pods):
+```bash
+helm upgrade --install kubearmor kubearmor/kubearmor -n kubearmor --create-namespace \
+  --set kata.enabled=true
+```
+
+- **Pure Kata/CoCo clusters** (controller + relay + sidecar injection only, no host DaemonSet):
+```bash
+helm upgrade --install kubearmor kubearmor/kubearmor -n kubearmor --create-namespace \
+  --set kubearmor.enabled=false \
+  --set kata.enabled=true
+```
+
+#### Enabling Sidecar Injection
+
+`kubearmor-controller` automatically injects `kubearmor-init` and the `kubearmor` sidecar into Pods that meet both conditions:
+- `spec.runtimeClassName` contains `kata` or `coco` (case-insensitive).
+- The label `kubearmor.io/kata-inject: "true"` is set on either the Pod or its Namespace (a Pod-level label overrides the Namespace label):
+```bash
+kubectl label namespace default kubearmor.io/kata-inject=true
+```
+
+Set `kata.serviceAccounts` to the `ServiceAccount`(s) used by your Kata/CoCo workload Pods so the injected `kubearmor` sidecar receives `kubearmor-clusterrole` permissions.
+
 ## Values
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | environment.name | string | generic | The target environment to install KubeArmor in. Possible values: generic, GKE, EKS, BottleRocket, k0s, k3s, minikube, microk8s |
+| kubearmor.enabled | bool | true | Deploy the KubeArmor host DaemonSet (set to `false` on pure Kata/CoCo clusters) |
 | kubearmor.image.repository | string | kubearmor/kubearmor | kubearmor image repo |
 | kubearmor.image.tag | string | stable | kubearmor image tag |
 | kubearmor.imagePullPolicy | string | Always | kubearmor imagePullPolicy |
@@ -25,7 +54,7 @@ helm upgrade --install kubearmor . -n kubearmor --create-namespace
 | kubearmor.configMap.defaultCapabilitiesPosture | string | audit | Default capabilities posture for KubeArmor |
 | kubearmor.configMap.visibility | string | audit | Default visibility for KubeArmor |
 | kubearmor.resources | object | { requests: { cpu: 10m, memory: 64Mi } } | kubearmor DaemonSet container resources requests/limits |
-| kubearmorRelay.enable | bool | true | to enable/disable kubearmor-relay |
+| kubearmorRelay.enabled | bool | true | to enable/disable kubearmor-relay |
 | kubearmorRelay.image.repository | string | kubearmor/kubearmor-relay | kubearmor-relay image repo |
 | kubearmorRelay.image.tag | string | latest | kubearmor-relay image tag |
 | kubearmorRelay.imagePullPolicy | string | Always | kubearmor-relay imagePullPolicy |
@@ -42,6 +71,11 @@ helm upgrade --install kubearmor . -n kubearmor --create-namespace
 | kubearmorController.mutation.failurePolicy | string | Ignore | kubearmor-controller failure policy |
 | kubearmorController.imagePullPolicy | string | Always | kubearmor-controller imagePullPolicy |
 | kubearmorController.resources | object | { requests: { cpu: 10m, memory: 64Mi } } | kubearmor-controller container resources requests/limits |
+| kata.enabled | bool | false | Enable Kata/CoCo sidecar injection flags on kubearmor-controller and Kata workload RBAC |
+| kata.initImage | string | "" | Override init container image injected into Kata Pods (defaults to `kubearmorInit.image`) |
+| kata.kubearmorImage | string | "" | Override KubeArmor sidecar image injected into Kata Pods (defaults to `kubearmor.image`) |
+| kata.hookFilePath | string | "/opt/kubearmor_hook_output.json" | OCI hook container info output file path passed to injected Kata sidecars |
+| kata.serviceAccounts | list | [{ name: default, namespace: default }] | List of Kata workload ServiceAccounts (`name` and `namespace`) bound to `kubearmor-clusterrole` |
 
 ## kubearmor-args
 ```
