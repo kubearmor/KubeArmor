@@ -84,9 +84,24 @@ Enable `bpf` in the kernel LSM list via either:
 
 ### Step 3: Bundle the OCI Hook into the Kata Guest Image or `initrd`
 
-Install the compiled `hook` binary under **both** `prestart/` and `poststop/` inside your configured `guest_hook_path` (the same binary handles both lifecycle events based on OCI state):
+Install the compiled `hook` binary under **both** `prestart/` and `poststop/` inside your configured `guest_hook_path` (the same binary handles both lifecycle events based on OCI state). Choose the method matching your Kata version:
 
-* **Rootfs disk image (`kata-containers.img`):**
+* **Kata 4.4.0 and later (Recommended):** Use the **`initrd` method** (`kata-containers-initrd.img`), because Kata 4.4.0+ ships the default guest disk image (`kata-containers.img`) as read-only compressed EROFS instead of ext4, causing `kpartx` + `mount` + `mkdir` to fail.
+* **Kata earlier than 4.4.0:** Either the **`initrd` method** or the **ext4 rootfs disk image (`kata-containers.img`) method** works.
+
+* **Compressed `initrd` (`kata-containers-initrd.img`) — Kata 4.4.0+ and `< 4.4.0`:**
+
+  ```bash
+  mkdir -p /tmp/kata-initrd && cd /tmp/kata-initrd
+  gzip -dc /opt/kata/share/kata-containers/kata-containers-initrd.img | cpio -idmv
+  mkdir -p usr/share/oci/hooks/prestart usr/share/oci/hooks/poststop
+  cp /path/to/KubeArmor/pkg/KubeArmorOperator/hook/hook usr/share/oci/hooks/prestart/hook
+  cp /path/to/KubeArmor/pkg/KubeArmorOperator/hook/hook usr/share/oci/hooks/poststop/hook
+  chmod +x usr/share/oci/hooks/prestart/hook usr/share/oci/hooks/poststop/hook
+  find . | cpio -o -H newc | gzip -9 | sudo tee /opt/kata/share/kata-containers/kata-containers-initrd-kubearmor.img >/dev/null
+  ```
+
+* **Rootfs disk image (`kata-containers.img`) — Kata `< 4.4.0` (ext4) only:**
 
   ```bash
   sudo kpartx -av /opt/kata/share/kata-containers/kata-containers.img
@@ -99,27 +114,21 @@ Install the compiled `hook` binary under **both** `prestart/` and `poststop/` in
   sudo kpartx -dv /opt/kata/share/kata-containers/kata-containers.img
   ```
 
-* **Compressed `initrd` (`kata-containers-initrd.img`):**
+Configure Kata using a `kata-deploy` drop-in file under `runtimes/qemu/config.d/` rather than editing base configs such as `/opt/kata/share/defaults/kata-containers/configuration-qemu.toml` directly so your settings survive `kata-deploy` upgrades. Using the `60-` prefix ensures it overrides `kata-deploy`'s `10-*` through `50-*` drop-in files:
 
-  ```bash
-  mkdir -p /tmp/kata-initrd && cd /tmp/kata-initrd
-  gzip -dc /opt/kata/share/kata-containers/kata-containers-initrd.img | cpio -idmv
-  mkdir -p usr/share/oci/hooks/prestart usr/share/oci/hooks/poststop
-  cp /path/to/KubeArmor/pkg/KubeArmorOperator/hook/hook usr/share/oci/hooks/prestart/hook
-  cp /path/to/KubeArmor/pkg/KubeArmorOperator/hook/hook usr/share/oci/hooks/poststop/hook
-  chmod +x usr/share/oci/hooks/prestart/hook usr/share/oci/hooks/poststop/hook
-  find . | cpio -o -H newc | gzip -9 > /opt/kata/share/kata-containers/kata-containers-initrd-kubearmor.img
-  ```
-
-Update your Kata runtime configuration (for example, `/opt/kata/share/defaults/kata-containers/configuration-qemu.toml`) to reference the BPF-LSM kernel, updated guest image/`initrd`, `guest_hook_path`, and `lsm` boot parameter:
-
-```toml
+```bash
+sudo mkdir -p /opt/kata/share/defaults/kata-containers/runtimes/qemu/config.d
+sudo tee /opt/kata/share/defaults/kata-containers/runtimes/qemu/config.d/60-kubearmor.toml <<'EOF'
 [hypervisor.qemu]
 kernel = "/opt/kata/share/kata-containers/vmlinux-bpflsm"
-initrd = "/opt/kata/share/kata-containers/kata-containers-initrd-kubearmor.img" # or image = "..."
+image = ""
+initrd = "/opt/kata/share/kata-containers/kata-containers-initrd-kubearmor.img"
 guest_hook_path = "/usr/share/oci/hooks"
 kernel_params = "lsm=lockdown,yama,integrity,bpf"
+EOF
 ```
+
+> **Note:** Setting `image = ""` clears the base disk image when booting a custom `initrd`. If you are using an ext4 `kata-containers.img` on Kata `< 4.4.0` instead, set `image = "/opt/kata/share/kata-containers/kata-containers.img"` (or your modified image path) and `initrd = ""`. Adjust `runtimes/qemu/` and `[hypervisor.qemu]` if you use another hypervisor (for example, `clh` or `firecracker`).
 
 Restart your container runtime so the updated Kata configuration takes effect (for example, `sudo systemctl restart containerd` or `sudo systemctl restart k3s`).
 
@@ -203,7 +212,7 @@ The steps below use the sample `kubearmor-kata` Deployment in the `kubearmor` na
          app: kubearmor-kata
      process:
        matchPaths:
-         - path: /usr/bin/sleep
+       - path: /usr/bin/sleep
      action: Block
    EOF
    ```
