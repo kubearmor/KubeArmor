@@ -142,21 +142,18 @@ func (kh *K8sHandler) DoRequest(cmd string, data any, path string) ([]byte, erro
 // == Deployment == //
 // ================ //
 
-// PatchDeploymentWithAppArmorAnnotations Function
-func (kh *K8sHandler) PatchResourceWithAppArmorAnnotations(namespaceName, deploymentName string, appArmorAnnotations map[string]string, kind string) error {
-	if !kl.IsK8sEnv() { // not Kubernetes
-		return nil
-	}
-
-	spec := `{"spec":{"template":{"metadata":{"annotations":{"kubearmor-policy":"enabled",`
+// appArmorAnnotationsPatch builds the patch that adds the AppArmor annotations
+// to the pod template of the given workload kind
+func appArmorAnnotationsPatch(appArmorAnnotations map[string]string, kind string) string {
+	spec := `{"spec":{"template":{"metadata":{"annotations":{`
 	if kind == "CronJob" {
-		spec = `{"spec":{"jobTemplate":{"spec":{"template":{"metadata":{"annotations":{"kubearmor-policy":"enabled",`
+		spec = `{"spec":{"jobTemplate":{"spec":{"template":{"metadata":{"annotations":{`
 	}
 
-	annotations := []string{}
+	annotations := []string{`"kubearmor-policy":"enabled"`}
 
 	for k, v := range appArmorAnnotations {
-		if v == "unconfined" || v == "runtime/default" {
+		if v == "unconfined" {
 			continue
 		}
 
@@ -170,6 +167,17 @@ func (kh *K8sHandler) PatchResourceWithAppArmorAnnotations(namespaceName, deploy
 	} else {
 		spec = spec + `}}}}}`
 	}
+
+	return spec
+}
+
+// PatchDeploymentWithAppArmorAnnotations Function
+func (kh *K8sHandler) PatchResourceWithAppArmorAnnotations(namespaceName, deploymentName string, appArmorAnnotations map[string]string, kind string) error {
+	if !kl.IsK8sEnv() { // not Kubernetes
+		return nil
+	}
+
+	spec := appArmorAnnotationsPatch(appArmorAnnotations, kind)
 
 	switch kind {
 	case "StatefulSet":

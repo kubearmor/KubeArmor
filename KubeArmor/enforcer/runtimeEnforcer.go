@@ -209,7 +209,7 @@ func (re *RuntimeEnforcer) UpdateAppArmorProfiles(podName string, action string,
 
 	if re.EnforcerType == "AppArmor" {
 		for _, profile := range profiles {
-			if profile == "unconfined" || profile == "runtime/default" {
+			if profile == "unconfined" {
 				continue
 			}
 

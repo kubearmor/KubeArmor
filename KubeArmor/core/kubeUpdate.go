@@ -606,12 +606,9 @@ func (dm *KubeArmorDaemon) HandleUnknownNamespaceNsMap(container *tp.Container) 
 
 // appArmorProfileFromAnnotation returns the profile name for an AppArmor
 // annotation value. Only localhost/<profile> values point to a profile on the
-// node, other values (unconfined, runtime/default) are returned as they are.
-func appArmorProfileFromAnnotation(value string) string {
-	if profile, ok := strings.CutPrefix(value, "localhost/"); ok {
-		return profile
-	}
-	return value
+// node, for anything else (unconfined, runtime/default) it returns false.
+func appArmorProfileFromAnnotation(value string) (string, bool) {
+	return strings.CutPrefix(value, "localhost/")
 }
 
 func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
@@ -850,10 +847,18 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 		}
 		dm.OwnerInfoLock.RUnlock()
 
+		// containers that ask for a non-localhost profile (unconfined,
+		// runtime/default) are left as they are
+		explicitProfiles := map[string]struct{}{}
+
 		for k, v := range pod.Annotations {
 			if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io") {
 				containerName := strings.Split(k, "/")[1]
-				appArmorAnnotations[containerName] = appArmorProfileFromAnnotation(v)
+				if profile, ok := appArmorProfileFromAnnotation(v); ok {
+					appArmorAnnotations[containerName] = profile
+				} else {
+					explicitProfiles[containerName] = struct{}{}
+				}
 			}
 		}
 
@@ -867,7 +872,8 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 				privileged = true
 			}
 			profileName := "kubearmor-" + pod.Metadata["namespaceName"] + "-" + podOwnerName + "-" + container.Name
-			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
+			_, explicit := explicitProfiles[container.Name]
+			if _, ok := appArmorAnnotations[container.Name]; !ok && !explicit && kl.ContainsElement(containers, container.Name) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
 				// if the container is privileged or it has more than one capabilities added
