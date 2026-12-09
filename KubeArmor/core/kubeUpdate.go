@@ -611,6 +611,28 @@ func appArmorProfileFromAnnotation(value string) (string, bool) {
 	return strings.CutPrefix(value, "localhost/")
 }
 
+// appArmorProfilesFromAnnotations reads the AppArmor annotations of a pod. It
+// returns the localhost profiles per container, and the containers that ask
+// for any other profile (unconfined, runtime/default), which are left as they are.
+func appArmorProfilesFromAnnotations(annotations map[string]string) (map[string]string, map[string]struct{}) {
+	profiles := map[string]string{}
+	explicitProfiles := map[string]struct{}{}
+
+	for k, v := range annotations {
+		containerName, ok := strings.CutPrefix(k, "container.apparmor.security.beta.kubernetes.io/")
+		if !ok || containerName == "" {
+			continue
+		}
+		if profile, ok := appArmorProfileFromAnnotation(v); ok {
+			profiles[containerName] = profile
+		} else {
+			explicitProfiles[containerName] = struct{}{}
+		}
+	}
+
+	return profiles, explicitProfiles
+}
+
 func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	if event != addEvent && event != updateEvent && event != deleteEvent {
 		return
@@ -785,7 +807,9 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	pod.PrivilegedContainers = make(map[string]struct{})
 	pod.PrivilegedAppArmorProfiles = make(map[string]struct{})
 	if dm.RuntimeEnforcer != nil && dm.RuntimeEnforcer.EnforcerType == "AppArmor" {
-		appArmorAnnotations := map[string]string{}
+		// containers that ask for a non-localhost profile (unconfined,
+		// runtime/default) are left as they are
+		appArmorAnnotations, explicitProfiles := appArmorProfilesFromAnnotations(pod.Annotations)
 		updateAppArmor := false
 		dm.OwnerInfoLock.RLock()
 		if dm.OwnerInfo[pod.Metadata["podName"]].Name != "" {
@@ -846,21 +870,6 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 
 		}
 		dm.OwnerInfoLock.RUnlock()
-
-		// containers that ask for a non-localhost profile (unconfined,
-		// runtime/default) are left as they are
-		explicitProfiles := map[string]struct{}{}
-
-		for k, v := range pod.Annotations {
-			if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io") {
-				containerName := strings.Split(k, "/")[1]
-				if profile, ok := appArmorProfileFromAnnotation(v); ok {
-					appArmorAnnotations[containerName] = profile
-				} else {
-					explicitProfiles[containerName] = struct{}{}
-				}
-			}
-		}
 
 		for _, container := range obj.Spec.Containers {
 			var privileged bool

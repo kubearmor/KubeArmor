@@ -30,6 +30,29 @@ func TestAppArmorProfileFromAnnotation(t *testing.T) {
 	}
 }
 
+func TestAppArmorProfilesFromAnnotations(t *testing.T) {
+	const prefix = "container.apparmor.security.beta.kubernetes.io/"
+
+	annotations := map[string]string{
+		prefix + "nginx": "localhost/custom",
+		prefix + "web":   "runtime/default",
+		prefix + "debug": "unconfined",
+		prefix:           "localhost/no-container",
+		"container.apparmor.security.beta.kubernetes.io":        "localhost/bare-key",
+		"container.apparmor.security.beta.kubernetes.io.io/foo": "localhost/other",
+		"kubearmor-policy": "enabled",
+	}
+
+	profiles, explicitProfiles := appArmorProfilesFromAnnotations(annotations)
+
+	if want := map[string]string{"nginx": "custom"}; !maps.Equal(profiles, want) {
+		t.Errorf("profiles = %v, want %v", profiles, want)
+	}
+	if want := map[string]struct{}{"web": {}, "debug": {}}; !maps.Equal(explicitProfiles, want) {
+		t.Errorf("explicit profiles = %v, want %v", explicitProfiles, want)
+	}
+}
+
 func TestAppArmorAnnotationsPatch(t *testing.T) {
 	const prefix = "container.apparmor.security.beta.kubernetes.io/"
 
