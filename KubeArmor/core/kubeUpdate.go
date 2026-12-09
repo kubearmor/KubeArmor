@@ -604,6 +604,16 @@ func (dm *KubeArmorDaemon) HandleUnknownNamespaceNsMap(container *tp.Container) 
 	dm.SystemMonitor.NsMapLock.Unlock()
 }
 
+// appArmorProfileFromAnnotation returns the profile name for an AppArmor
+// annotation value. Only localhost/<profile> values point to a profile on the
+// node, other values (unconfined, runtime/default) are returned as they are.
+func appArmorProfileFromAnnotation(value string) string {
+	if profile, ok := strings.CutPrefix(value, "localhost/"); ok {
+		return profile
+	}
+	return value
+}
+
 func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	if event != addEvent && event != updateEvent && event != deleteEvent {
 		return
@@ -842,13 +852,8 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 
 		for k, v := range pod.Annotations {
 			if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io") {
-				if v == "unconfined" {
-					containerName := strings.Split(k, "/")[1]
-					appArmorAnnotations[containerName] = v
-				} else {
-					containerName := strings.Split(k, "/")[1]
-					appArmorAnnotations[containerName] = strings.Split(v, "/")[1]
-				}
+				containerName := strings.Split(k, "/")[1]
+				appArmorAnnotations[containerName] = appArmorProfileFromAnnotation(v)
 			}
 		}
 

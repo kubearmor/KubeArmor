@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	kl "github.com/kubearmor/KubeArmor/KubeArmor/common"
@@ -152,21 +153,17 @@ func (kh *K8sHandler) PatchResourceWithAppArmorAnnotations(namespaceName, deploy
 		spec = `{"spec":{"jobTemplate":{"spec":{"template":{"metadata":{"annotations":{"kubearmor-policy":"enabled",`
 	}
 
-	count := len(appArmorAnnotations)
+	annotations := []string{}
 
 	for k, v := range appArmorAnnotations {
-		if v == "unconfined" {
+		if v == "unconfined" || v == "runtime/default" {
 			continue
 		}
 
-		spec = spec + `"container.apparmor.security.beta.kubernetes.io/` + k + `":"localhost/` + v + `"`
-
-		if count > 1 {
-			spec = spec + ","
-		}
-
-		count--
+		annotations = append(annotations, `"container.apparmor.security.beta.kubernetes.io/`+k+`":"localhost/`+v+`"`)
 	}
+
+	spec = spec + strings.Join(annotations, ",")
 
 	if kind == "CronJob" {
 		spec = spec + `}}}}}}}`
