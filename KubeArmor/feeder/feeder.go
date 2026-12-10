@@ -447,6 +447,7 @@ func NewFeeder(node *tp.Node, nodeLock **sync.RWMutex) (feeder *Feeder) {
 	// Create and register the API observer gRPC service.
 	// Must be registered BEFORE ServeLogFeeds starts accepting connections.
 	fd.APIObserverService = NewAPIObserverService(&fd.Running)
+	fd.APIObserverService.SetEnabled(cfg.GlobalCfg.EnableAPIObserver)
 	apipb.RegisterAPIObserverServiceServer(fd.LogServer, fd.APIObserverService)
 
 	return fd

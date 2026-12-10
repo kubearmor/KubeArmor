@@ -202,6 +202,11 @@ type APIObserverService struct {
 	// running is a pointer to the feeder's atomic Running flag so that
 	// GetAPIEvents sees the live value set by DestroyFeeder.
 	running *atomic.Bool
+
+	// enabled tracks whether the API Observer subsystem is enabled.
+	// When false, GetAPIEvents and GetAPIMetrics return Unavailable immediately
+	// instead of hanging forever.
+	enabled atomic.Bool
 }
 
 type apiEventSubscriber struct {
@@ -215,11 +220,18 @@ type apiEventSubscriber struct {
 }
 
 func NewAPIObserverService(running *atomic.Bool) *APIObserverService {
-	return &APIObserverService{
+	svc := &APIObserverService{
 		subscribers: make(map[string]*apiEventSubscriber),
 		metrics:     newAPIMetricsAggregator(),
 		running:     running,
 	}
+	svc.enabled.Store(true)
+	return svc
+}
+
+// SetEnabled sets whether the API Observer subsystem is active.
+func (s *APIObserverService) SetEnabled(enabled bool) {
+	s.enabled.Store(enabled)
 }
 
 func (s *APIObserverService) GetAPIMetrics(
@@ -228,6 +240,9 @@ func (s *APIObserverService) GetAPIMetrics(
 ) (*pb.APIObserverMetrics, error) {
 	if !s.running.Load() {
 		return nil, status.Error(codes.Unavailable, "API Observer service is not running")
+	}
+	if !s.enabled.Load() {
+		return nil, status.Error(codes.Unavailable, "API Observer is disabled")
 	}
 	return s.metrics.snapshot(), nil
 }
@@ -238,6 +253,9 @@ func (s *APIObserverService) GetAPIEvents(
 ) error {
 	if !s.running.Load() {
 		return status.Error(codes.Unavailable, "API Observer service is not running")
+	}
+	if !s.enabled.Load() {
+		return status.Error(codes.Unavailable, "API Observer is disabled")
 	}
 	sub := s.createSubscriber(filter, stream.Context())
 	defer s.removeSubscriber(sub)

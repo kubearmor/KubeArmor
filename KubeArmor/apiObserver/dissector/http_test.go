@@ -100,11 +100,12 @@ func TestHTTP1Proto10LatencyAndTruncatedBodies(t *testing.T) {
 	if len(emitted) != 1 {
 		t.Fatalf("expected 1 event for truncated bodies, got %d", len(emitted))
 	}
-	if emitted[0].Request.Body != partialReqBody {
-		t.Errorf("expected partial request body of len %d, got len %d", len(partialReqBody), len(emitted[0].Request.Body))
+	if emitted[0].Request.Body != partialReqBody+bodyTruncatedSuffix {
+		t.Errorf("expected partial request body + truncation suffix, got len %d suffix=%q",
+			len(emitted[0].Request.Body), emitted[0].Request.Body[max(0, len(emitted[0].Request.Body)-20):])
 	}
-	if emitted[0].Response.Body != "helloworld" {
-		t.Errorf("Response.Body = %q, want %q", emitted[0].Response.Body, "helloworld")
+	if emitted[0].Response.Body != "helloworld"+bodyTruncatedSuffix {
+		t.Errorf("Response.Body = %q, want %q", emitted[0].Response.Body, "helloworld"+bodyTruncatedSuffix)
 	}
 	if te := emitted[0].Response.Headers["Transfer-Encoding"]; te != "chunked" {
 		t.Errorf("Response.Headers[Transfer-Encoding] = %q, want chunked", te)
@@ -212,5 +213,160 @@ func TestHandleTLSChunkNormalizesServerSideDirection(t *testing.T) {
 	}
 	if evt.LatencyMs != 42 {
 		t.Errorf("LatencyMs = %d, want 42", evt.LatencyMs)
+	}
+}
+
+func TestHandleTLSChunkClientAndServerKeepAliveIsolation(t *testing.T) {
+	var emitted []*pb.APIEvent
+	var seqs []uint64
+	d := newTestDissectorWithSeq(&emitted, &seqs)
+
+	serverIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.2").To4())
+	clientIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.1").To4())
+
+	mkClient := func(ts time.Duration, isRead bool, data string) *events.TlsChunkEvent {
+		flags := uint32(events.TlsFlagIsClient)
+		if isRead {
+			flags |= events.TlsFlagIsRead
+		}
+		return &events.TlsChunkEvent{
+			Timestamp: uint64(ts), Family: 2,
+			SrcIP4: clientIP, DstIP4: serverIP, SrcPort: 34928, DstPort: 8443,
+			Flags: flags, Data: []byte(data),
+		}
+	}
+	mkServer := func(ts time.Duration, isRead bool, data string) *events.TlsChunkEvent {
+		flags := uint32(0)
+		if isRead {
+			flags |= events.TlsFlagIsRead
+		}
+		return &events.TlsChunkEvent{
+			Timestamp: uint64(ts), Family: 2,
+			SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 34928,
+			Flags: flags, Data: []byte(data),
+		}
+	}
+
+	// Cycle 1 at t=1s: POST /api/node/echo — both client and server probed,
+	// and client misses reading the response (simulating split/dropped read).
+	// Previously, client+server shared one h1Stream FIFO, so the leftover POST
+	// got paired 5s later with Cycle 2's GET response (lat=5000ms + swapped bodies!).
+	d.HandleTlsChunk(mkClient(1000*time.Millisecond, false, "POST /api/node/echo HTTP/1.1\r\nHost: node\r\nContent-Length: 4\r\n\r\nping"))
+	d.HandleTlsChunk(mkServer(1000*time.Millisecond, true, "POST /api/node/echo HTTP/1.1\r\nHost: node\r\nContent-Length: 4\r\n\r\nping"))
+	d.HandleTlsChunk(mkServer(1002*time.Millisecond, false, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\necho"))
+
+	// Cycle 2 at t=6s (5s keep-alive sleep): GET /api/node/hello on the same socket.
+	d.HandleTlsChunk(mkClient(6000*time.Millisecond, false, "GET /api/node/hello HTTP/1.1\r\nHost: node\r\n\r\n"))
+	d.HandleTlsChunk(mkServer(6000*time.Millisecond, true, "GET /api/node/hello HTTP/1.1\r\nHost: node\r\n\r\n"))
+	d.HandleTlsChunk(mkServer(6003*time.Millisecond, false, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"))
+
+	if len(emitted) != 2 {
+		t.Fatalf("expected 2 server-side events, got %d", len(emitted))
+	}
+	if emitted[0].Request.Path != "/api/node/echo" || emitted[0].Response.Body != "echo" || emitted[0].LatencyMs != 2 {
+		t.Errorf("event 0 = path:%q body:%q lat:%dms, want /api/node/echo echo 2ms",
+			emitted[0].Request.Path, emitted[0].Response.Body, emitted[0].LatencyMs)
+	}
+	if emitted[1].Request.Path != "/api/node/hello" || emitted[1].Response.Body != "hello" || emitted[1].LatencyMs != 3 {
+		t.Errorf("event 1 = path:%q body:%q lat:%dms, want /api/node/hello hello 3ms",
+			emitted[1].Request.Path, emitted[1].Response.Body, emitted[1].LatencyMs)
+	}
+}
+
+func TestHandleTLSChunkSplitHeadersAndBody(t *testing.T) {
+	var emitted []*pb.APIEvent
+	d := newTestDissector(&emitted)
+
+	serverIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.2").To4())
+	clientIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.1").To4())
+
+	// Simulate Python/Flask sending HTTP/1.1 response headers in SSL_write #1
+	// and JSON body in SSL_write #2.
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1000 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 52000,
+		Flags: events.TlsFlagIsRead,
+		Data:  []byte("GET /api/python/hello HTTP/1.1\r\nHost: python-flask\r\n\r\n"),
+	})
+	body := `{"server":"python-flask","status":"ok"}`
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1001 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 52000,
+		Flags: 0,
+		Data:  []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n"),
+	})
+	if len(emitted) != 0 {
+		t.Fatalf("should buffer headers until body chunk arrives, got %d events", len(emitted))
+	}
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1002 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 52000,
+		Flags: 0,
+		Data:  []byte(body),
+	})
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 event after body chunk, got %d", len(emitted))
+	}
+	if emitted[0].Response.Body != body {
+		t.Errorf("Response.Body = %q, want %q", emitted[0].Response.Body, body)
+	}
+	if emitted[0].LatencyMs != 2 {
+		t.Errorf("LatencyMs = %d, want 2", emitted[0].LatencyMs)
+	}
+}
+
+func TestHandleTLSChunkLargeBodyTruncationAndSkip(t *testing.T) {
+	var emitted []*pb.APIEvent
+	d := newTestDissector(&emitted)
+	d.cfg.MaxBodySize = 1024
+
+	serverIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.2").To4())
+	clientIP := binary.LittleEndian.Uint32(net.ParseIP("10.0.0.1").To4())
+
+	// Request 1: 3000-byte response (> MaxBodySize=1024) delivered across two chunks.
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1000 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 53000,
+		Flags: events.TlsFlagIsRead,
+		Data:  []byte("GET /large HTTP/1.1\r\nHost: svc\r\n\r\n"),
+	})
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1005 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 53000,
+		Flags: 0,
+		Data:  []byte("HTTP/1.1 200 OK\r\nContent-Length: 3000\r\n\r\n" + strings.Repeat("X", 1500)),
+	})
+	// Trailing 1500 bytes of Request 1's response must be skipped cleanly.
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(1006 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 53000,
+		Flags: 0,
+		Data:  []byte(strings.Repeat("Y", 1500)),
+	})
+	// Request 2 on the same keep-alive connection must parse cleanly afterwards.
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(2000 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 53000,
+		Flags: events.TlsFlagIsRead,
+		Data:  []byte("GET /after HTTP/1.1\r\nHost: svc\r\n\r\n"),
+	})
+	d.HandleTlsChunk(&events.TlsChunkEvent{
+		Timestamp: uint64(2004 * time.Millisecond), Family: 2,
+		SrcIP4: serverIP, DstIP4: clientIP, SrcPort: 8443, DstPort: 53000,
+		Flags: 0,
+		Data:  []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+	})
+
+	if len(emitted) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(emitted))
+	}
+	wantLarge := strings.Repeat("X", 1024) + bodyTruncatedSuffix
+	if emitted[0].Response.Body != wantLarge {
+		t.Errorf("event 0 body len=%d suffix=%q, want len=%d with truncation suffix",
+			len(emitted[0].Response.Body), emitted[0].Response.Body[max(0, len(emitted[0].Response.Body)-20):], len(wantLarge))
+	}
+	if emitted[1].Request.Path != "/after" || emitted[1].Response.Body != "ok" || emitted[1].LatencyMs != 4 {
+		t.Errorf("event 1 = path:%q body:%q lat:%dms, want /after ok 4ms",
+			emitted[1].Request.Path, emitted[1].Response.Body, emitted[1].LatencyMs)
 	}
 }

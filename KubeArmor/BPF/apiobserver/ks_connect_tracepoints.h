@@ -178,14 +178,25 @@ SEC("tracepoint/syscalls/sys_enter_close")
 int ks_sys_enter_close(struct ks_sys_enter_close_ctx *ctx) {
   if (ctx->fd <= 2)
     return 0;
-  __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  __u64 id = bpf_get_current_pid_tgid();
+  __u32 pid = (__u32)(id >> 32);
   if (!ks_is_tracked_tgid(pid))
     return 0;
 
-  __u64 key = ((__u64)pid << 32) | (__u32)ctx->fd;
+  __u32 fd = (__u32)ctx->fd;
+  __u64 key = ((__u64)pid << 32) | fd;
   bpf_map_delete_elem(&ks_connection_context, &key);
   bpf_map_delete_elem(&ks_openssl_conn_addr, &key);
   bpf_map_delete_elem(&ks_go_user_kernel_read_context, &key);
   bpf_map_delete_elem(&ks_go_user_kernel_write_context, &key);
+
+  __u32 *last_pid_fd = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
+  if (last_pid_fd != NULL && *last_pid_fd == fd) {
+    bpf_map_delete_elem(&ks_pid_last_socket_fd, &id);
+  }
+  __u32 *last_tgid_fd = bpf_map_lookup_elem(&ks_tgid_last_socket_fd, &pid);
+  if (last_tgid_fd != NULL && *last_tgid_fd == fd) {
+    bpf_map_delete_elem(&ks_tgid_last_socket_fd, &pid);
+  }
   return 0;
 }

@@ -498,8 +498,10 @@ type h2AsmStream struct {
 	grpcStatus   int32
 	grpcMessage  string
 
-	reqBodyBuf  bytes.Buffer
-	respBodyBuf bytes.Buffer
+	reqBodyBuf    bytes.Buffer
+	respBodyBuf   bytes.Buffer
+	reqTruncated  bool
+	respTruncated bool
 }
 
 // getOrCreateStream returns the h2AsmStream for the given stream ID, creating one if needed.
@@ -609,18 +611,26 @@ func (asm *TlsStreamAssembler) processData(conn *asmConn, f *http2.DataFrame, is
 	maxBody := asm.dissector.cfg.MaxBodySize
 
 	if isRequest {
-		if rem := maxBody - s.reqBodyBuf.Len(); rem > 0 {
+		rem := maxBody - s.reqBodyBuf.Len()
+		if rem > 0 {
 			if len(data) > rem {
 				data = data[:rem]
+				s.reqTruncated = true
 			}
 			s.reqBodyBuf.Write(data)
+		} else if len(data) > 0 {
+			s.reqTruncated = true
 		}
 	} else {
-		if rem := maxBody - s.respBodyBuf.Len(); rem > 0 {
+		rem := maxBody - s.respBodyBuf.Len()
+		if rem > 0 {
 			if len(data) > rem {
 				data = data[:rem]
+				s.respTruncated = true
 			}
 			s.respBodyBuf.Write(data)
+		} else if len(data) > 0 {
+			s.respTruncated = true
 		}
 		if f.StreamEnded() {
 			s.respEndNS = conn.lastRespTS.Load()
@@ -720,6 +730,12 @@ func (asm *TlsStreamAssembler) emitEvent(s *h2AsmStream, conn *asmConn) {
 		if s.respBodyBuf.Len() > 0 {
 			respBodyStr = base64.StdEncoding.EncodeToString(s.respBodyBuf.Bytes())
 		}
+	}
+	if s.reqTruncated && reqBodyStr != "" && !strings.HasSuffix(reqBodyStr, bodyTruncatedSuffix) {
+		reqBodyStr += bodyTruncatedSuffix
+	}
+	if s.respTruncated && respBodyStr != "" && !strings.HasSuffix(respBodyStr, bodyTruncatedSuffix) {
+		respBodyStr += bodyTruncatedSuffix
 	}
 
 	var latencyMs uint32

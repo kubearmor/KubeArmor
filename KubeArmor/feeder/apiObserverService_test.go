@@ -84,3 +84,17 @@ func TestGetAPIMetrics(t *testing.T) {
 		t.Errorf("ErrorRate = %v, want ~0.333", m.ErrorRate)
 	}
 }
+
+func TestAPIObserverServiceDisabledReturnsUnavailable(t *testing.T) {
+	var running atomic.Bool
+	running.Store(true)
+	svc := NewAPIObserverService(&running)
+	svc.SetEnabled(false)
+
+	if _, err := svc.GetAPIMetrics(context.Background(), &pb.MetricsRequest{}); err == nil {
+		t.Fatal("expected error from GetAPIMetrics when disabled, got nil")
+	}
+	if err := svc.GetAPIEvents(&pb.APIEventFilter{}, nil); err == nil {
+		t.Fatal("expected error from GetAPIEvents when disabled, got nil")
+	}
+}

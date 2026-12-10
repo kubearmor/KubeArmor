@@ -44,6 +44,7 @@ type SocketAddr struct {
 }
 
 type cacheEntry struct {
+	inode  uint64
 	addr   SocketAddr
 	expiry time.Time
 }
@@ -110,13 +111,22 @@ func (r *Resolver) evictExpired() {
 }
 
 // Resolve returns the socket addresses for the given (pid, fd) pair.
-// Returns nil if the socket cannot be resolved.
+// Validates the current socket inode via /proc/<pid>/fd/<fd> before accepting
+// a cached address so rapid FD reuse for a different peer never causes
+// cross-pod misattribution. Returns nil if the socket cannot be resolved.
 func (r *Resolver) Resolve(pid, fd uint32) *SocketAddr {
 	key := cacheKey{pid: pid, fd: fd}
 
+	inode, err := socketInode(pid, fd)
+	if err != nil || inode == 0 {
+		r.Invalidate(pid, fd)
+		return nil
+	}
+
+	now := time.Now()
 	r.mu.Lock()
 	if entry, ok := r.cache[key]; ok {
-		if time.Now().Before(entry.expiry) {
+		if entry.inode == inode && now.Before(entry.expiry) {
 			r.mu.Unlock()
 			addr := entry.addr
 			return &addr
@@ -125,13 +135,26 @@ func (r *Resolver) Resolve(pid, fd uint32) *SocketAddr {
 	}
 	r.mu.Unlock()
 
-	addr := r.resolve(pid, fd)
+	addr := r.resolveByInode(pid, inode)
 	if addr == nil {
 		return nil
 	}
 
 	r.mu.Lock()
-	r.cache[key] = cacheEntry{addr: *addr, expiry: time.Now().Add(cacheTTL)}
+	if len(r.cache) >= cacheMaxSize {
+		for k, v := range r.cache {
+			if now.After(v.expiry) {
+				delete(r.cache, k)
+			}
+		}
+		if len(r.cache) >= cacheMaxSize {
+			for k := range r.cache {
+				delete(r.cache, k)
+				break
+			}
+		}
+	}
+	r.cache[key] = cacheEntry{inode: inode, addr: *addr, expiry: now.Add(cacheTTL)}
 	r.mu.Unlock()
 
 	return addr
@@ -144,13 +167,8 @@ func (r *Resolver) Invalidate(pid, fd uint32) {
 	r.mu.Unlock()
 }
 
-// resolve does the actual /proc lookup.
-func (r *Resolver) resolve(pid, fd uint32) *SocketAddr {
-	inode, err := socketInode(pid, fd)
-	if err != nil || inode == 0 {
-		return nil
-	}
-
+// resolveByInode searches /proc/<pid>/net/tcp[6] for the given socket inode.
+func (r *Resolver) resolveByInode(pid uint32, inode uint64) *SocketAddr {
 	if addr := searchNetFile(pid, "tcp", inode); addr != nil {
 		return addr
 	}

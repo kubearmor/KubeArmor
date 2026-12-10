@@ -806,6 +806,9 @@ func KubeArmor() {
 		apiObs, err := apiobserver.NewAPIObserver(dm.Node, pinPath, dm.Logger, resolver, podResolver)
 		if err != nil {
 			dm.Logger.Warnf("Failed to initialize API Observer: %v", err)
+			if dm.Logger.APIObserverService != nil {
+				dm.Logger.APIObserverService.SetEnabled(false)
+			}
 		} else {
 			dm.APIObserver = apiObs
 			dm.Logger.Print("API Observer initialized and running")

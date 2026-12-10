@@ -340,6 +340,11 @@ func (d *Dissector) HandleTlsChunk(chunk *events.TlsChunkEvent) {
 		srcPort, dstPort = dstPort, srcPort
 	}
 
+	var dir uint8
+	if chunk.IsClient() {
+		dir = 1
+	}
+
 	info := streamInfo{
 		srcIP:     srcIP,
 		dstIP:     dstIP,
@@ -347,6 +352,7 @@ func (d *Dissector) HandleTlsChunk(chunk *events.TlsChunkEvent) {
 		dstPort:   dstPort,
 		isSSL:     true,
 		isRequest: (chunk.IsClient() && !chunk.IsRead()) || (!chunk.IsClient() && chunk.IsRead()),
+		direction: dir,
 		cgroupID:  uint64(chunk.CgroupID),
 		timestamp: time.Unix(0, int64(chunk.Timestamp)),
 	}
@@ -354,6 +360,15 @@ func (d *Dissector) HandleTlsChunk(chunk *events.TlsChunkEvent) {
 	if info.srcIP == "" && info.dstIP == "" {
 		d.log.Debugf("[TLS] DROP pid=%d fd=%d: no address info (family=%d — tcp_kprobe missed this connection)",
 			chunk.PID, chunk.FD, chunk.Family)
+		return
+	}
+
+	// If this (client/server-perspective) connection is already tracked as an
+	// HTTP/1 TLS stream, keep routing continuation chunks (e.g. body-only
+	// SSL_write/SSL_read calls) directly to handleHTTP1 so binary/JSON body
+	// chunks are never misclassified by the HTTP/2 frame heuristic.
+	if d.lookupH1Stream(info.connKey()) != nil {
+		d.handleHTTP1(info, chunk.Data)
 		return
 	}
 
@@ -599,12 +614,32 @@ func detectProtocol(data []byte) protocol {
 // HTTP/1.x stream handling
 // ============================================================================
 
+const (
+	// maxH1Pending caps the per-connection request queue so a connection that
+	// only ever sends requests (responses missed) cannot grow without bound.
+	maxH1Pending = 64
+	// maxH1HdrBuf caps buffered TLS HTTP/1 bytes while waiting for \r\n\r\n.
+	maxH1HdrBuf = 16 * 1024
+	// maxH1ReasmBuf is the hard safety cap on per-direction TLS HTTP/1 buffers.
+	maxH1ReasmBuf = 64 * 1024
+)
+
 type h1Stream struct {
 	mu         sync.Mutex
 	connKey    connKey
 	nextReqSeq uint64      // monotonically increasing per-connection request sequence (1, 2, 3, ...)
 	pending    []h1Pending // FIFO queue (pipelining)
 	lastSeen   time.Time   // updated on every request/response; used by gcStaleH1Streams
+
+	// TLS HTTP/1 per-direction reassembly buffers so split SSL_write/SSL_read
+	// calls (e.g. headers in chunk 1, body in chunk 2) reassemble cleanly
+	// instead of failing http.ReadResponse or emitting empty bodies.
+	reqBuf        []byte
+	reqBufTS      time.Time
+	skipReqBytes  int64
+	respBuf       []byte
+	respBufTS     time.Time
+	skipRespBytes int64
 }
 
 type h1Pending struct {
@@ -621,10 +656,6 @@ type h1Pending struct {
 	reqHdrs  map[string]string
 	reqBody  string
 }
-
-// maxH1Pending caps the per-connection request queue so a connection that
-// only ever sends requests (responses missed) cannot grow without bound.
-const maxH1Pending = 64
 
 // getH1Stream returns the h1Stream for key, creating it if needed.
 func (d *Dissector) getH1Stream(key connKey) *h1Stream {
@@ -671,86 +702,165 @@ func payloadPrefix(payload []byte, n int) string {
 	return string(payload)
 }
 
-func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
-	key := info.connKey()
-
-	if info.isRequest {
-		br := bufioReaderPool.Get().(*bufio.Reader)
-		br.Reset(bytes.NewReader(payload))
-		defer bufioReaderPool.Put(br)
-
-		var parsed []h1Pending
-		for {
-			peek, err := br.Peek(4)
-			if len(peek) < 4 {
-				break
-			}
-			if len(parsed) > 0 && !isHTTPRequest(peek) {
-				break
-			}
-			_ = err
-			req, err := http.ReadRequest(br)
-			if err != nil {
-				break // not a valid request: do NOT create stream state
-			}
-			reqBody := d.readBody(req.Body)
-			hdrs := headersToMap(req.Header)
-			// Go's http.ReadRequest strips "Host" from req.Header into req.Host
-			// and "Transfer-Encoding" into req.TransferEncoding. Re-insert them.
-			if req.Host != "" {
-				hdrs["Host"] = req.Host
-			}
-			if len(req.TransferEncoding) > 0 {
-				hdrs["Transfer-Encoding"] = strings.Join(req.TransferEncoding, ", ")
-			}
-			parsed = append(parsed, h1Pending{
-				ts:    info.timestamp,
-				srcIP: info.srcIP, dstIP: info.dstIP,
-				srcPort: info.srcPort, dstPort: info.dstPort,
-				cgroupID: info.cgroupID,
-				isSSL:    info.isSSL,
-				method:   req.Method,
-				url:      req.URL.String(),
-				reqProto: req.Proto,
-				reqHdrs:  hdrs,
-				reqBody:  reqBody,
-			})
+// h1InspectMessage checks whether buf contains a complete (or MaxBodySize-capped)
+// HTTP/1 message ready to parse.
+// Returns:
+//   - ready:      true if a message can be parsed from buf[:consumeLen] now.
+//   - consumeLen: bytes to feed to http.ReadRequest/http.ReadResponse and remove from buf.
+//   - skipAfter:  remaining body bytes (> MaxBodySize) to skip on subsequent chunks.
+func h1InspectMessage(buf []byte, maxBody int, noBody bool) (ready bool, consumeLen int, skipAfter int64) {
+	hdrIdx := bytes.Index(buf, []byte("\r\n\r\n"))
+	if hdrIdx < 0 {
+		if len(buf) > maxH1HdrBuf {
+			return true, len(buf), 0
 		}
-		if len(parsed) == 0 {
-			return
-		}
+		return false, 0, 0
+	}
+	hdrEnd := hdrIdx + 4
 
-		stream := d.getH1Stream(key)
-		stream.mu.Lock()
-		defer stream.mu.Unlock()
-		stream.lastSeen = time.Now()
-		for i := range parsed {
-			stream.nextReqSeq++
-			parsed[i].seq = stream.nextReqSeq
-			if len(stream.pending) >= maxH1Pending {
-				stream.pending = stream.pending[1:]
+	// Responses with status 1xx, 204, 304 never carry a body (RFC 9112 §6.3).
+	if !noBody && bytes.HasPrefix(buf, []byte("HTTP/")) {
+		if sp := bytes.IndexByte(buf[:hdrIdx], ' '); sp > 0 && sp+4 <= hdrIdx {
+			if code, err := strconv.Atoi(string(buf[sp+1 : sp+4])); err == nil {
+				if (code >= 100 && code < 200) || code == 204 || code == 304 {
+					noBody = true
+				}
 			}
-			stream.pending = append(stream.pending, parsed[i])
 		}
+	}
+	if noBody {
+		return true, hdrEnd, 0
+	}
+
+	var contentLength int64 = -1
+	var chunked bool
+	hdrLines := bytes.Split(buf[:hdrIdx], []byte("\r\n"))
+	for i := 1; i < len(hdrLines); i++ {
+		line := hdrLines[i]
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(string(line[:colon]))
+		val := strings.TrimSpace(string(line[colon+1:]))
+		switch {
+		case strings.EqualFold(name, "Content-Length"):
+			if cl, err := strconv.ParseInt(val, 10, 64); err == nil && cl >= 0 {
+				contentLength = cl
+			}
+		case strings.EqualFold(name, "Transfer-Encoding"):
+			if strings.Contains(strings.ToLower(val), "chunked") {
+				chunked = true
+			}
+		}
+	}
+
+	if chunked {
+		body := buf[hdrEnd:]
+		if bytes.HasPrefix(body, []byte("0\r\n\r\n")) {
+			return true, hdrEnd + 5, 0
+		}
+		if idx := bytes.Index(body, []byte("\r\n0\r\n\r\n")); idx >= 0 {
+			return true, hdrEnd + idx + 7, 0
+		}
+		if len(body) >= maxBody || len(buf) >= maxH1ReasmBuf {
+			return true, len(buf), 0
+		}
+		return false, 0, 0
+	}
+
+	if contentLength > 0 {
+		avail := int64(len(buf) - hdrEnd)
+		want := contentLength
+		if want > int64(maxBody) {
+			want = int64(maxBody)
+		}
+		if avail < want {
+			if len(buf) >= maxH1ReasmBuf {
+				return true, len(buf), contentLength - avail
+			}
+			return false, 0, 0
+		}
+		if avail >= contentLength {
+			return true, hdrEnd + int(contentLength), 0
+		}
+		// Captured up to MaxBodySize of a larger body: emit immediately and
+		// skip the remaining contentLength - avail bytes on subsequent chunks.
+		return true, len(buf), contentLength - avail
+	}
+
+	return true, hdrEnd, 0
+}
+
+func (d *Dissector) parseH1Requests(info streamInfo, payload []byte, ts time.Time) []h1Pending {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(bytes.NewReader(payload))
+	defer bufioReaderPool.Put(br)
+
+	var parsed []h1Pending
+	for {
+		peek, _ := br.Peek(4)
+		if len(peek) < 4 {
+			break
+		}
+		if len(parsed) > 0 && !isHTTPRequest(peek) {
+			break
+		}
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			break
+		}
+		reqBody := d.readBody(req.Body, req.ContentLength)
+		hdrs := headersToMap(req.Header)
+		// Go's http.ReadRequest strips "Host" from req.Header into req.Host
+		// and "Transfer-Encoding" into req.TransferEncoding. Re-insert them.
+		if req.Host != "" {
+			hdrs["Host"] = req.Host
+		}
+		if len(req.TransferEncoding) > 0 {
+			hdrs["Transfer-Encoding"] = strings.Join(req.TransferEncoding, ", ")
+		}
+		parsed = append(parsed, h1Pending{
+			ts:       ts,
+			srcIP:    info.srcIP,
+			dstIP:    info.dstIP,
+			srcPort:  info.srcPort,
+			dstPort:  info.dstPort,
+			cgroupID: info.cgroupID,
+			isSSL:    info.isSSL,
+			method:   req.Method,
+			url:      req.URL.String(),
+			reqProto: req.Proto,
+			reqHdrs:  hdrs,
+			reqBody:  reqBody,
+		})
+	}
+	return parsed
+}
+
+func appendH1PendingLocked(stream *h1Stream, parsed []h1Pending) {
+	if len(parsed) == 0 {
 		return
 	}
-
-	// Response path: only meaningful if a request is already pending.
-	stream := d.lookupH1Stream(key)
-	if stream == nil {
-		return
+	stream.lastSeen = time.Now()
+	for i := range parsed {
+		stream.nextReqSeq++
+		parsed[i].seq = stream.nextReqSeq
+		if len(stream.pending) >= maxH1Pending {
+			stream.pending = stream.pending[1:]
+		}
+		stream.pending = append(stream.pending, parsed[i])
 	}
+}
 
-	type h1Emitted struct {
-		evt *pb.APIEvent
-		seq uint64
-	}
-	var toEmit []h1Emitted
+type h1Emitted struct {
+	evt *pb.APIEvent
+	seq uint64
+}
 
-	stream.mu.Lock()
+func (d *Dissector) consumeH1ResponsesLocked(stream *h1Stream, key connKey, payload []byte, info streamInfo, out *[]h1Emitted) {
 	if len(stream.pending) == 0 {
-		stream.mu.Unlock()
-		return // skip http.ReadResponse entirely
+		return
 	}
 
 	br := bufioReaderPool.Get().(*bufio.Reader)
@@ -792,15 +902,226 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 		d.log.Debugf("[TLS][HTTP1] MATCHED key=%s seq=%d method=%s url=%s status=%d ssl=%v",
 			key, req.seq, req.method, req.url, resp.StatusCode, req.isSSL)
 
-		respBody := d.readBody(resp.Body)
+		respBody := d.readBody(resp.Body, resp.ContentLength)
 		respHdrs := headersToMap(resp.Header)
 		if len(resp.TransferEncoding) > 0 {
 			respHdrs["Transfer-Encoding"] = strings.Join(resp.TransferEncoding, ", ")
 		}
 
 		evt := d.buildHTTP1Event(req, resp, respHdrs, respBody, info)
-		toEmit = append(toEmit, h1Emitted{evt: evt, seq: req.seq})
+		*out = append(*out, h1Emitted{evt: evt, seq: req.seq})
 	}
+}
+
+func (d *Dissector) handleHTTP1TLS(info streamInfo, payload []byte) {
+	key := info.connKey()
+
+	if info.isRequest {
+		stream := d.lookupH1Stream(key)
+		if stream == nil {
+			if !isHTTPRequest(payload) {
+				return
+			}
+			stream = d.getH1Stream(key)
+		}
+
+		stream.mu.Lock()
+		stream.lastSeen = time.Now()
+
+		if stream.skipReqBytes > 0 {
+			if isHTTPRequest(payload) {
+				stream.skipReqBytes = 0
+			} else if int64(len(payload)) <= stream.skipReqBytes {
+				stream.skipReqBytes -= int64(len(payload))
+				stream.mu.Unlock()
+				return
+			} else {
+				payload = payload[stream.skipReqBytes:]
+				stream.skipReqBytes = 0
+			}
+		}
+
+		// If a new request begins while a previous incomplete request is still
+		// buffered, flush the previous request so it is not lost or merged.
+		if len(stream.reqBuf) > 0 && isHTTPRequest(payload) {
+			appendH1PendingLocked(stream, d.parseH1Requests(info, stream.reqBuf, stream.reqBufTS))
+			stream.reqBuf = stream.reqBuf[:0]
+		}
+
+		if len(stream.reqBuf) == 0 {
+			if !isHTTPRequest(payload) {
+				stream.mu.Unlock()
+				return
+			}
+			stream.reqBufTS = info.timestamp
+		}
+
+		if rem := maxH1ReasmBuf - len(stream.reqBuf); rem > 0 {
+			toCopy := payload
+			if len(toCopy) > rem {
+				toCopy = toCopy[:rem]
+			}
+			stream.reqBuf = append(stream.reqBuf, toCopy...)
+		}
+
+		for len(stream.reqBuf) > 0 {
+			if !isHTTPRequest(stream.reqBuf) {
+				stream.reqBuf = stream.reqBuf[:0]
+				break
+			}
+			ready, consumeLen, skipAfter := h1InspectMessage(stream.reqBuf, d.cfg.MaxBodySize, false)
+			if !ready {
+				break
+			}
+			appendH1PendingLocked(stream, d.parseH1Requests(info, stream.reqBuf[:consumeLen], stream.reqBufTS))
+			if consumeLen >= len(stream.reqBuf) {
+				stream.reqBuf = stream.reqBuf[:0]
+			} else {
+				stream.reqBuf = append(stream.reqBuf[:0], stream.reqBuf[consumeLen:]...)
+				stream.reqBufTS = info.timestamp
+			}
+			if skipAfter > 0 {
+				stream.skipReqBytes = skipAfter
+				break
+			}
+		}
+		stream.mu.Unlock()
+		return
+	}
+
+	// TLS response path.
+	stream := d.lookupH1Stream(key)
+	if stream == nil {
+		return
+	}
+
+	var toEmit []h1Emitted
+
+	stream.mu.Lock()
+	stream.lastSeen = time.Now()
+
+	// If the server already responded (e.g. 417/413 rejecting Expect: 100-continue
+	// or an aborted upload) while the request is still waiting for body bytes in
+	// reqBuf, promote the buffered request headers into pending now.
+	if len(stream.pending) == 0 && len(stream.reqBuf) > 0 && bytes.HasPrefix(payload, []byte("HTTP/")) {
+		reqInfo := info
+		reqInfo.isRequest = true
+		appendH1PendingLocked(stream, d.parseH1Requests(reqInfo, stream.reqBuf, stream.reqBufTS))
+		stream.reqBuf = stream.reqBuf[:0]
+	}
+
+	if len(stream.pending) == 0 {
+		stream.respBuf = stream.respBuf[:0]
+		stream.skipRespBytes = 0
+		stream.mu.Unlock()
+		return
+	}
+
+	if stream.skipRespBytes > 0 {
+		if bytes.HasPrefix(payload, []byte("HTTP/")) {
+			stream.skipRespBytes = 0
+		} else if int64(len(payload)) <= stream.skipRespBytes {
+			stream.skipRespBytes -= int64(len(payload))
+			stream.mu.Unlock()
+			return
+		} else {
+			payload = payload[stream.skipRespBytes:]
+			stream.skipRespBytes = 0
+		}
+	}
+
+	// If a new response begins while a previous incomplete response is still
+	// buffered, flush the previous response before buffering the new one.
+	if len(stream.respBuf) > 0 && bytes.HasPrefix(payload, []byte("HTTP/")) {
+		prevInfo := info
+		if !stream.respBufTS.IsZero() {
+			prevInfo.timestamp = stream.respBufTS
+		}
+		d.consumeH1ResponsesLocked(stream, key, stream.respBuf, prevInfo, &toEmit)
+		stream.respBuf = stream.respBuf[:0]
+	}
+
+	if len(stream.respBuf) == 0 {
+		if !bytes.HasPrefix(payload, []byte("HTTP/")) {
+			stream.mu.Unlock()
+			goto emit
+		}
+		stream.respBufTS = info.timestamp
+	}
+
+	if rem := maxH1ReasmBuf - len(stream.respBuf); rem > 0 {
+		toCopy := payload
+		if len(toCopy) > rem {
+			toCopy = toCopy[:rem]
+		}
+		stream.respBuf = append(stream.respBuf, toCopy...)
+	}
+
+	for len(stream.respBuf) > 0 && len(stream.pending) > 0 {
+		if !bytes.HasPrefix(stream.respBuf, []byte("HTTP/")) {
+			stream.respBuf = stream.respBuf[:0]
+			break
+		}
+		noBody := stream.pending[0].method == "HEAD"
+		ready, consumeLen, skipAfter := h1InspectMessage(stream.respBuf, d.cfg.MaxBodySize, noBody)
+		if !ready {
+			break
+		}
+		d.consumeH1ResponsesLocked(stream, key, stream.respBuf[:consumeLen], info, &toEmit)
+		if consumeLen >= len(stream.respBuf) {
+			stream.respBuf = stream.respBuf[:0]
+		} else {
+			stream.respBuf = append(stream.respBuf[:0], stream.respBuf[consumeLen:]...)
+			stream.respBufTS = info.timestamp
+		}
+		if skipAfter > 0 {
+			stream.skipRespBytes = skipAfter
+			break
+		}
+	}
+	stream.mu.Unlock()
+
+emit:
+	if d.handler != nil {
+		for _, item := range toEmit {
+			d.log.Debugf("[TLS][HTTP1] EMIT event key=%s seq=%d method=%s url=%s status=%d",
+				key, item.seq, item.evt.GetRequest().GetMethod(), item.evt.GetRequest().GetPath(), item.evt.GetResponse().GetStatusCode())
+			d.handler(item.evt, item.seq)
+		}
+	}
+}
+
+func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
+	if info.isSSL {
+		d.handleHTTP1TLS(info, payload)
+		return
+	}
+
+	key := info.connKey()
+
+	if info.isRequest {
+		parsed := d.parseH1Requests(info, payload, info.timestamp)
+		if len(parsed) == 0 {
+			return
+		}
+
+		stream := d.getH1Stream(key)
+		stream.mu.Lock()
+		appendH1PendingLocked(stream, parsed)
+		stream.mu.Unlock()
+		return
+	}
+
+	// Response path: only meaningful if a request is already pending.
+	stream := d.lookupH1Stream(key)
+	if stream == nil {
+		return
+	}
+
+	var toEmit []h1Emitted
+
+	stream.mu.Lock()
+	d.consumeH1ResponsesLocked(stream, key, payload, info, &toEmit)
 	stream.mu.Unlock()
 
 	if d.handler != nil {
@@ -941,8 +1262,10 @@ type h2Stream struct {
 	grpcStatus   int32
 	grpcMessage  string
 
-	reqBodyBuf  bytes.Buffer
-	respBodyBuf bytes.Buffer
+	reqBodyBuf    bytes.Buffer
+	respBodyBuf   bytes.Buffer
+	reqTruncated  bool
+	respTruncated bool
 }
 
 func (d *Dissector) getH2Conn_locked(key connKey) *h2Conn {
@@ -1274,18 +1597,26 @@ func (d *Dissector) processH2Data(conn *h2Conn, f *http2.DataFrame, info streamI
 	d.log.Debugf("[TLS][HTTP2] DATA key=%s streamID=%d isReq=%v len=%d endStream=%v", conn.key, f.StreamID, info.isRequest, len(data), f.StreamEnded())
 
 	if info.isRequest {
-		if rem := d.cfg.MaxBodySize - s.reqBodyBuf.Len(); rem > 0 {
+		rem := d.cfg.MaxBodySize - s.reqBodyBuf.Len()
+		if rem > 0 {
 			if len(data) > rem {
 				data = data[:rem]
+				s.reqTruncated = true
 			}
 			s.reqBodyBuf.Write(data)
+		} else if len(data) > 0 {
+			s.reqTruncated = true
 		}
 	} else {
-		if rem := d.cfg.MaxBodySize - s.respBodyBuf.Len(); rem > 0 {
+		rem := d.cfg.MaxBodySize - s.respBodyBuf.Len()
+		if rem > 0 {
 			if len(data) > rem {
 				data = data[:rem]
+				s.respTruncated = true
 			}
 			s.respBodyBuf.Write(data)
+		} else if len(data) > 0 {
+			s.respTruncated = true
 		}
 		if f.StreamEnded() {
 			d.emitH2Event(s, info.timestamp)
@@ -1384,6 +1715,12 @@ func (d *Dissector) emitH2Event(s *h2Stream, respTs time.Time) {
 			respBodyStr = base64.StdEncoding.EncodeToString(s.respBodyBuf.Bytes())
 		}
 	}
+	if s.reqTruncated && reqBodyStr != "" && !strings.HasSuffix(reqBodyStr, bodyTruncatedSuffix) {
+		reqBodyStr += bodyTruncatedSuffix
+	}
+	if s.respTruncated && respBodyStr != "" && !strings.HasSuffix(respBodyStr, bodyTruncatedSuffix) {
+		respBodyStr += bodyTruncatedSuffix
+	}
 
 	var latencyMs uint32
 	if !s.ts.IsZero() && !respTs.IsZero() {
@@ -1440,25 +1777,60 @@ func headersToMap(hdr http.Header) map[string]string {
 	return m
 }
 
-func (d *Dissector) readBody(body io.ReadCloser) string {
+const bodyTruncatedSuffix = "... [truncated]"
+
+func (d *Dissector) readBody(body io.ReadCloser, contentLength int64) string {
 	if body == nil {
 		return ""
 	}
 	defer body.Close()
-	lr := io.LimitReader(body, int64(d.cfg.MaxBodySize))
+	limit := int64(d.cfg.MaxBodySize)
+	if limit <= 0 {
+		limit = 4096
+	}
+	// Read up to limit+1 bytes so we can distinguish an exact-length body from
+	// a body truncated at MaxBodySize.
+	lr := io.LimitReader(body, limit+1)
 	b, err := io.ReadAll(lr)
+	truncated := false
+	if int64(len(b)) > limit {
+		b = b[:limit]
+		truncated = true
+	}
 	if err != nil {
 		if len(b) > 0 && errors.Is(err, io.ErrUnexpectedEOF) {
-			return string(b)
+			truncated = true
+		} else if len(b) == 0 {
+			return ""
+		} else {
+			return ""
 		}
+	}
+	if !truncated && contentLength > 0 && int64(len(b)) < contentLength && len(b) > 0 {
+		truncated = true
+	}
+	if len(b) == 0 {
 		return ""
+	}
+	if truncated {
+		return string(b) + bodyTruncatedSuffix
 	}
 	return string(b)
 }
 
 func capString(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	if strings.HasSuffix(s, bodyTruncatedSuffix) {
+		raw := s[:len(s)-len(bodyTruncatedSuffix)]
+		if len(raw) > max {
+			return raw[:max] + bodyTruncatedSuffix
+		}
+		return s
+	}
 	if len(s) > max {
-		return s[:max]
+		return s[:max] + bodyTruncatedSuffix
 	}
 	return s
 }

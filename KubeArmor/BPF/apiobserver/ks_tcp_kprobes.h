@@ -108,10 +108,12 @@ ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
     return;
 
   /* Promote pending read/write FD now that tcp_sendmsg/tcp_recvmsg confirmed
-   * it belongs to a real TCP socket (not a file/pipe). */
+   * it belongs to a real TCP socket (not a file/pipe), then delete it so it
+   * cannot leak into a subsequent syscall on the same thread. */
   __u32 *pending_fd = bpf_map_lookup_elem(&ks_pending_socket_fd, &id);
   if (pending_fd != NULL && *pending_fd > 2) {
     __u32 fd = *pending_fd;
+    bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd(fd);
     __u64 key = ((__u64)tgid << 32) | fd;
     bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);

@@ -53,6 +53,7 @@ struct ks_ssl_info {
   __u64     created_at_nano;  /* for TTL-based staleness check */
   struct ks_address_info address_info;
   uintptr_t count_ptr;        /* for SSL_write_ex/SSL_read_ex: pointer to output length */
+  uintptr_t ssl_ptr;          /* OpenSSL SSL* pointer for per-connection FD binding */
   __u8      in_flight;        /* 1 while inside SSL_read/SSL_write, 0 after return */
   __u8      _pad_inflight[7];
 };

@@ -142,6 +142,23 @@ struct {
   __type(value, __u32);
 } ks_tgid_last_socket_fd SEC(".maps");
 
+/* Per-SSL* pointer to socket FD binding: (tgid, ssl_ptr) → fd.
+ * Prevents concurrent memory-BIO connections (e.g., Node.js event loop
+ * serving multiple clients) from cross-attributing SSL_write/SSL_read to
+ * another client's FD via ks_pid_last_socket_fd. */
+struct ks_ssl_ptr_key {
+  __u64 ssl_ptr;
+  __u32 tgid;
+  __u32 pad;
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, KS_MAX_ENTRIES_LRU_HASH);
+  __type(key, struct ks_ssl_ptr_key);
+  __type(value, __u32);
+} ks_ssl_to_fd SEC(".maps");
+
 
 /* ks_go_tls_symaddrs — per-TGID Go TLS struct layout offsets.
  * Populated by userspace scanner (goprobe.ScanBinary) with values

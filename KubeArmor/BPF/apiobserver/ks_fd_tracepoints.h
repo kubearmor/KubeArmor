@@ -100,10 +100,12 @@ static __always_inline void ks_handle_read(void *ctx, __u64 fd, int is_socket_sy
 
   ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_read_context);
 
-  /* For socket-only syscalls (recvfrom/recvmsg), cache immediately.
+  /* For socket-only syscalls (recvfrom/recvmsg), cache immediately and clear
+   * any stale pending FD from an earlier readv/writev on this thread.
    * For generic read/readv, stash as pending and let tcp_recvmsg promote it
    * once confirmed to be a TCP socket (prevents file/log FDs clobbering). */
   if (is_socket_syscall) {
+    bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd((__u32)fd);
   } else {
     ks_stash_pending_fd(id, (__u32)fd);
@@ -124,6 +126,7 @@ static __always_inline void ks_handle_write(void *ctx, __u64 fd, int is_socket_s
   ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_write_context);
 
   if (is_socket_syscall) {
+    bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd((__u32)fd);
   } else {
     ks_stash_pending_fd(id, (__u32)fd);
@@ -207,7 +210,7 @@ int ks_sys_enter_recvmsg(struct ks_sys_enter_sendmsg_recvmsg_ctx *ctx) {
   return 0;
 }
 
-/* ---- readv / writev support (Java NIO vectored I/O) ---- */
+/* ---- readv / writev support (Java NIO / Node.js vectored I/O) ---- */
 
 struct ks_sys_enter_rwv_ctx {
   __u64 __unused_syscall_header;
@@ -226,5 +229,25 @@ int ks_sys_enter_writev(struct ks_sys_enter_rwv_ctx *ctx) {
 SEC("tracepoint/syscalls/sys_enter_readv")
 int ks_sys_enter_readv(struct ks_sys_enter_rwv_ctx *ctx) {
   ks_handle_read(ctx, ctx->fd, 0);
+  return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_writev")
+int ks_sys_exit_writev(struct ks_sys_exit_rw_ctx *ctx) {
+  __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid((__u32)(id >> 32)))
+    return 0;
+  bpf_map_delete_elem(&ks_go_kernel_write_context, &id);
+  bpf_map_delete_elem(&ks_pending_socket_fd, &id);
+  return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_readv")
+int ks_sys_exit_readv(struct ks_sys_exit_rw_ctx *ctx) {
+  __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid((__u32)(id >> 32)))
+    return 0;
+  bpf_map_delete_elem(&ks_go_kernel_read_context, &id);
+  bpf_map_delete_elem(&ks_pending_socket_fd, &id);
   return 0;
 }

@@ -106,8 +106,16 @@ type apiObserverKsSslInfo struct {
 	CreatedAtNano uint64
 	AddressInfo   apiObserverKsAddressInfo
 	CountPtr      uint64
+	SslPtr        uint64
 	InFlight      uint8
 	PadInflight   [7]uint8
+}
+
+type apiObserverKsSslPtrKey struct {
+	_      structs.HostLayout
+	SslPtr uint64
+	Tgid   uint32
+	Pad    uint32
 }
 
 type apiObserverKsTlsChunk struct {
@@ -165,6 +173,7 @@ const (
 	apiObserverMapKsOpensslWriteContext      = "ks_openssl_write_context"
 	apiObserverMapKsPendingSocketFd          = "ks_pending_socket_fd"
 	apiObserverMapKsPidLastSocketFd          = "ks_pid_last_socket_fd"
+	apiObserverMapKsSslToFd                  = "ks_ssl_to_fd"
 	apiObserverMapKsTgidLastSocketFd         = "ks_tgid_last_socket_fd"
 	apiObserverMapKsTrackedTgids             = "ks_tracked_tgids"
 	apiObserverMapKubearmorAlertThrottle     = "kubearmor_alert_throttle"
@@ -212,7 +221,9 @@ const (
 	apiObserverProgKsSysExitAccept4          = "ks_sys_exit_accept4"
 	apiObserverProgKsSysExitConnect          = "ks_sys_exit_connect"
 	apiObserverProgKsSysExitRead             = "ks_sys_exit_read"
+	apiObserverProgKsSysExitReadv            = "ks_sys_exit_readv"
 	apiObserverProgKsSysExitWrite            = "ks_sys_exit_write"
+	apiObserverProgKsSysExitWritev           = "ks_sys_exit_writev"
 	apiObserverVarKsInvalidFd                = "ks_invalid_fd"
 )
 
@@ -292,7 +303,9 @@ type apiObserverProgramSpecs struct {
 	KsSysExitAccept4       *ebpf.ProgramSpec `ebpf:"ks_sys_exit_accept4"`
 	KsSysExitConnect       *ebpf.ProgramSpec `ebpf:"ks_sys_exit_connect"`
 	KsSysExitRead          *ebpf.ProgramSpec `ebpf:"ks_sys_exit_read"`
+	KsSysExitReadv         *ebpf.ProgramSpec `ebpf:"ks_sys_exit_readv"`
 	KsSysExitWrite         *ebpf.ProgramSpec `ebpf:"ks_sys_exit_write"`
+	KsSysExitWritev        *ebpf.ProgramSpec `ebpf:"ks_sys_exit_writev"`
 }
 
 // apiObserverMapSpecs contains maps before they are loaded into the kernel.
@@ -329,6 +342,7 @@ type apiObserverMapSpecs struct {
 	KsOpensslWriteContext      *ebpf.MapSpec `ebpf:"ks_openssl_write_context"`
 	KsPendingSocketFd          *ebpf.MapSpec `ebpf:"ks_pending_socket_fd"`
 	KsPidLastSocketFd          *ebpf.MapSpec `ebpf:"ks_pid_last_socket_fd"`
+	KsSslToFd                  *ebpf.MapSpec `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.MapSpec `ebpf:"ks_tgid_last_socket_fd"`
 	KsTrackedTgids             *ebpf.MapSpec `ebpf:"ks_tracked_tgids"`
 	KubearmorAlertThrottle     *ebpf.MapSpec `ebpf:"kubearmor_alert_throttle"`
@@ -401,6 +415,7 @@ type apiObserverMaps struct {
 	KsOpensslWriteContext      *ebpf.Map `ebpf:"ks_openssl_write_context"`
 	KsPendingSocketFd          *ebpf.Map `ebpf:"ks_pending_socket_fd"`
 	KsPidLastSocketFd          *ebpf.Map `ebpf:"ks_pid_last_socket_fd"`
+	KsSslToFd                  *ebpf.Map `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.Map `ebpf:"ks_tgid_last_socket_fd"`
 	KsTrackedTgids             *ebpf.Map `ebpf:"ks_tracked_tgids"`
 	KubearmorAlertThrottle     *ebpf.Map `ebpf:"kubearmor_alert_throttle"`
@@ -448,6 +463,7 @@ func (m *apiObserverMaps) Close() error {
 		m.KsOpensslWriteContext,
 		m.KsPendingSocketFd,
 		m.KsPidLastSocketFd,
+		m.KsSslToFd,
 		m.KsTgidLastSocketFd,
 		m.KsTrackedTgids,
 		m.KubearmorAlertThrottle,
@@ -509,7 +525,9 @@ type apiObserverPrograms struct {
 	KsSysExitAccept4       *ebpf.Program `ebpf:"ks_sys_exit_accept4"`
 	KsSysExitConnect       *ebpf.Program `ebpf:"ks_sys_exit_connect"`
 	KsSysExitRead          *ebpf.Program `ebpf:"ks_sys_exit_read"`
+	KsSysExitReadv         *ebpf.Program `ebpf:"ks_sys_exit_readv"`
 	KsSysExitWrite         *ebpf.Program `ebpf:"ks_sys_exit_write"`
+	KsSysExitWritev        *ebpf.Program `ebpf:"ks_sys_exit_writev"`
 }
 
 func (p *apiObserverPrograms) Close() error {
@@ -548,7 +566,9 @@ func (p *apiObserverPrograms) Close() error {
 		p.KsSysExitAccept4,
 		p.KsSysExitConnect,
 		p.KsSysExitRead,
+		p.KsSysExitReadv,
 		p.KsSysExitWrite,
+		p.KsSysExitWritev,
 	)
 }
 

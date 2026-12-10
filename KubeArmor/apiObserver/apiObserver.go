@@ -511,6 +511,14 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 			"syscalls", "sys_exit_write", ao.objs.KsSysExitWrite,
 			[]string{"__x64_sys_write", "ksys_write", "__arm64_sys_write"},
 		},
+		{
+			"syscalls", "sys_exit_readv", ao.objs.KsSysExitReadv,
+			[]string{"__x64_sys_readv", "__arm64_sys_readv"},
+		},
+		{
+			"syscalls", "sys_exit_writev", ao.objs.KsSysExitWritev,
+			[]string{"__x64_sys_writev", "__arm64_sys_writev"},
+		},
 	}
 
 	for _, tp := range fdExitProbes {
@@ -821,12 +829,21 @@ func sanitizeBody(s string) string {
 	if s == "" {
 		return ""
 	}
+	const truncSuffix = "... [truncated]"
+	truncated := strings.HasSuffix(s, truncSuffix)
+	raw := s
+	if truncated {
+		raw = s[:len(s)-len(truncSuffix)]
+	}
 	// Check if body has non-printable or high bytes (binary indicator).
 	// Control chars (< 0x20, excluding tab/LF/CR) or high bytes (>= 0x80)
 	// indicate binary content (protobuf, compressed data, etc.).
-	for _, b := range []byte(s) {
+	for _, b := range []byte(raw) {
 		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b >= 0x80 {
-			return fmt.Sprintf("[binary, %d bytes]", len(s))
+			if truncated {
+				return fmt.Sprintf("[binary, %d bytes, truncated]", len(raw))
+			}
+			return fmt.Sprintf("[binary, %d bytes]", len(raw))
 		}
 	}
 	return sanitizeUTF8(s)

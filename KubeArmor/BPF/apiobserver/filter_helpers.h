@@ -22,15 +22,9 @@ static __attribute__((always_inline)) int is_http_traffic(const char *buf,
 }
 
 /*
- * is_health_check — trie-based, zero false positives
- *
- * Paths filtered:
- *   /debug    
- *   /health  
- *   /livez   
- *   /metrics 
- *   /ping   
- *   /readyz
+ * is_health_check — optional BPF trie helper (currently unused; health-probe
+ * filtering runs in userspace filter.Filterer.IsHealthProbe for /healthz,
+ * /readyz, /livez, /health and kube-probe/ / GoogleHC/ User-Agents).
  */
 static __attribute__((always_inline)) int is_health_check(const char *buf, u32 len) {
   if (len < 16) {
