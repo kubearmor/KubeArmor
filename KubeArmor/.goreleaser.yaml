@@ -50,6 +50,9 @@ archives:
       - src: ./packaging/kubearmor.service
         dst: /usr/lib/systemd/system/
         strip_parent: true
+      - src: ./packaging/logrotate/kubearmor
+        dst: /etc/logrotate.d/
+        strip_parent: true
 
 nfpms:
   - id: "kubearmor"
@@ -71,16 +74,23 @@ nfpms:
     contents:
       - dst: /opt/kubearmor
         type: dir
+      - dst: /var/log/kubearmor
+        type: dir
+        file_info:
+          mode: 0750
       - src: ./BPF/*
         dst: /opt/kubearmor/BPF
       - src: ./templates/*
         dst: /opt/kubearmor/templates/
       - src: ./packaging/kubearmor.yaml
         dst: /opt/kubearmor/kubearmor.yaml
-        type: config
+        type: config|noreplace
       - src: ./packaging/kubearmor.service
         dst: /usr/lib/systemd/system/kubearmor.service
         type: config
+      - src: ./packaging/logrotate/kubearmor
+        dst: /etc/logrotate.d/kubearmor
+        type: config|noreplace
       - src: /opt/kubearmor/kubearmor
         dst: /usr/local/bin/kubearmor
         type: symlink
@@ -94,6 +104,7 @@ nfpms:
           - clang
           - llvm
           - linux-headers-generic
+          - logrotate
       rpm:
         recommends:
           - make
@@ -103,3 +114,4 @@ nfpms:
           - kernel-devel
           - policycoreutils-devel
           - setools-console
+          - logrotate

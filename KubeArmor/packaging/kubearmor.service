@@ -6,6 +6,9 @@ User=root
 KillMode=process
 WorkingDirectory=/opt/kubearmor/
 ExecStart=/opt/kubearmor/kubearmor
+LogsDirectory=kubearmor
+LogsDirectoryMode=0750
+UMask=0027
 Restart=always
 RestartSec=10
 
