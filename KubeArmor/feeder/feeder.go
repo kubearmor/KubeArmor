@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	apipb "github.com/accuknox/SentryFlow/protobuf/golang"
+	apipb "github.com/kubearmor/api-events-proto/golang"
 	"github.com/google/uuid"
 	pb "github.com/kubearmor/KubeArmor/protobuf"
 	"google.golang.org/grpc"

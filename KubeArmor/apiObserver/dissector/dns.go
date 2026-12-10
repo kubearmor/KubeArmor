@@ -8,16 +8,80 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
+	pb "github.com/kubearmor/api-events-proto/golang"
 )
 
 // dnsBuilderPool reuses strings.Builder instances across parseDNSName calls
 // to eliminate the []string + strings.Join allocation hot path.
 var dnsBuilderPool = sync.Pool{New: func() any { return new(strings.Builder) }}
 
-// processDNS attempts to parse the payload as a DNS query or response
-// and emits an APIEvent if successful.
+const maxDNSPending = 4096
+
+type dnsKey struct {
+	clientIP   string
+	serverIP   string
+	clientPort uint16
+	txID       uint16
+	qtype      uint16
+	proto      uint8
+}
+
+type dnsPendingEntry struct {
+	ts         time.Time
+	clientIP   string
+	clientPort uint16
+	serverIP   string
+	serverPort uint16
+	protoStr   string
+	queryName  string
+	queryType  string
+	txID       uint16
+}
+
+// flushExpiredDNS emits any pending DNS queries that did not receive a
+// response within maxAge (e.g. server timeout / blackhole) as query-only
+// events, keeping the pending map bounded.
+func (d *Dissector) flushExpiredDNS(maxAge time.Duration) {
+	now := time.Now()
+	var expired []dnsPendingEntry
+
+	d.dnsMu.Lock()
+	for k, entry := range d.dnsPending {
+		if maxAge == 0 || now.Sub(entry.ts) >= maxAge {
+			expired = append(expired, entry)
+			delete(d.dnsPending, k)
+		}
+	}
+	d.dnsMu.Unlock()
+
+	if d.handler == nil {
+		return
+	}
+	for _, entry := range expired {
+		evt := &pb.APIEvent{
+			Source: &pb.Workload{
+				Ip:   entry.clientIP,
+				Port: int32(entry.clientPort),
+			},
+			Destination: &pb.Workload{
+				Ip:   entry.serverIP,
+				Port: int32(entry.serverPort),
+			},
+			Protocol: entry.protoStr,
+			DnsRequest: &pb.DNSRequest{
+				QueryName: entry.queryName,
+				QueryType: entry.queryType,
+			},
+		}
+		d.handler(evt, uint64(entry.txID))
+	}
+}
+
+// processDNS attempts to parse the payload as a DNS query or response,
+// correlates queries with responses by (client, server, transactionID, qtype),
+// and emits a paired APIEvent (with DnsRequest, DnsResponse, and LatencyMs).
 // For UDP, payload is the DNS message.
 // For TCP, the first 2 bytes are the length of the DNS message, followed by the message.
 func (d *Dissector) processDNS(info streamInfo, payload []byte) {
@@ -36,7 +100,7 @@ func (d *Dissector) processDNS(info streamInfo, payload []byte) {
 		return // Too short for DNS header
 	}
 
-	// transactionID := binary.BigEndian.Uint16(payload[0:2])
+	transactionID := binary.BigEndian.Uint16(payload[0:2])
 	flags := binary.BigEndian.Uint16(payload[2:4])
 	qdcount := binary.BigEndian.Uint16(payload[4:6])
 	ancount := binary.BigEndian.Uint16(payload[6:8])
@@ -64,64 +128,119 @@ func (d *Dissector) processDNS(info streamInfo, payload []byte) {
 	if info.proto == 6 {
 		protoStr = "DNS/TCP"
 	}
+	qtypeStr := dnsTypeToString(qtype)
 
-	evt := &pb.APIEvent{
-		Source: &pb.Workload{
-			Ip:   info.srcIP,
-			Port: int32(info.srcPort),
-		},
-		Destination: &pb.Workload{
-			Ip:   info.dstIP,
-			Port: int32(info.dstPort),
-		},
-		Protocol: protoStr,
+	ts := info.timestamp
+	if ts.IsZero() {
+		ts = time.Now()
 	}
 
 	if !isResponse {
-		evt.DnsRequest = &pb.DNSRequest{
+		key := dnsKey{
+			clientIP:   info.srcIP,
+			serverIP:   info.dstIP,
+			clientPort: info.srcPort,
+			txID:       transactionID,
+			qtype:      qtype,
+			proto:      info.proto,
+		}
+		d.dnsMu.Lock()
+		if d.dnsPending == nil {
+			d.dnsPending = make(map[dnsKey]dnsPendingEntry)
+		}
+		if len(d.dnsPending) < maxDNSPending {
+			d.dnsPending[key] = dnsPendingEntry{
+				ts:         ts,
+				clientIP:   info.srcIP,
+				clientPort: info.srcPort,
+				serverIP:   info.dstIP,
+				serverPort: info.dstPort,
+				protoStr:   protoStr,
+				queryName:  queryName,
+				queryType:  qtypeStr,
+				txID:       transactionID,
+			}
+		}
+		d.dnsMu.Unlock()
+		return
+	}
+
+	// Response path: client is dst, DNS server is src.
+	clientIP, clientPort := info.dstIP, info.dstPort
+	serverIP, serverPort := info.srcIP, info.srcPort
+	key := dnsKey{
+		clientIP:   clientIP,
+		serverIP:   serverIP,
+		clientPort: clientPort,
+		txID:       transactionID,
+		qtype:      qtype,
+		proto:      info.proto,
+	}
+
+	var latencyMs uint32
+	d.dnsMu.Lock()
+	if pending, ok := d.dnsPending[key]; ok {
+		delete(d.dnsPending, key)
+		if !pending.ts.IsZero() && ts.After(pending.ts) {
+			latencyMs = uint32(ts.Sub(pending.ts).Milliseconds())
+		}
+	}
+	d.dnsMu.Unlock()
+
+	rcode := int32(flags & 0x000F)
+	rcodeName := dnsRCodeToString(rcode)
+
+	var ips []string
+	for i := 0; i < int(ancount) && offset < len(payload); i++ {
+		// The RR owner name is not needed — just skip it (no allocation).
+		newOffset, ok := skipDNSName(payload, offset)
+		if !ok {
+			break
+		}
+		offset = newOffset
+		if offset+10 > len(payload) {
+			break
+		}
+		rtype := binary.BigEndian.Uint16(payload[offset : offset+2])
+		rdlength := int(binary.BigEndian.Uint16(payload[offset+8 : offset+10]))
+		offset += 10
+
+		if offset+rdlength > len(payload) {
+			break
+		}
+		rdata := payload[offset : offset+rdlength]
+		if rtype == 1 && rdlength == 4 { // A record
+			ips = append(ips, parseIPv4(rdata))
+		} else if rtype == 28 && rdlength == 16 { // AAAA record
+			ips = append(ips, parseIPv6(rdata))
+		}
+		offset += rdlength
+	}
+
+	evt := &pb.APIEvent{
+		Source: &pb.Workload{
+			Ip:   clientIP,
+			Port: int32(clientPort),
+		},
+		Destination: &pb.Workload{
+			Ip:   serverIP,
+			Port: int32(serverPort),
+		},
+		Protocol:  protoStr,
+		LatencyMs: latencyMs,
+		DnsRequest: &pb.DNSRequest{
 			QueryName: queryName,
-			QueryType: dnsTypeToString(qtype),
-		}
-	} else {
-		rcode := int32(flags & 0x000F)
-		rcodeName := dnsRCodeToString(rcode)
-
-		var ips []string
-		for i := 0; i < int(ancount) && offset < len(payload); i++ {
-			// The RR owner name is not needed — just skip it (no allocation).
-			newOffset, ok := skipDNSName(payload, offset)
-			if !ok {
-				break
-			}
-			offset = newOffset
-			if offset+10 > len(payload) {
-				break
-			}
-			rtype := binary.BigEndian.Uint16(payload[offset : offset+2])
-			rdlength := int(binary.BigEndian.Uint16(payload[offset+8 : offset+10]))
-			offset += 10
-
-			if offset+rdlength > len(payload) {
-				break
-			}
-			rdata := payload[offset : offset+rdlength]
-			if rtype == 1 && rdlength == 4 { // A record
-				ips = append(ips, parseIPv4(rdata))
-			} else if rtype == 28 && rdlength == 16 { // AAAA record
-				ips = append(ips, parseIPv6(rdata))
-			}
-			offset += rdlength
-		}
-
-		evt.DnsResponse = &pb.DNSResponse{
+			QueryType: qtypeStr,
+		},
+		DnsResponse: &pb.DNSResponse{
 			Rcode:       rcode,
 			RcodeName:   rcodeName,
 			ResolvedIps: ips,
-		}
+		},
 	}
 
 	if d.handler != nil {
-		d.handler(evt)
+		d.handler(evt, uint64(transactionID))
 	}
 }
 

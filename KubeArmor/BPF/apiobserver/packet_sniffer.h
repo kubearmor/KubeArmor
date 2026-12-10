@@ -204,20 +204,22 @@ static __noinline int ka_save_packet(struct __sk_buff *skb, __u64 cgroup_id,
             if (bpf_skb_load_bytes(skb, i * PKT_PART_LEN, &p->buf[0], PKT_PART_LEN) != 0)
                 return 1;
         } else {
-            __u16 sub_len = (__u16)plen;
-            if (sub_len < 1 || sub_len >= PKT_PART_LEN)
+            if (plen == 0 || plen >= PKT_PART_LEN)
                 return 1;
-            sub_len -= 1;
-            if (sub_len + 1 < sizeof(p->buf)) {
-                if (bpf_skb_load_bytes(skb, i * PKT_PART_LEN, &p->buf[0], sub_len + 1) != 0)
-                    return 1;
-            }
+            __u64 rem = (__u64)(plen - 1);
+            asm volatile("" : "+r"(rem));
+            rem &= 0xFFF;
+            if (rem >= PKT_PART_LEN - 1)
+                return 1;
+            rem += 1;
+            if (bpf_skb_load_bytes(skb, i * PKT_PART_LEN, &p->buf[0], rem) != 0)
+                return 1;
         }
 
         /* Emit only header + actual chunk payload bytes (not full 4128B). */
-        __u32 out_size = (__u32)offsetof(struct ka_pkt, buf) + plen;
-        if (out_size > sizeof(struct ka_pkt))
-            out_size = sizeof(struct ka_pkt);
+        __u32 out_size = (__u32)offsetof(struct ka_pkt, buf) + (plen & 0xFFF);
+        if (out_size < (__u32)offsetof(struct ka_pkt, buf) || out_size > sizeof(struct ka_pkt))
+            return 1;
         long err = bpf_perf_event_output(skb, &ka_pkts_buffer, BPF_F_CURRENT_CPU,
                                          p, out_size);
         if (err && !ret)

@@ -6,7 +6,7 @@ package apiobserver
 import (
 	"testing"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
+	pb "github.com/kubearmor/api-events-proto/golang"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/filter"
 	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
@@ -95,7 +95,7 @@ func TestFilterAndEmitDropsHTTP1KubeProbeAndBlockedNamespace(t *testing.T) {
 		},
 		Response: &pb.Response{StatusCode: 200},
 		Protocol: "HTTP/1.1",
-	})
+	}, 1)
 
 	// 2. Cross-namespace request to a blocked namespace must be dropped.
 	ao.filterAndEmitFromDissector(&pb.APIEvent{
@@ -108,27 +108,46 @@ func TestFilterAndEmitDropsHTTP1KubeProbeAndBlockedNamespace(t *testing.T) {
 		},
 		Response: &pb.Response{StatusCode: 200},
 		Protocol: "HTTP/1.1",
-	})
+	}, 1)
 
-	// 3. Normal request between allowed namespaces must pass.
+	// 3. Excluded port (G5b TLS port exclusion) must be dropped in userspace.
+	excluded := map[uint16]struct{}{443: {}}
+	ao.excludedPorts.Store(&excluded)
 	ao.filterAndEmitFromDissector(&pb.APIEvent{
-		Source:      &pb.Workload{Ip: "10.0.0.1", Port: 40002},
-		Destination: &pb.Workload{Ip: "10.0.0.3", Port: 80},
+		Source:      &pb.Workload{Ip: "10.0.0.1", Port: 40005},
+		Destination: &pb.Workload{Ip: "10.0.0.3", Port: 443},
 		Request: &pb.Request{
 			Method:  "GET",
-			Path:    "/api/ok",
+			Path:    "/tls-excluded",
 			Headers: map[string]string{"User-Agent": "curl/8.0"},
 		},
 		Response: &pb.Response{StatusCode: 200},
-		Protocol: "HTTP/1.1",
-	})
+		Protocol: "HTTP/2",
+	}, 1)
+
+	// 4. Normal request between allowed namespaces must pass; repeated request
+	//    on the same connection with a different seqID (B9/C2/D6) must also pass,
+	//    while duplicate with same seqID must be dropped.
+	for _, seq := range []uint64{1, 1, 2} {
+		ao.filterAndEmitFromDissector(&pb.APIEvent{
+			Source:      &pb.Workload{Ip: "10.0.0.1", Port: 40002},
+			Destination: &pb.Workload{Ip: "10.0.0.3", Port: 80},
+			Request: &pb.Request{
+				Method:  "GET",
+				Path:    "/api/ok",
+				Headers: map[string]string{"User-Agent": "curl/8.0"},
+			},
+			Response: &pb.Response{StatusCode: 200},
+			Protocol: "HTTP/1.1",
+		}, seq)
+	}
 
 	ao.eventBufMu.Lock()
 	defer ao.eventBufMu.Unlock()
-	if len(ao.eventBuf) != 1 {
-		t.Fatalf("expected exactly 1 buffered event, got %d", len(ao.eventBuf))
+	if len(ao.eventBuf) != 2 {
+		t.Fatalf("expected 2 buffered events (seq 1 + seq 2, duplicate seq 1 dropped), got %d", len(ao.eventBuf))
 	}
-	if ao.eventBuf[0].Request.Path != "/api/ok" {
-		t.Errorf("buffered event path = %q, want /api/ok", ao.eventBuf[0].Request.Path)
+	if ao.eventBuf[0].Request.Path != "/api/ok" || ao.eventBuf[1].Request.Path != "/api/ok" {
+		t.Errorf("unexpected buffered event paths: %+v", ao.eventBuf)
 	}
 }

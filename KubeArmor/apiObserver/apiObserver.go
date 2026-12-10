@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
+	pb "github.com/kubearmor/api-events-proto/golang"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
@@ -118,6 +118,10 @@ type APIObserver struct {
 	blockedNamespaces []string // K8s namespaces to block (blocklist mode)
 	nsCgroupCache     sync.Map // containerID → cgroupID (uint64) for removal cleanup
 
+	// Runtime-updated excluded ports set (mirrors BPF port_exclusion_map for
+	// userspace filtering on TLS connections whose ports came via /proc fallback).
+	excludedPorts atomic.Pointer[map[uint16]struct{}]
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -203,9 +207,9 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 		MaxBodySize: 16384,
 		NodeName:    ao.nodeName,
 	}
-	ao.dissect = dissector.New(func(evt *pb.APIEvent) {
+	ao.dissect = dissector.New(func(evt *pb.APIEvent, seqID uint64) {
 		atomic.AddInt64(&ao.dbgDissectorCalls, 1)
-		ao.filterAndEmitFromDissector(evt)
+		ao.filterAndEmitFromDissector(evt, seqID)
 	}, svcResolver, logger, dissectCfg)
 
 	// Initialize the PacketsPoller for plain traffic.
@@ -605,22 +609,33 @@ func (ao *APIObserver) attachKsFdTracepoints() error {
 // dissector pipeline into the existing filter + buffer pipeline.
 // It mirrors the final stages of the old enrichAndEmit without needing a
 // CorrelatedTrace or DataEvent (those are specific to the old stream pipeline).
-func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
+func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent, seqID uint64) {
 	if evt == nil {
 		return
 	}
 
-	// Loopback filter.
+	// Loopback and non-routable IP filter (consistent across plaintext & TLS).
 	srcIP := ""
 	dstIP := ""
+	srcPort := int32(0)
+	dstPort := int32(0)
 	if evt.Source != nil {
 		srcIP = evt.Source.Ip
+		srcPort = evt.Source.Port
 	}
 	if evt.Destination != nil {
 		dstIP = evt.Destination.Ip
+		dstPort = evt.Destination.Port
 	}
 	if ao.filterer.IsLoopbackTraffic(srcIP, dstIP) {
 		ao.Logger.Debugf("[FILTER] DROP loopback src=%s dst=%s", srcIP, dstIP)
+		return
+	}
+
+	// Userspace port exclusion (covers TLS connections whose ports were resolved
+	// via /proc fallback as well as runtime ConfigMap updates).
+	if ao.isPortExcluded(srcPort, dstPort) {
+		ao.Logger.Debugf("[FILTER] DROP excluded port src=%s:%d dst=%s:%d", srcIP, srcPort, dstIP, dstPort)
 		return
 	}
 
@@ -677,23 +692,38 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		}
 	}
 
+	srcNS, srcName := "", ""
+	if evt.Source != nil {
+		srcNS = evt.Source.Namespace
+		srcName = evt.Source.Name
+	}
+	dstNS, dstName := "", ""
+	if evt.Destination != nil {
+		dstNS = evt.Destination.Namespace
+		dstName = evt.Destination.Name
+	}
+
+	// Enforce KubeArmor's global untrackedNs list (default: kube-system, kubearmor)
+	// unless an endpoint is explicitly requested via apiAllowNamespaces.
+	explicitlyAllowed := ao.nsFilterMode == nsFilterAllowlist &&
+		((srcNS != "" && slices.Contains(ao.allowedNamespaces, srcNS)) ||
+			(dstNS != "" && slices.Contains(ao.allowedNamespaces, dstNS)))
+	if !explicitlyAllowed && !ao.filterer.ShouldTraceConnection(srcName, dstName, srcNS, dstNS) {
+		ao.Logger.Debugf("[FILTER] DROP untrackedNs srcNS=%q dstNS=%q src=%s dst=%s",
+			srcNS, dstNS, srcIP, dstIP)
+		return
+	}
+
 	// Userspace namespace allow/block enforcement (covers cross-namespace traffic
 	// where the peer's cgroup captured the packet or TLS chunk).
 	if ao.nsFilterMode != nsFilterDisabled {
-		srcNS := ""
-		dstNS := ""
-		if evt.Source != nil {
-			srcNS = evt.Source.Namespace
+		nsDst := dstNS
+		if nsDst == "" && evt.Destination != nil {
+			nsDst = namespaceFromServiceFQDN(evt.Destination.Ip)
 		}
-		if evt.Destination != nil {
-			dstNS = evt.Destination.Namespace
-			if dstNS == "" {
-				dstNS = namespaceFromServiceFQDN(evt.Destination.Ip)
-			}
-		}
-		if ao.shouldDropByNamespace(srcNS, dstNS) {
+		if ao.shouldDropByNamespace(srcNS, nsDst) {
 			ao.Logger.Debugf("[FILTER] DROP namespace srcNS=%q dstNS=%q mode=%d src=%s dst=%s",
-				srcNS, dstNS, ao.nsFilterMode, srcIP, dstIP)
+				srcNS, nsDst, ao.nsFilterMode, srcIP, dstIP)
 			return
 		}
 	}
@@ -703,17 +733,19 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 	if res := evt.GetResponse(); res != nil {
 		respStatus = strconv.FormatInt(int64(res.StatusCode), 10)
 	}
-	srcPort := int32(0)
-	dstPort := int32(0)
-	if evt.Source != nil {
-		srcPort = evt.Source.Port
+	dedupMethod, dedupPath := method, path
+	if dnsReq := evt.GetDnsRequest(); dnsReq != nil {
+		dedupMethod = dnsReq.QueryType
+		dedupPath = dnsReq.QueryName
+		if dnsResp := evt.GetDnsResponse(); dnsResp != nil {
+			respStatus = "R:" + strconv.FormatInt(int64(dnsResp.Rcode), 10)
+		} else {
+			respStatus = "Q"
+		}
 	}
-	if evt.Destination != nil {
-		dstPort = evt.Destination.Port
-	}
-	if ao.filterer.IsDuplicate(srcIP, dstIP, srcPort, dstPort, method, path, respStatus) {
-		ao.Logger.Debugf("[FILTER] DROP duplicate src=%s:%d dst=%s:%d method=%s path=%s status=%s",
-			srcIP, srcPort, dstIP, dstPort, method, path, respStatus)
+	if ao.filterer.IsDuplicate(srcIP, dstIP, srcPort, dstPort, seqID, dedupMethod, dedupPath, respStatus) {
+		ao.Logger.Debugf("[FILTER] DROP duplicate src=%s:%d dst=%s:%d seq=%d method=%s path=%s status=%s",
+			srcIP, srcPort, dstIP, dstPort, seqID, dedupMethod, dedupPath, respStatus)
 		return
 	}
 
@@ -726,8 +758,8 @@ func (ao *APIObserver) filterAndEmitFromDissector(evt *pb.APIEvent) {
 		}
 	}
 
-	ao.Logger.Debugf("[FILTER] PASS src=%s:%d dst=%s:%d method=%s path=%s status=%s protocol=%s",
-		srcIP, srcPort, dstIP, dstPort, method, path, respStatus, evt.Protocol)
+	ao.Logger.Debugf("[FILTER] PASS src=%s:%d dst=%s:%d seq=%d method=%s path=%s status=%s protocol=%s",
+		srcIP, srcPort, dstIP, dstPort, seqID, dedupMethod, dedupPath, respStatus, evt.Protocol)
 
 	atomic.AddInt64(&ao.dbgFilterPassed, 1)
 	ao.bufferEvent(evt)
@@ -1522,12 +1554,34 @@ func (ao *APIObserver) populateGoBPFMaps(target goprobe.GoUProbeTarget) {
 	}
 }
 
+// isPortExcluded returns true if either srcPort or dstPort is present in the
+// runtime excluded-ports set.
+func (ao *APIObserver) isPortExcluded(srcPort, dstPort int32) bool {
+	ports := ao.excludedPorts.Load()
+	if ports == nil || len(*ports) == 0 {
+		return false
+	}
+	if srcPort > 0 && srcPort <= 65535 {
+		if _, ok := (*ports)[uint16(srcPort)]; ok {
+			return true
+		}
+	}
+	if dstPort > 0 && dstPort <= 65535 {
+		if _, ok := (*ports)[uint16(dstPort)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // populatePortExclusions writes user-configured excluded ports into the BPF
-// port_exclusion_map. By default no ports are excluded — only ports explicitly
-// passed via the apiExcludedPorts flag/config are filtered.
+// port_exclusion_map and mirrors them into ao.excludedPorts for userspace
+// enforcement on the TLS uprobe path. By default no ports are excluded — only
+// ports explicitly passed via the apiExcludedPorts flag/config are filtered.
 func (ao *APIObserver) populatePortExclusions() {
 	excluded := uint8(1)
 	count := 0
+	portSet := make(map[uint16]struct{})
 
 	if extra := cfg.GlobalCfg.ConfigApiExcludedPorts.Load(); extra != nil {
 		if list, ok := extra.([]string); ok {
@@ -1541,15 +1595,20 @@ func (ao *APIObserver) populatePortExclusions() {
 					ao.Logger.Warnf("Invalid port in apiExcludedPorts: %q", s)
 					continue
 				}
-				if err := ao.objs.PortExclusionMap.Put(uint16(port), excluded); err != nil {
-					ao.Logger.Warnf("Failed to set port_exclusion_map[%d]: %v", port, err)
-				} else {
-					count++
+				p16 := uint16(port)
+				portSet[p16] = struct{}{}
+				if ao.objs.PortExclusionMap != nil {
+					if err := ao.objs.PortExclusionMap.Put(p16, excluded); err != nil {
+						ao.Logger.Warnf("Failed to set port_exclusion_map[%d]: %v", port, err)
+						continue
+					}
 				}
+				count++
 			}
 		}
 	}
 
+	ao.excludedPorts.Store(&portSet)
 	ao.Logger.Printf("Port exclusion map populated: %d ports excluded", count)
 }
 

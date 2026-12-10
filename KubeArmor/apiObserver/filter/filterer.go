@@ -38,14 +38,18 @@ func (f *Filterer) Stop() {
 }
 
 // IsDuplicate returns true if this event was already seen within the dedup
-// window. The key is constructed from sorted IPs (so client/server
-// observations hash identically), method, path, and status.
-func (f *Filterer) IsDuplicate(srcIP, dstIP string, srcPort, dstPort int32, method, path, status string) bool {
+// window. The key is constructed from the client's endpoint, the per-connection
+// request sequence / HTTP2 stream ID / DNS transaction ID (seqID), method,
+// path, and status.
+//
+// Same-node client and server observations of the same request share identical
+// (clientIP, clientPort, seqID, method, path, status) and deduplicate cleanly,
+// while distinct repeated requests on the same keep-alive / HTTP2 / gRPC
+// connection have distinct seqIDs and are never collapsed.
+func (f *Filterer) IsDuplicate(srcIP, dstIP string, srcPort, dstPort int32, seqID uint64, method, path, status string) bool {
 	// The client's ephemeral port (higher number) uniquely identifies the
-	// TCP connection.  It's constant regardless of whether we see the pod IP
+	// TCP/UDP connection. It's constant regardless of whether we see the pod IP
 	// or the service VIP as the server — only the server-side IP changes.
-	// By keying on (clientIP, ephemeralPort, method, path, status) we dedup
-	// pod-vs-service duplicates without losing any unique requests.
 	var clientIP string
 	var clientPort int32
 	if srcPort > dstPort {
@@ -56,10 +60,12 @@ func (f *Filterer) IsDuplicate(srcIP, dstIP string, srcPort, dstPort int32, meth
 		clientPort = dstPort
 	}
 	var b strings.Builder
-	b.Grow(len(clientIP) + 20 + len(method) + len(path) + len(status))
+	b.Grow(len(clientIP) + 42 + len(method) + len(path) + len(status))
 	b.WriteString(clientIP)
 	b.WriteByte(':')
 	b.WriteString(strconv.FormatInt(int64(clientPort), 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(seqID, 10))
 	b.WriteByte('|')
 	b.WriteString(method)
 	b.WriteByte('|')
@@ -103,9 +109,7 @@ func (f *Filterer) IsLoopbackTraffic(srcIP, dstIP string) bool {
 	if isUnresolved(srcIP) || isUnresolved(dstIP) {
 		return false
 	}
-	// Filter non-routable IPs: multicast, link-local, and broadcast.
-	// NOTE: Loopback (127.x) is intentionally allowed to support
-	// kubectl port-forward traffic (e.g. MCP access via gateway).
+	// Filter loopback and non-routable IPs consistently across plaintext and TLS paths.
 	return isNonRoutable(srcIP) || isNonRoutable(dstIP)
 }
 
@@ -117,10 +121,12 @@ func isUnresolved(ip string) bool {
 }
 
 // isNonRoutable returns true for IPs that are never valid API traffic endpoints:
-// loopback (127.x), multicast (224-239.x), link-local (169.254.x),
+// loopback (127.x / ::1), multicast (224-239.x), link-local (169.254.x),
 // broadcast (255.255.255.255).
 func isNonRoutable(ip string) bool {
-	// Loopback (127.x) is intentionally not filtered here — see IsLoopbackTraffic.
+	if strings.HasPrefix(ip, "127.") || ip == "::1" || ip == "0:0:0:0:0:0:0:1" || strings.HasPrefix(ip, "::ffff:127.") {
+		return true
+	}
 	if ip == "255.255.255.255" {
 		return true
 	}

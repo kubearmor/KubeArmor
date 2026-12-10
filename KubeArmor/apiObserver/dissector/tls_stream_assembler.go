@@ -477,6 +477,7 @@ func (asm *TlsStreamAssembler) processFrame(conn *asmConn, frame http2.Frame, is
 
 // h2AsmStream tracks a single HTTP/2 stream within an assembled connection.
 type h2AsmStream struct {
+	streamID         uint32
 	ts               time.Time
 	reqStartNS       int64 // BPF ktime_get_ns when request HEADERS arrived
 	respEndNS        int64 // BPF ktime_get_ns when response stream ended
@@ -510,9 +511,10 @@ func (conn *asmConn) getOrCreateStream(sid uint32, info streamInfo) *h2AsmStream
 	s, ok := conn.streams[sid]
 	if !ok {
 		s = &h2AsmStream{
-			ts:    info.timestamp,
-			srcIP: info.srcIP, dstIP: info.dstIP,
-			srcPort: info.srcPort, dstPort: info.dstPort,
+			streamID: sid,
+			ts:       info.timestamp,
+			srcIP:    info.srcIP, dstIP: info.dstIP,
+			srcPort:  info.srcPort, dstPort: info.dstPort,
 			cgroupID: info.cgroupID,
 			isSSL:    info.isSSL,
 			reqHdrs:  make(map[string]string),
@@ -735,10 +737,10 @@ func (asm *TlsStreamAssembler) emitEvent(s *h2AsmStream, conn *asmConn) {
 		latencyMs)
 
 	if d.handler != nil {
-		asm.log.Debugf("[TLS-ASM] EMIT proto=%s method=%s path=%s status=%s src=%s:%d dst=%s:%d",
-			proto, s.reqMethod, s.reqPath, s.respStatus,
+		asm.log.Debugf("[TLS-ASM] EMIT proto=%s streamID=%d method=%s path=%s status=%s src=%s:%d dst=%s:%d",
+			proto, s.streamID, s.reqMethod, s.reqPath, s.respStatus,
 			s.srcIP, s.srcPort, s.dstIP, s.dstPort)
-		d.handler(evt)
+		d.handler(evt, uint64(s.streamID))
 	}
 }
 

@@ -51,7 +51,9 @@ func TestIsLoopbackTraffic(t *testing.T) {
 	}{
 		{name: "private 192.168 LAN allowed", srcIP: "192.168.1.10", dstIP: "192.168.1.20", want: false},
 		{name: "pod CIDR 10.x allowed", srcIP: "10.244.0.5", dstIP: "10.96.0.1", want: false},
-		{name: "loopback allowed for port-forward", srcIP: "127.0.0.1", dstIP: "127.0.0.1", want: false},
+		{name: "IPv4 loopback dropped", srcIP: "127.0.0.1", dstIP: "127.0.0.1", want: true},
+		{name: "IPv6 loopback dropped", srcIP: "::1", dstIP: "10.42.0.5", want: true},
+		{name: "IPv4-mapped loopback dropped", srcIP: "::ffff:127.0.0.1", dstIP: "10.42.0.5", want: true},
 		{name: "unresolved allowed", srcIP: "", dstIP: "0.0.0.0", want: false},
 		{name: "link-local dropped", srcIP: "10.244.0.5", dstIP: "169.254.169.254", want: true},
 		{name: "multicast dropped", srcIP: "10.244.0.5", dstIP: "224.0.0.251", want: true},
@@ -64,5 +66,23 @@ func TestIsLoopbackTraffic(t *testing.T) {
 				t.Fatalf("IsLoopbackTraffic(%q, %q) = %v, want %v", tc.srcIP, tc.dstIP, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsDuplicateSeqID(t *testing.T) {
+	f := NewFilterer()
+	defer f.Stop()
+
+	// Same request observed on client side (Service VIP) and server side (Pod IP) with same seqID=1 -> deduped.
+	if f.IsDuplicate("10.42.0.10", "10.43.0.50", 54321, 80, 1, "GET", "/get", "200") {
+		t.Fatal("first observation should not be duplicate")
+	}
+	if !f.IsDuplicate("10.42.0.10", "10.42.0.20", 54321, 8080, 1, "GET", "/get", "200") {
+		t.Fatal("same-node server observation with identical seqID should be duplicate")
+	}
+
+	// Second request on same keep-alive/HTTP2/gRPC connection (seqID=3) -> NOT duplicate.
+	if f.IsDuplicate("10.42.0.10", "10.43.0.50", 54321, 80, 3, "GET", "/get", "200") {
+		t.Fatal("distinct request on same connection (seqID=3) must not be dropped as duplicate")
 	}
 }

@@ -365,6 +365,25 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
 
   ks_add_address_to_chunk(ctx, chunk, id, chunk->fd, info);
 
+  /* Drop IPv4 loopback TLS traffic in-kernel (consistent with plaintext path). */
+  if (chunk->address_info.family == AF_INET &&
+      (is_loopback(chunk->address_info.saddr4) ||
+       is_loopback(chunk->address_info.daddr4))) {
+    return;
+  }
+
+  /* Enforce port_exclusion_map on TLS traffic when ports are already known
+   * (connections whose ports are resolved later via /proc are also checked in
+   * userspace). */
+  if (chunk->address_info.sport != 0 &&
+      !should_trace_port(bpf_ntohs(chunk->address_info.sport))) {
+    return;
+  }
+  if (chunk->address_info.dport != 0 &&
+      !should_trace_port(bpf_ntohs(chunk->address_info.dport))) {
+    return;
+  }
+
   /* NOTE: We intentionally do NOT drop chunks where family==0 (address
    * resolution missed this connection). Instead, we send all chunks to
    * userspace so the /proc socket resolver can fill in missing IPs.

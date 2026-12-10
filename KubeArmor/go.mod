@@ -25,7 +25,6 @@ replace (
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/Masterminds/sprig/v3 v3.3.0
-	github.com/accuknox/SentryFlow/protobuf/golang v0.0.0-20261014051530-d4a39aa4093b
 	github.com/cilium/cilium v1.20.0
 	github.com/cilium/ebpf v0.22.0
 	github.com/containerd/containerd/api v1.11.1
@@ -39,6 +38,7 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kubearmor/KubeArmor/pkg/KubeArmorController v0.0.0-20260406102335-87edc770f8bf
 	github.com/kubearmor/KubeArmor/protobuf v0.0.0-20260406102335-87edc770f8bf
+	github.com/kubearmor/api-events-proto/golang v0.0.0-20261210070038-8abc246fa1e3
 	github.com/mdlayher/netlink v1.11.2
 	github.com/moby/moby/api v1.54.2
 	github.com/moby/moby/client v0.4.1

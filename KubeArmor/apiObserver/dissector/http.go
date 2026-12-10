@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
+	pb "github.com/kubearmor/api-events-proto/golang"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
@@ -34,7 +34,10 @@ var bufioReaderPool = sync.Pool{
 }
 
 // Handler is called with every correlated API event produced by the dissector.
-type Handler func(evt *pb.APIEvent)
+// seqID carries a per-connection sequence identifier (HTTP/1 request sequence,
+// HTTP/2 stream ID, or DNS transaction ID) used to deduplicate same-node
+// client/server observations without collapsing repeated calls on one connection.
+type Handler func(evt *pb.APIEvent, seqID uint64)
 
 // Logger is the logging interface used by the Dissector for debug output.
 type Logger interface {
@@ -75,6 +78,10 @@ type Dissector struct {
 	h2mu    sync.Mutex
 	h2conns map[connKey]*h2Conn
 
+	// Pending DNS queries awaiting matching responses by (client, server, txID, qtype).
+	dnsMu      sync.Mutex
+	dnsPending map[dnsKey]dnsPendingEntry
+
 	// TLS stream assembler: handles TLS HTTP/2 traffic with
 	// timestamp-sorted chunk delivery and per-direction HPACK decoders.
 	tlsAsm *TlsStreamAssembler
@@ -89,27 +96,30 @@ func New(handler Handler, svcResolver func(string) string, logger *fd.Feeder, cf
 	}
 
 	d := &Dissector{
-		handler:   handler,
-		cfg:       cfg,
-		svcFn:     svcResolver,
-		log:       logger,
-		h1streams: make(map[connKey]*h1Stream),
-		h2conns:   make(map[connKey]*h2Conn),
-		stop:      make(chan struct{}),
+		handler:    handler,
+		cfg:        cfg,
+		svcFn:      svcResolver,
+		log:        logger,
+		h1streams:  make(map[connKey]*h1Stream),
+		h2conns:    make(map[connKey]*h2Conn),
+		dnsPending: make(map[dnsKey]dnsPendingEntry),
+		stop:       make(chan struct{}),
 	}
 	// TLS stream assembler for HTTP/2 over TLS with ordered chunk delivery.
 	d.tlsAsm = newTlsStreamAssembler(d)
-	// Background GC: evict h2Conn entries whose reassembly buffers have been
-	// idle for more than 5 minutes. This prevents unbounded memory growth from
-	// connections closed without a TCP FIN (e.g. pod restarts).
+	// Background GC: evict stale H1/H2 streams and flush timed-out DNS queries.
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
+		streamTicker := time.NewTicker(30 * time.Second)
+		dnsTicker := time.NewTicker(2 * time.Second)
+		defer streamTicker.Stop()
+		defer dnsTicker.Stop()
 		for {
 			select {
-			case <-ticker.C:
+			case <-streamTicker.C:
 				d.gcStaleH2Conns(5 * time.Minute)
 				d.gcStaleH1Streams(60 * time.Second)
+			case <-dnsTicker.C:
+				d.flushExpiredDNS(3 * time.Second)
 			case <-d.stop:
 				return
 			}
@@ -590,13 +600,15 @@ func detectProtocol(data []byte) protocol {
 // ============================================================================
 
 type h1Stream struct {
-	mu       sync.Mutex
-	connKey  connKey
-	pending  []h1Pending // FIFO queue (pipelining)
-	lastSeen time.Time   // updated on every request/response; used by gcStaleH1Streams
+	mu         sync.Mutex
+	connKey    connKey
+	nextReqSeq uint64      // monotonically increasing per-connection request sequence (1, 2, 3, ...)
+	pending    []h1Pending // FIFO queue (pipelining)
+	lastSeen   time.Time   // updated on every request/response; used by gcStaleH1Streams
 }
 
 type h1Pending struct {
+	seq              uint64
 	ts               time.Time
 	srcIP, dstIP     string
 	srcPort, dstPort uint16
@@ -666,41 +678,60 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 		br := bufioReaderPool.Get().(*bufio.Reader)
 		br.Reset(bytes.NewReader(payload))
 		defer bufioReaderPool.Put(br)
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return // not a valid request: do NOT create stream state
+
+		var parsed []h1Pending
+		for {
+			peek, err := br.Peek(4)
+			if len(peek) < 4 {
+				break
+			}
+			if len(parsed) > 0 && !isHTTPRequest(peek) {
+				break
+			}
+			_ = err
+			req, err := http.ReadRequest(br)
+			if err != nil {
+				break // not a valid request: do NOT create stream state
+			}
+			reqBody := d.readBody(req.Body)
+			hdrs := headersToMap(req.Header)
+			// Go's http.ReadRequest strips "Host" from req.Header into req.Host
+			// and "Transfer-Encoding" into req.TransferEncoding. Re-insert them.
+			if req.Host != "" {
+				hdrs["Host"] = req.Host
+			}
+			if len(req.TransferEncoding) > 0 {
+				hdrs["Transfer-Encoding"] = strings.Join(req.TransferEncoding, ", ")
+			}
+			parsed = append(parsed, h1Pending{
+				ts:    info.timestamp,
+				srcIP: info.srcIP, dstIP: info.dstIP,
+				srcPort: info.srcPort, dstPort: info.dstPort,
+				cgroupID: info.cgroupID,
+				isSSL:    info.isSSL,
+				method:   req.Method,
+				url:      req.URL.String(),
+				reqProto: req.Proto,
+				reqHdrs:  hdrs,
+				reqBody:  reqBody,
+			})
 		}
-		reqBody := d.readBody(req.Body)
-		hdrs := headersToMap(req.Header)
-		// Go's http.ReadRequest strips "Host" from req.Header into req.Host
-		// and "Transfer-Encoding" into req.TransferEncoding. Re-insert them.
-		if req.Host != "" {
-			hdrs["Host"] = req.Host
+		if len(parsed) == 0 {
+			return
 		}
-		if len(req.TransferEncoding) > 0 {
-			hdrs["Transfer-Encoding"] = strings.Join(req.TransferEncoding, ", ")
-		}
-		urlStr := req.URL.String()
 
 		stream := d.getH1Stream(key)
 		stream.mu.Lock()
 		defer stream.mu.Unlock()
 		stream.lastSeen = time.Now()
-		if len(stream.pending) >= maxH1Pending {
-			stream.pending = stream.pending[1:]
+		for i := range parsed {
+			stream.nextReqSeq++
+			parsed[i].seq = stream.nextReqSeq
+			if len(stream.pending) >= maxH1Pending {
+				stream.pending = stream.pending[1:]
+			}
+			stream.pending = append(stream.pending, parsed[i])
 		}
-		stream.pending = append(stream.pending, h1Pending{
-			ts:    info.timestamp,
-			srcIP: info.srcIP, dstIP: info.dstIP,
-			srcPort: info.srcPort, dstPort: info.dstPort,
-			cgroupID: info.cgroupID,
-			isSSL:    info.isSSL,
-			method:   req.Method,
-			url:      urlStr,
-			reqProto: req.Proto,
-			reqHdrs:  hdrs,
-			reqBody:  reqBody,
-		})
 		return
 	}
 
@@ -709,42 +740,75 @@ func (d *Dissector) handleHTTP1(info streamInfo, payload []byte) {
 	if stream == nil {
 		return
 	}
+
+	type h1Emitted struct {
+		evt *pb.APIEvent
+		seq uint64
+	}
+	var toEmit []h1Emitted
+
 	stream.mu.Lock()
-	defer stream.mu.Unlock()
 	if len(stream.pending) == 0 {
+		stream.mu.Unlock()
 		return // skip http.ReadResponse entirely
 	}
 
 	br := bufioReaderPool.Get().(*bufio.Reader)
 	br.Reset(bytes.NewReader(payload))
 	defer bufioReaderPool.Put(br)
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		return
-	}
-	stream.lastSeen = time.Now()
-	// Pop the matching request (FIFO pipelining).
-	req := stream.pending[0]
-	stream.pending[0] = h1Pending{} // release references
-	stream.pending = stream.pending[1:]
-	if len(stream.pending) == 0 {
-		stream.pending = nil // drop the backing array
-	}
 
-	d.log.Debugf("[TLS][HTTP1] MATCHED key=%s method=%s url=%s status=%d ssl=%v",
-		key, req.method, req.url, resp.StatusCode, req.isSSL)
+	for len(stream.pending) > 0 {
+		peek, _ := br.Peek(5)
+		if !bytes.HasPrefix(peek, []byte("HTTP/")) {
+			break
+		}
+		// Pass pending request method so HEAD responses (no body despite Content-Length)
+		// do not consume subsequent pipelined responses from br.
+		reqHint := &http.Request{Method: stream.pending[0].method}
+		resp, err := http.ReadResponse(br, reqHint)
+		if err != nil {
+			break
+		}
+		stream.lastSeen = time.Now()
 
-	respBody := d.readBody(resp.Body)
-	respHdrs := headersToMap(resp.Header)
-	if len(resp.TransferEncoding) > 0 {
-		respHdrs["Transfer-Encoding"] = strings.Join(resp.TransferEncoding, ", ")
+		// Interim 1xx responses (e.g. 100 Continue for Expect: 100-continue,
+		// 102 Processing, 103 Early Hints) are NOT final responses — keep
+		// stream.pending[0] queued for the actual response.
+		// WebSocket 101 Switching Protocols IS final for HTTP/1 and must emit.
+		if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			continue
+		}
+
+		// Pop the matching request (FIFO pipelining).
+		req := stream.pending[0]
+		stream.pending[0] = h1Pending{} // release references
+		stream.pending = stream.pending[1:]
+		if len(stream.pending) == 0 {
+			stream.pending = nil // drop the backing array
+		}
+
+		d.log.Debugf("[TLS][HTTP1] MATCHED key=%s seq=%d method=%s url=%s status=%d ssl=%v",
+			key, req.seq, req.method, req.url, resp.StatusCode, req.isSSL)
+
+		respBody := d.readBody(resp.Body)
+		respHdrs := headersToMap(resp.Header)
+		if len(resp.TransferEncoding) > 0 {
+			respHdrs["Transfer-Encoding"] = strings.Join(resp.TransferEncoding, ", ")
+		}
+
+		evt := d.buildHTTP1Event(req, resp, respHdrs, respBody, info)
+		toEmit = append(toEmit, h1Emitted{evt: evt, seq: req.seq})
 	}
+	stream.mu.Unlock()
 
-	evt := d.buildHTTP1Event(req, resp, respHdrs, respBody, info)
 	if d.handler != nil {
-		d.log.Debugf("[TLS][HTTP1] EMIT event key=%s method=%s url=%s status=%d",
-			key, req.method, req.url, resp.StatusCode)
-		d.handler(evt)
+		for _, item := range toEmit {
+			d.log.Debugf("[TLS][HTTP1] EMIT event key=%s seq=%d method=%s url=%s status=%d",
+				key, item.seq, item.evt.GetRequest().GetMethod(), item.evt.GetRequest().GetPath(), item.evt.GetResponse().GetStatusCode())
+			d.handler(item.evt, item.seq)
+		}
 	}
 }
 
@@ -858,6 +922,7 @@ type h2Conn struct {
 
 // h2Stream tracks a single HTTP/2 stream.
 type h2Stream struct {
+	streamID         uint32
 	ts               time.Time
 	srcIP, dstIP     string
 	srcPort, dstPort uint16
@@ -1121,9 +1186,10 @@ func (d *Dissector) processH2Headers(conn *h2Conn, f *http2.MetaHeadersFrame, in
 	s, ok := conn.streams[sid]
 	if !ok {
 		s = &h2Stream{
-			ts:    info.timestamp,
-			srcIP: info.srcIP, dstIP: info.dstIP,
-			srcPort: info.srcPort, dstPort: info.dstPort,
+			streamID: sid,
+			ts:       info.timestamp,
+			srcIP:    info.srcIP, dstIP: info.dstIP,
+			srcPort:  info.srcPort, dstPort: info.dstPort,
 			cgroupID: info.cgroupID,
 			isSSL:    info.isSSL,
 			reqHdrs:  make(map[string]string),
@@ -1355,10 +1421,10 @@ func (d *Dissector) emitH2Event(s *h2Stream, respTs time.Time) {
 		LatencyMs: latencyMs,
 	}
 	if d.handler != nil {
-		d.log.Debugf("[TLS][HTTP2] EMIT proto=%s method=%s path=%s status=%s src=%s:%d dst=%s:%d ssl=%v",
-			proto, s.reqMethod, s.reqPath, s.respStatus,
+		d.log.Debugf("[TLS][HTTP2] EMIT proto=%s streamID=%d method=%s path=%s status=%s src=%s:%d dst=%s:%d ssl=%v",
+			proto, s.streamID, s.reqMethod, s.reqPath, s.respStatus,
 			s.srcIP, s.srcPort, s.dstIP, s.dstPort, s.isSSL)
-		d.handler(evt)
+		d.handler(evt, uint64(s.streamID))
 	}
 }
 

@@ -10,21 +10,29 @@ import (
 	"testing"
 	"time"
 
-	pb "github.com/accuknox/SentryFlow/protobuf/golang"
+	pb "github.com/kubearmor/api-events-proto/golang"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/events"
 	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
 )
 
 func newTestDissector(emitted *[]*pb.APIEvent) *Dissector {
+	return newTestDissectorWithSeq(emitted, nil)
+}
+
+func newTestDissectorWithSeq(emitted *[]*pb.APIEvent, seqs *[]uint64) *Dissector {
 	return &Dissector{
-		cfg:       DefaultConfig(),
-		log:       &fd.Feeder{},
-		svcFn:     func(string) string { return "" },
-		h1streams: make(map[connKey]*h1Stream),
-		h2conns:   make(map[connKey]*h2Conn),
-		handler: func(evt *pb.APIEvent) {
+		cfg:        DefaultConfig(),
+		log:        &fd.Feeder{},
+		svcFn:      func(string) string { return "" },
+		h1streams:  make(map[connKey]*h1Stream),
+		h2conns:    make(map[connKey]*h2Conn),
+		dnsPending: make(map[dnsKey]dnsPendingEntry),
+		handler: func(evt *pb.APIEvent, seqID uint64) {
 			*emitted = append(*emitted, evt)
+			if seqs != nil {
+				*seqs = append(*seqs, seqID)
+			}
 		},
 	}
 }
@@ -100,6 +108,59 @@ func TestHTTP1Proto10LatencyAndTruncatedBodies(t *testing.T) {
 	}
 	if te := emitted[0].Response.Headers["Transfer-Encoding"]; te != "chunked" {
 		t.Errorf("Response.Headers[Transfer-Encoding] = %q, want chunked", te)
+	}
+}
+
+func TestHTTP1PipelinedRequestsAndResponses(t *testing.T) {
+	var emitted []*pb.APIEvent
+	var seqs []uint64
+	d := newTestDissectorWithSeq(&emitted, &seqs)
+
+	reqInfo := streamInfo{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 50001, dstPort: 80, isRequest: true, direction: 1}
+	respInfo := streamInfo{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 80, dstPort: 50001, isRequest: false, direction: 0}
+
+	// Two pipelined requests in one TCP segment (B10).
+	d.handleHTTP1(reqInfo, []byte("GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n"))
+	// Two pipelined responses in one TCP segment.
+	d.handleHTTP1(respInfo, []byte("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\noneHTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\ntwo"))
+
+	if len(emitted) != 2 {
+		t.Fatalf("expected 2 pipelined events, got %d", len(emitted))
+	}
+	if emitted[0].Request.Path != "/one" || emitted[0].Response.StatusCode != 200 || seqs[0] != 1 {
+		t.Errorf("event 0 = path:%q status:%d seq:%d, want /one 200 seq=1", emitted[0].Request.Path, emitted[0].Response.StatusCode, seqs[0])
+	}
+	if emitted[1].Request.Path != "/two" || emitted[1].Response.StatusCode != 201 || seqs[1] != 2 {
+		t.Errorf("event 1 = path:%q status:%d seq:%d, want /two 201 seq=2", emitted[1].Request.Path, emitted[1].Response.StatusCode, seqs[1])
+	}
+}
+
+func TestHTTP1Expect100ContinueAndWebSocket101(t *testing.T) {
+	var emitted []*pb.APIEvent
+	d := newTestDissector(&emitted)
+
+	reqInfo := streamInfo{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 50002, dstPort: 80, isRequest: true, direction: 1}
+	respInfo := streamInfo{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 80, dstPort: 50002, isRequest: false, direction: 0}
+
+	// 1. Expect: 100-continue (B11): interim 100 Continue must NOT pop request; final 200 OK must emit.
+	d.handleHTTP1(reqInfo, []byte("POST /cont HTTP/1.1\r\nHost: svc\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"))
+	d.handleHTTP1(respInfo, []byte("HTTP/1.1 100 Continue\r\n\r\n"))
+	if len(emitted) != 0 {
+		t.Fatalf("interim 100 Continue should not emit event, got %d", len(emitted))
+	}
+	d.handleHTTP1(respInfo, []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+	if len(emitted) != 1 || emitted[0].Response.StatusCode != 200 {
+		t.Fatalf("expected final 200 event after 100 Continue, got %+v", emitted)
+	}
+
+	// 2. WebSocket 101 Switching Protocols (B15): must still emit status 101.
+	emitted = nil
+	wsReq := streamInfo{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 50003, dstPort: 8080, isRequest: true, direction: 1}
+	wsResp := streamInfo{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 8080, dstPort: 50003, isRequest: false, direction: 0}
+	d.handleHTTP1(wsReq, []byte("GET /.ws HTTP/1.1\r\nHost: svc\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	d.handleHTTP1(wsResp, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	if len(emitted) != 1 || emitted[0].Response.StatusCode != 101 {
+		t.Fatalf("expected 101 Switching Protocols event, got %+v", emitted)
 	}
 }
 
