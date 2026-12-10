@@ -628,6 +628,10 @@ func (ae *AppArmorEnforcer) UpdateAppArmorHostProfile(secPolicies []tp.HostSecur
 		if err := kl.Clone(secPolicy.Spec.Syscalls, &hostPolicy.Spec.Syscalls); err != nil {
 			ae.Logger.Warnf("Error cloning host policy spec syscall to sec policy construct")
 		}
+		if err := kl.Clone(secPolicy.Spec.AppArmor, &hostPolicy.Spec.AppArmor); err != nil {
+			ae.Logger.Warnf("Error cloning host policy spec apparmor to sec policy construct")
+		}
+
 		hostPolicies = append(hostPolicies, hostPolicy)
 	}
 
