@@ -128,17 +128,12 @@ func (mon *SystemMonitor) UpdateLogBase(ctx SyscallContext, log tp.Log) tp.Log {
 	return log
 }
 
-// UpdateLogs Function
-func (mon *SystemMonitor) UpdateLogs() {
-	// failed file/network events (potential alerts) whose process is not in the pid map yet.
-	// The perf buffer is per-CPU and gives no ordering across CPUs, so such an event can be
-	// read before the execve enter of its own process; it is retried until that arrives.
-	type unresolvedLog struct {
-		msg      ContextCombined
-		log      tp.Log
-		deadline time.Time
-	}
-
+// UpdateExitLogs Function
+// Builds and pushes process exit logs. Exit events have their own channel and
+// goroutine (fed by TraceSyscall with a non-blocking send), so a burst of
+// exits can never delay the ContextChan consumer that produces alerts.
+func (mon *SystemMonitor) UpdateExitLogs() {
+	// exits read before the execve of their (short-lived) process; see unresolvedLog
 	unresolved := make([]unresolvedLog, 0)
 	retryTicker := time.NewTicker(UnresolvedRetryInterval)
 	defer retryTicker.Stop()
@@ -149,41 +144,107 @@ func (mon *SystemMonitor) UpdateLogs() {
 			return
 
 		case now := <-retryTicker.C:
-			if len(unresolved) == 0 {
+			unresolved = mon.retryUnresolved(unresolved, now, func(ev unresolvedLog) {
+				ev.log.Resource = ev.log.ProcessName
+				// TraceSyscall marked the pid as exited before its execve was read, and
+				// the execve then added it again as running: mark it as exited again
+				mon.DeleteActivePid(ev.msg.ContainerID, ev.msg.ContextSys)
+				mon.finalizeAndPushLog(ev.msg, ev.log)
+			})
+
+		case msg, valid := <-mon.ExitChan:
+			if !valid {
+				return
+			}
+
+			log := mon.BuildLogBase(msg.ContextSys.EventID, msg, true)
+			log.Operation = "Process"
+			log.Resource = log.ProcessName
+			log.Data = processExitData(msg.ContextSys.Retval)
+
+			if log.ProcessName == "" {
+				if len(unresolved) >= UnresolvedQueueSize {
+					mon.Logger.Debug("Process exit event dropped: process information missing and retry queue is full")
+					continue
+				}
+				unresolved = append(unresolved, unresolvedLog{
+					msg:      msg,
+					log:      log,
+					deadline: time.Now().Add(UnresolvedRetryTimeout),
+				})
 				continue
 			}
 
-			// entries are queued in arrival order with the same timeout and keep that order,
-			// so the expired ones are always at the front: drop them without any lookup
-			expired := 0
-			for expired < len(unresolved) && now.After(unresolved[expired].deadline) {
-				mon.Logger.Debugf("%s Event dropped: process information still missing after %s", unresolved[expired].log.Operation, UnresolvedRetryTimeout)
-				expired++
-			}
+			mon.finalizeAndPushLog(msg, log)
+		}
+	}
+}
 
-			// retry at most UnresolvedRetryBatch entries per tick, so a long queue can't stall
-			// this goroutine (and the ContextChan consumer with it); the rest wait for the next tick
-			pending := unresolved[:0]
-			for i, ev := range unresolved[expired:] {
-				if i >= UnresolvedRetryBatch {
-					pending = append(pending, unresolved[expired+i:]...)
-					break
-				}
+// unresolvedLog is an event whose process is not in the pid map yet. The perf buffer
+// is per-CPU and gives no ordering across CPUs, so an event can be read before the
+// execve enter of its own process; it is retried until that arrives.
+type unresolvedLog struct {
+	msg      ContextCombined
+	log      tp.Log
+	deadline time.Time
+}
 
-				// one cheap lookup first; the full resolution only once the process is known
-				if !mon.HasActivePid(ev.msg.ContainerID, ev.msg.ContextSys.HostPID) {
-					pending = append(pending, ev)
-					continue
-				}
+// retryUnresolved retries the queued events whose process is known by now and hands
+// them to push. It drops the expired events and returns the ones still waiting.
+func (mon *SystemMonitor) retryUnresolved(unresolved []unresolvedLog, now time.Time, push func(unresolvedLog)) []unresolvedLog {
+	if len(unresolved) == 0 {
+		return unresolved
+	}
 
-				mon.resolveProcessInfo(&ev.log, ev.msg)
-				if mon.isProcessInformationMissing(&ev.log) {
-					continue
-				}
+	// entries are queued in arrival order with the same timeout and keep that order,
+	// so the expired ones are always at the front: drop them without any lookup
+	expired := 0
+	for expired < len(unresolved) && now.After(unresolved[expired].deadline) {
+		mon.Logger.Debugf("%s Event dropped: process information still missing after %s", unresolved[expired].log.Operation, UnresolvedRetryTimeout)
+		expired++
+	}
+
+	// retry at most UnresolvedRetryBatch entries per tick, so a long queue can't stall
+	// the calling goroutine; the rest wait for the next tick
+	pending := unresolved[:0]
+	for i, ev := range unresolved[expired:] {
+		if i >= UnresolvedRetryBatch {
+			pending = append(pending, unresolved[expired+i:]...)
+			break
+		}
+
+		// one cheap lookup first; the full resolution only once the process is known
+		if !mon.HasActivePid(ev.msg.ContainerID, ev.msg.ContextSys.HostPID) {
+			pending = append(pending, ev)
+			continue
+		}
+
+		mon.resolveProcessInfo(&ev.log, ev.msg)
+		if mon.isProcessInformationMissing(&ev.log) {
+			continue
+		}
+		push(ev)
+	}
+	clear(unresolved[len(pending):])
+	return pending
+}
+
+// UpdateLogs Function
+func (mon *SystemMonitor) UpdateLogs() {
+	// failed file/network events (potential alerts) whose process is not in the pid map yet
+	unresolved := make([]unresolvedLog, 0)
+	retryTicker := time.NewTicker(UnresolvedRetryInterval)
+	defer retryTicker.Stop()
+
+	for {
+		select {
+		case <-StopChan:
+			return
+
+		case now := <-retryTicker.C:
+			unresolved = mon.retryUnresolved(unresolved, now, func(ev unresolvedLog) {
 				mon.finalizeAndPushLog(ev.msg, ev.log)
-			}
-			clear(unresolved[len(pending):])
-			unresolved = pending
+			})
 
 		case msg, valid := <-mon.ContextChan:
 			if !valid {
@@ -717,6 +778,25 @@ func (mon *SystemMonitor) isProcessInformationMissing(log *tp.Log) bool {
 		}
 	}
 	return false
+}
+
+// Layout of a process exit code in wait-status format (task->exit_code), as
+// decoded by WEXITSTATUS, WTERMSIG and WCOREDUMP
+const (
+	exitStatusShift = 8    // the exit status is in bits 8-15
+	exitStatusMask  = 0xff // after shifting
+	exitSignalMask  = 0x7f // the terminating signal is in bits 0-6
+	exitCoreDumpBit = 0x80 // bit 7 is set if a core dump was written
+)
+
+// processExitData builds the Data field of a process exit event from the exit
+// code in wait-status format.
+func processExitData(code int64) string {
+	data := fmt.Sprintf("%s exitCode=%d signal=%d", tp.ProcessExitDataPrefix, (code>>exitStatusShift)&exitStatusMask, code&exitSignalMask)
+	if code&exitCoreDumpBit != 0 {
+		data += " coreDumped=true"
+	}
+	return data
 }
 
 func updateHashData(log *tp.Log, hash HashContext) {
