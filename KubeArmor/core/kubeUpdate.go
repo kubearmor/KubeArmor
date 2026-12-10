@@ -1028,6 +1028,75 @@ func (dm *KubeArmorDaemon) WatchK8sPods() {
 
 }
 
+// WatchK8sServices watches K8s Service objects and populates ServiceIPMap
+// with ClusterIP → FQDN mappings for API Observer :authority resolution.
+func (dm *KubeArmorDaemon) WatchK8sServices() cache.InformerSynced {
+	if !kl.IsK8sEnv() {
+		return nil
+	}
+
+	// Watch all services cluster-wide (no node filter needed).
+	factory := informers.NewSharedInformerFactory(K8s.K8sClient, 0)
+	informer := factory.Core().V1().Services().Informer()
+
+	updateServiceMap := func(svc *corev1.Service, add bool) {
+		clusterIP := svc.Spec.ClusterIP
+		if clusterIP == "" || clusterIP == "None" {
+			return
+		}
+		dm.ServiceIPMapLock.Lock()
+		if add {
+			fqdn := fmt.Sprintf("%s.%s.svc.cluster.local", svc.Name, svc.Namespace)
+			dm.ServiceIPMap[clusterIP] = fqdn
+		} else {
+			delete(dm.ServiceIPMap, clusterIP)
+		}
+		dm.ServiceIPMapLock.Unlock()
+	}
+
+	registration, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if svc, ok := obj.(*corev1.Service); ok {
+				updateServiceMap(svc, true)
+			}
+		},
+		UpdateFunc: func(oldObj, newObj any) {
+			// ClusterIP is immutable but handle old→new anyway.
+			if oldSvc, ok := oldObj.(*corev1.Service); ok {
+				updateServiceMap(oldSvc, false)
+			}
+			if svc, ok := newObj.(*corev1.Service); ok {
+				updateServiceMap(svc, true)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			svc, ok := obj.(*corev1.Service)
+			if !ok {
+				// The informer may deliver a tombstone (DeletedFinalStateUnknown)
+				// when it missed the original delete event (e.g. after a relist).
+				// Unwrap it so stale ClusterIP→FQDN entries are reliably removed.
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					return
+				}
+				svc, ok = tombstone.Obj.(*corev1.Service)
+				if !ok {
+					return
+				}
+			}
+			updateServiceMap(svc, false)
+		},
+	})
+	if err != nil {
+		dm.Logger.Warnf("Error starting service informer: %s", err)
+		return nil
+	}
+
+	go factory.Start(StopChan)
+	dm.Logger.Print("Started watching K8s Services for API Observer")
+	return registration.HasSynced
+}
+
 // updateNamespaceListforCSP - in case of NotIn operator for namespace key, a new ns might be added later
 // and here we will update namespaceList for CSP
 func updateNamespaceListforCSP(policy *tp.SecurityPolicy) {
@@ -4073,6 +4142,9 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 				dm.UpdateIMA(cfg.GlobalCfg.EnableIMA)
 				dm.UpdateUSBDeviceHandler(cfg.GlobalCfg.USBDeviceHandler)
 
+				// API Observer config (enableAPIObserver requires restart).
+				dm.updateAPIObserverConfigFromCM(cm)
+
 				dm.Logger.Printf("Current Global Posture is %v", currentGlobalPosture)
 				dm.UpdateGlobalPosture(globalPosture)
 
@@ -4148,6 +4220,9 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 				dm.SystemMonitor.UpdateMatchArgsConfig()
 				dm.UpdateIMA(cfg.GlobalCfg.EnableIMA)
 				dm.UpdateUSBDeviceHandler(cfg.GlobalCfg.USBDeviceHandler)
+
+				// API Observer config (enableAPIObserver requires restart).
+				dm.updateAPIObserverConfigFromCM(cm)
 			}
 		},
 		DeleteFunc: func(obj any) {
@@ -4218,13 +4293,16 @@ func (dm *KubeArmorDaemon) GetConfigMapNS() string {
 
 // UpdateUntrackedNamespaces updates the runtime untracked namespaces list.
 func UpdateUntrackedNamespaces(v string) {
-	parts := strings.Split(v, ",")
+	cfg.GlobalCfg.ConfigUntrackedNs.Store(cfg.ParseCSVList(v))
+}
 
-	namespaces := make([]string, 0, len(parts))
-	for _, ns := range parts {
-		if ns = strings.TrimSpace(ns); ns != "" {
-			namespaces = append(namespaces, ns)
-		}
+// updateAPIObserverConfigFromCM applies dynamic API Observer ConfigMap keys.
+// Always stores (including an empty slice when a key is blank or deleted) so
+// removing a filter from the ConfigMap takes effect immediately without restart.
+func (dm *KubeArmorDaemon) updateAPIObserverConfigFromCM(cm *corev1.ConfigMap) {
+	cfg.GlobalCfg.ConfigApiBlockedAuthorities.Store(cfg.ParseCSVList(cm.Data[cfg.ConfigApiBlockedAuthorities]))
+	cfg.GlobalCfg.ConfigApiExcludedPorts.Store(cfg.ParseCSVList(cm.Data[cfg.ConfigApiExcludedPorts]))
+	if dm.APIObserver != nil {
+		dm.APIObserver.SyncPortExclusions()
 	}
-	cfg.GlobalCfg.ConfigUntrackedNs.Store(namespaces)
 }

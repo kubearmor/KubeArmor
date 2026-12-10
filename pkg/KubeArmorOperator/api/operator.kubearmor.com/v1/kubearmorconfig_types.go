@@ -132,6 +132,16 @@ type KubeArmorConfigSpec struct {
 	DropResourceFromProcessLogs bool `json:"dropResourceFromProcessLogs,omitempty"`
 
 	MatchArgs bool `json:"matchArgs,omitempty"`
+
+	EnableAPIObserver bool `json:"enableAPIObserver,omitempty"`
+
+	ApiAllowNamespaces string `json:"apiAllowNamespaces,omitempty"`
+
+	ApiBlockNamespaces string `json:"apiBlockNamespaces,omitempty"`
+
+	ApiBlockedAuthorities string `json:"apiBlockedAuthorities,omitempty"`
+
+	ApiExcludedPorts string `json:"apiExcludedPorts,omitempty"`
 }
 
 // KubeArmorConfigStatus defines the observed state of KubeArmorConfig
