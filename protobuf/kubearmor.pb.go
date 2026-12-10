@@ -328,8 +328,15 @@ type Alert struct {
 	ResourceHash           string                 `protobuf:"bytes,41,opt,name=ResourceHash,proto3" json:"ResourceHash,omitempty"`
 	HashAlgo               string                 `protobuf:"bytes,42,opt,name=HashAlgo,proto3" json:"HashAlgo,omitempty"`
 	UserName               string                 `protobuf:"bytes,44,opt,name=UserName,proto3" json:"UserName,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// process identity: process start time (kernel task start_time, CLOCK_MONOTONIC
+	// ns) and a stable ID of the process run (SHA-256 of node ID, boot ID, host PID
+	// and start time)
+	ProcessStartTime uint64 `protobuf:"varint,45,opt,name=ProcessStartTime,proto3" json:"ProcessStartTime,omitempty"`
+	ParentStartTime  uint64 `protobuf:"varint,46,opt,name=ParentStartTime,proto3" json:"ParentStartTime,omitempty"`
+	ProcessGUID      string `protobuf:"bytes,47,opt,name=ProcessGUID,proto3" json:"ProcessGUID,omitempty"`
+	ParentGUID       string `protobuf:"bytes,48,opt,name=ParentGUID,proto3" json:"ParentGUID,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Alert) Reset() {
@@ -670,6 +677,34 @@ func (x *Alert) GetUserName() string {
 	return ""
 }
 
+func (x *Alert) GetProcessStartTime() uint64 {
+	if x != nil {
+		return x.ProcessStartTime
+	}
+	return 0
+}
+
+func (x *Alert) GetParentStartTime() uint64 {
+	if x != nil {
+		return x.ParentStartTime
+	}
+	return 0
+}
+
+func (x *Alert) GetProcessGUID() string {
+	if x != nil {
+		return x.ProcessGUID
+	}
+	return ""
+}
+
+func (x *Alert) GetParentGUID() string {
+	if x != nil {
+		return x.ParentGUID
+	}
+	return ""
+}
+
 // log struct
 type Log struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
@@ -707,8 +742,15 @@ type Log struct {
 	ResourceHash      string                 `protobuf:"bytes,31,opt,name=ResourceHash,proto3" json:"ResourceHash,omitempty"`
 	HashAlgo          string                 `protobuf:"bytes,32,opt,name=HashAlgo,proto3" json:"HashAlgo,omitempty"`
 	UserName          string                 `protobuf:"bytes,34,opt,name=UserName,proto3" json:"UserName,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// process identity: process start time (kernel task start_time, CLOCK_MONOTONIC
+	// ns) and a stable ID of the process run (SHA-256 of node ID, boot ID, host PID
+	// and start time)
+	ProcessStartTime uint64 `protobuf:"varint,35,opt,name=ProcessStartTime,proto3" json:"ProcessStartTime,omitempty"`
+	ParentStartTime  uint64 `protobuf:"varint,36,opt,name=ParentStartTime,proto3" json:"ParentStartTime,omitempty"`
+	ProcessGUID      string `protobuf:"bytes,37,opt,name=ProcessGUID,proto3" json:"ProcessGUID,omitempty"`
+	ParentGUID       string `protobuf:"bytes,38,opt,name=ParentGUID,proto3" json:"ParentGUID,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Log) Reset() {
@@ -979,6 +1021,34 @@ func (x *Log) GetUserName() string {
 	return ""
 }
 
+func (x *Log) GetProcessStartTime() uint64 {
+	if x != nil {
+		return x.ProcessStartTime
+	}
+	return 0
+}
+
+func (x *Log) GetParentStartTime() uint64 {
+	if x != nil {
+		return x.ParentStartTime
+	}
+	return 0
+}
+
+func (x *Log) GetProcessGUID() string {
+	if x != nil {
+		return x.ProcessGUID
+	}
+	return ""
+}
+
+func (x *Log) GetParentGUID() string {
+	if x != nil {
+		return x.ParentGUID
+	}
+	return ""
+}
+
 // request message
 type RequestMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1091,7 +1161,7 @@ const file_kubearmor_proto_rawDesc = "" +
 	"\tNamespace\x18\x03 \x01(\tR\tNamespace\"K\n" +
 	"\tExecEvent\x12\x16\n" +
 	"\x06ExecID\x18\x01 \x01(\tR\x06ExecID\x12&\n" +
-	"\x0eExecutableName\x18\x02 \x01(\tR\x0eExecutableName\"\x8c\v\n" +
+	"\x0eExecutableName\x18\x02 \x01(\tR\x0eExecutableName\"\xa4\f\n" +
 	"\x05Alert\x12\x1c\n" +
 	"\tTimestamp\x18\x01 \x01(\x03R\tTimestamp\x12 \n" +
 	"\vUpdatedTime\x18\x02 \x01(\tR\vUpdatedTime\x12 \n" +
@@ -1141,10 +1211,16 @@ const file_kubearmor_proto_rawDesc = "" +
 	"ParentHash\x12\"\n" +
 	"\fResourceHash\x18) \x01(\tR\fResourceHash\x12\x1a\n" +
 	"\bHashAlgo\x18* \x01(\tR\bHashAlgo\x12\x1a\n" +
-	"\bUserName\x18, \x01(\tR\bUserName\x1a<\n" +
+	"\bUserName\x18, \x01(\tR\bUserName\x12*\n" +
+	"\x10ProcessStartTime\x18- \x01(\x04R\x10ProcessStartTime\x12(\n" +
+	"\x0fParentStartTime\x18. \x01(\x04R\x0fParentStartTime\x12 \n" +
+	"\vProcessGUID\x18/ \x01(\tR\vProcessGUID\x12\x1e\n" +
+	"\n" +
+	"ParentGUID\x180 \x01(\tR\n" +
+	"ParentGUID\x1a<\n" +
 	"\x0eEventDataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc6\b\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xde\t\n" +
 	"\x03Log\x12\x1c\n" +
 	"\tTimestamp\x18\x01 \x01(\x03R\tTimestamp\x12 \n" +
 	"\vUpdatedTime\x18\x02 \x01(\tR\vUpdatedTime\x12 \n" +
@@ -1182,7 +1258,13 @@ const file_kubearmor_proto_rawDesc = "" +
 	"ParentHash\x12\"\n" +
 	"\fResourceHash\x18\x1f \x01(\tR\fResourceHash\x12\x1a\n" +
 	"\bHashAlgo\x18  \x01(\tR\bHashAlgo\x12\x1a\n" +
-	"\bUserName\x18\" \x01(\tR\bUserName\x1a<\n" +
+	"\bUserName\x18\" \x01(\tR\bUserName\x12*\n" +
+	"\x10ProcessStartTime\x18# \x01(\x04R\x10ProcessStartTime\x12(\n" +
+	"\x0fParentStartTime\x18$ \x01(\x04R\x0fParentStartTime\x12 \n" +
+	"\vProcessGUID\x18% \x01(\tR\vProcessGUID\x12\x1e\n" +
+	"\n" +
+	"ParentGUID\x18& \x01(\tR\n" +
+	"ParentGUID\x1a<\n" +
 	"\x0eEventDataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"(\n" +

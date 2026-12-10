@@ -223,6 +223,10 @@ typedef struct __attribute__((__packed__)) sys_context
 {
     u64 ts;
 
+    // process start times (CLOCK_MONOTONIC ns), see get_task_start_time()
+    u64 start_time;
+    u64 parent_start_time;
+
     u32 pid_id;
     u32 mnt_id;
 
@@ -1090,6 +1094,9 @@ static __always_inline u32 init_context(sys_context_t *context)
 
     __builtin_memset((void *)&context->exec_id, 0, sizeof(context->exec_id));
     context->ts = bpf_ktime_get_ns();
+
+    context->start_time = get_task_start_time(task);
+    context->parent_start_time = get_task_parent_start_time(task);
 
     context->host_ppid = get_task_ppid(task);
     __u32 host_pid = bpf_get_current_pid_tgid() >> 32;
@@ -2433,9 +2440,10 @@ int kprobe__udp_send_skb(struct pt_regs *ctx)
         return 0;
     save_context_to_buffer(bufs_p, (void *)&context);
 
-    struct sock_common conn = READ_KERN(sk->__sk_common);
+    // read only the needed field: copying the whole sock_common onto the stack
+    // made this function exceed the 512-byte BPF stack limit
     struct sockaddr_in sockv4 = {};
-    sockv4.sin_family = conn.skc_family;
+    sockv4.sin_family = READ_KERN(sk->__sk_common.skc_family);
     bpf_probe_read(&sockv4.sin_addr.s_addr, sizeof(sockv4.sin_addr.s_addr), &fl4->daddr);
     sockv4.sin_port = dport;
 
@@ -2501,12 +2509,11 @@ int kprobe__udp_sendmsg(struct pt_regs *ctx)
         return 0;
     save_context_to_buffer(bufs_p, (void *)&context);
 
-    // get socket info
-    struct sock_common conn = READ_KERN(sk->__sk_common);
+    // get socket info (only the needed fields, see kprobe__udp_send_skb)
     // udp_sendmsg operates on AF_INET socket
     struct sockaddr_in sockv4;
-    sockv4.sin_family = conn.skc_family;
-    sockv4.sin_addr.s_addr = conn.skc_daddr;
+    sockv4.sin_family = READ_KERN(sk->__sk_common.skc_family);
+    sockv4.sin_addr.s_addr = READ_KERN(sk->__sk_common.skc_daddr);
     sockv4.sin_port = dport;
 
     // save socket, domain-name(QNAME) and query-type (QTYPE) as args

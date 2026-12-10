@@ -18,6 +18,10 @@ struct {
 typedef struct {
   u64 ts;
 
+  // process start times (CLOCK_MONOTONIC ns), see get_task_start_time() in shared.h
+  u64 start_time;
+  u64 parent_start_time;
+
   u32 pid_id;
   u32 mnt_id;
 
@@ -41,6 +45,9 @@ static __always_inline u32 init_mmap_context(mmap_event *event_data) {
   struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
   event_data->ts = bpf_ktime_get_ns();
+
+  event_data->start_time = get_task_start_time(task);
+  event_data->parent_start_time = get_task_parent_start_time(task);
 
   event_data->host_ppid = get_task_ppid(task);
   event_data->host_pid = bpf_get_current_pid_tgid() >> 32;

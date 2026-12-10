@@ -656,6 +656,10 @@ func MarshalVisibilityLog(log tp.Log) *pb.Log {
 	if len(log.HashAlgo) > 0 {
 		pbLog.HashAlgo = log.HashAlgo
 	}
+	pbLog.ProcessStartTime = log.ProcessStartTime
+	pbLog.ParentStartTime = log.ParentStartTime
+	pbLog.ProcessGUID = log.ProcessGUID
+	pbLog.ParentGUID = log.ParentGUID
 
 	pbLog.Result = log.Result
 	return &pbLog
@@ -763,6 +767,13 @@ func (fd *Feeder) PushLog(log tp.Log) {
 	if log.Type == "MatchedHostPolicy" || log.Type == "HostLog" {
 		// getting username is supported for host alerts only due to performance overhead
 		log.UserName = fd.UserNameMap.GetUsername(uint32(log.UID))
+	}
+
+	// stable identity of the process run and of its parent (see kl.ProcessGUID)
+	if log.ProcessStartTime != 0 || log.ParentStartTime != 0 {
+		nodeID := fd.GetNodeInfo().NodeID
+		log.ProcessGUID = kl.ProcessGUID(nodeID, uint32(log.HostPID), log.ProcessStartTime)
+		log.ParentGUID = kl.ProcessGUID(nodeID, uint32(log.HostPPID), log.ParentStartTime)
 	}
 
 	// standard output / file output
@@ -885,6 +896,10 @@ func (fd *Feeder) PushLog(log tp.Log) {
 		if len(log.HashAlgo) > 0 {
 			pbAlert.HashAlgo = log.HashAlgo
 		}
+		pbAlert.ProcessStartTime = log.ProcessStartTime
+		pbAlert.ParentStartTime = log.ParentStartTime
+		pbAlert.ProcessGUID = log.ProcessGUID
+		pbAlert.ParentGUID = log.ParentGUID
 
 		if len(log.Action) > 0 {
 			pbAlert.Action = log.Action
