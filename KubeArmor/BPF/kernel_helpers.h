@@ -3,6 +3,15 @@
 
 #include "common_types.h"
 
+// upstream added the *_user helpers in 5.5; older kernels reject programs that call them
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)
+#define ka_probe_read_user bpf_probe_read_user
+#define ka_probe_read_user_str bpf_probe_read_user_str
+#else
+#define ka_probe_read_user bpf_probe_read
+#define ka_probe_read_user_str bpf_probe_read_str
+#endif
+
 #ifdef KBUILD_MODNAME
 #ifdef BTF_SUPPORTED
 
