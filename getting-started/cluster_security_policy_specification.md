@@ -423,10 +423,10 @@ There is one options in each match.
   spec:
     selector:
       matchExpressions:
-        - key: group
+        - key: namespace
           operator: In
           values:
-            - group-1
+            - default
     presets:
     - name: protectEnv
       action: Block

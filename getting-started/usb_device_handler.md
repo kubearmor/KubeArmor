@@ -118,19 +118,19 @@ As defined by [usb.org](https://www.usb.org/defined-class-codes).
     apiVersion: security.kubearmor.com/v1
     kind: KubeArmorHostPolicy
     metadata:
-    name: hsp-audit-mouse
+      name: hsp-audit-mouse
     spec:
-    nodeSelector:
+      nodeSelector:
         matchLabels:
-        kubernetes.io/hostname: aryan
-    severity: 5
-    device:
+          kubernetes.io/hostname: aryan
+      severity: 5
+      device:
         matchDevice:
         - class: "0x3"
-        subClass: 1
-        protocol: 2
-        level: 1
-    action: Audit
+          subClass: 1
+          protocol: 2
+          level: 1
+      action: Audit
     ```
     The above policy will audit USB mice attached directly to the host with hostname `aryan`
 
