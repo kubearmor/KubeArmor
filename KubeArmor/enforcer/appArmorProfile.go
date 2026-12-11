@@ -19,6 +19,40 @@ import (
 
 // == //
 
+// hasDirFromSource checks whether any rule enforced by AppArmor has a directory as fromSource.
+// AppArmor can't enforce them: the subprofile of a directory would need a glob px transition
+// (e.g. /dir/* px -> ...), which conflicts with the ix that "file," grants in the dispatcher
+// profile, while exact paths win over it as exact matches.
+func hasDirFromSource(spec tp.SecuritySpec) bool {
+	var sources [][]tp.MatchSourceType
+	for _, rule := range spec.Process.MatchPaths {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Process.MatchDirectories {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.File.MatchPaths {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.File.MatchDirectories {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Network.MatchProtocols {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Capabilities.MatchCapabilities {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, list := range sources {
+		for _, src := range list {
+			if len(src.Path) == 0 && len(src.Dir) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ResolvedProcessWhiteListConflicts Function
 func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 	for source, val := range prof.FromSource {
@@ -317,6 +351,12 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 
 	if privileged {
 		profile.Privileged = true
+	}
+
+	for _, secPolicy := range securityPolicies {
+		if ae.Logger != nil && hasDirFromSource(secPolicy.Spec) {
+			ae.Logger.Warnf("Policy %s has fromSource dir entries, which are not supported by AppArmor and are skipped", secPolicy.Metadata["policyName"])
+		}
 	}
 
 	for _, secPolicy := range securityPolicies {

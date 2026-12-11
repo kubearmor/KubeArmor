@@ -26,6 +26,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define AUDIT_POSTURE 140
 #define BLOCK_POSTURE 141
 #define CAPABLE_KEY 200
+#define SOURCE_DIR_KEY 255
 #define TTY_LEN 64
 #define MAX_STR_ARR_ELEM 20
 #define MAX_NESTED_DNS_LABELS 10
@@ -101,7 +102,7 @@ struct
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __type(key, u32);
   __type(value, bufs_k);
-  __uint(max_entries, 4);
+  __uint(max_entries, 6);
 } bufk SEC(".maps");
 
 //-- Maps structs for argument matching----/
@@ -768,6 +769,86 @@ match:
   return val;
 }
 
+// fromSource dir
+//
+// A rule with a directory as fromSource is stored with "<dir>/*" (executables
+// directly in <dir>) or "<dir>/**" (executables in <dir> and its subdirectories)
+// as its source, along with a marker entry {path: SOURCE_DIR_KEY, source: the
+// same glob} so that the directory sources of an executable can be found with
+// one lookup per directory in its path.
+//
+// resolve_source_dir finds the most specific directory source of the executable
+// in exe->source: "<parent>/*", then "<parent>/**", then "<ancestor>/**" from
+// the deepest ancestor. If there is one, it is written to out->source (with
+// out->path zeroed) and true is returned.
+//
+// Only booleans are carried across loop iterations and candidates are kept in
+// map buffers, so that the verifier can prune states.
+#define SOURCE_DIR_MAX_LEN (MAX_STRING_SIZE - 3)
+#define SOURCE_DIR_SCRATCH 4
+#define SOURCE_DIR_RECURSIVE 5
+
+static __noinline bool resolve_source_dir(u32 *inner, bufs_k *exe, bufs_k *out, bufs_k *z)
+{
+  u32 scratch_idx = SOURCE_DIR_SCRATCH, rec_idx = SOURCE_DIR_RECURSIVE;
+  bufs_k *scratch = bpf_map_lookup_elem(&bufk, &scratch_idx);
+  if (scratch == NULL)
+    return false;
+  bufs_k *rec = bpf_map_lookup_elem(&bufk, &rec_idx);
+  if (rec == NULL)
+    return false;
+
+  bpf_map_update_elem(&bufk, &scratch_idx, z, BPF_ANY);
+  bpf_map_update_elem(&bufk, &rec_idx, z, BPF_ANY);
+  bpf_probe_read(out, sizeof(bufs_k), z);
+
+  scratch->path[0] = (char)SOURCE_DIR_KEY;
+  out->path[0] = (char)SOURCE_DIR_KEY;
+
+  // whether the loop reached the end of the path is kept in rec->path[0], and
+  // whether a "<dir>/**" source was found in rec->source[0], rather than in
+  // variables, so that the iterations of the loop don't differ in state
+  for (int i = 0; i < SOURCE_DIR_MAX_LEN; i++)
+  {
+    char c = exe->source[i];
+    if (c == '\0')
+    {
+      rec->path[0] = 1;
+      break;
+    }
+
+    scratch->source[i] = c;
+    if (c != '/')
+      continue;
+
+    // "<dir>/*", kept in out; the last one written is the parent directory
+    scratch->source[i + 1] = '*';
+    scratch->source[i + 2] = '\0';
+    bpf_probe_read_str(out->source, MAX_STRING_SIZE, scratch->source);
+
+    // "<dir>/**", kept in rec if there is a rule for it; the last one is the deepest
+    scratch->source[i + 2] = '*';
+    scratch->source[i + 3] = '\0';
+    if (bpf_map_lookup_elem(inner, scratch))
+      bpf_probe_read_str(rec->source, MAX_STRING_SIZE, scratch->source);
+  }
+
+  // "<parent>/*" is only known when the whole path was read
+  if (rec->path[0] && out->source[0] != '\0' && bpf_map_lookup_elem(inner, out))
+  {
+    out->path[0] = '\0';
+    return true;
+  }
+
+  bpf_probe_read(out, sizeof(bufs_k), z);
+  if (rec->source[0] != '\0')
+  {
+    bpf_probe_read_str(out->source, MAX_STRING_SIZE, rec->source);
+    return true;
+  }
+  return false;
+}
+
 static inline int match_and_enforce_path_hooks(struct path *f_path, u32 id,
                                                u32 eventID)
 {
@@ -818,6 +899,12 @@ static inline int match_and_enforce_path_hooks(struct path *f_path, u32 id,
   if (pk == NULL)
     return 0;
 
+  // "srcdir" holds the directory source of the source binary, if any
+  u32 three = 3;
+  bufs_k *srcdir = bpf_map_lookup_elem(&bufk, &three);
+  if (srcdir == NULL)
+    return 0;
+
   /* Extract full path from file structure provided by LSM Hook */
   bufs_t *path_buf = get_buf(PATH_BUFFER);
   if (path_buf == NULL)
@@ -865,84 +952,98 @@ static inline int match_and_enforce_path_hooks(struct path *f_path, u32 id,
   {
     bpf_probe_read_str(store->source, MAX_STRING_SIZE, src_ptr);
 
-    val = bpf_map_lookup_elem(inner, store);
-
-    if (val && (val->filemask & RULE_READ))
-    {
-      match = true;
-      goto decision;
-    }
+    /* match the rules of the source itself first, then the rules of its
+       most specific directory source (see resolve_source_dir) */
+    bufs_k *key = store;
 
 #pragma unroll
-    for (int i = 0; i < 64; i++)
+    for (int s = 0; s < 2; s++)
     {
-      if (store->path[i] == '\0')
-        break;
-
-      if (store->path[i] == '/')
+      if (s == 1)
       {
-        bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
+        if (!resolve_source_dir(inner, store, srcdir, z))
+          break;
+        bpf_probe_read_str(srcdir->path, MAX_STRING_SIZE, store->path);
+        key = srcdir;
+      }
 
-        match = false;
+      match = false;
+      recursivebuthint = false;
+      dirval = NULL;
 
-        bpf_probe_read_str(pk->path, i + 2, store->path);
-        /* Check Subdir with From Source */
-        bpf_probe_read_str(pk->source, MAX_STRING_SIZE, store->source);
-        dirval = bpf_map_lookup_elem(inner, pk);
-        if (dirval)
+      val = bpf_map_lookup_elem(inner, key);
+
+      if (val && (val->filemask & RULE_READ))
+      {
+        match = true;
+        goto decision;
+      }
+
+#pragma unroll
+      for (int i = 0; i < 64; i++)
+      {
+        if (store->path[i] == '\0')
+          break;
+
+        if (store->path[i] == '/')
         {
-          if ((dirval->filemask & RULE_DIR) && (dirval->filemask & RULE_READ))
+          bpf_map_update_elem(&bufk, &two, z, BPF_ANY);
+
+          match = false;
+
+          bpf_probe_read_str(pk->path, i + 2, store->path);
+          /* Check Subdir with From Source */
+          bpf_probe_read_str(pk->source, MAX_STRING_SIZE, key->source);
+          dirval = bpf_map_lookup_elem(inner, pk);
+          if (dirval)
           {
-            match = true;
-            if ((dirval->filemask &
-                 RULE_RECURSIVE))
-            { /* true directory match and */
-              /* not a hint suggests */
-              /* there are no possibility of child dir */
-              val = dirval;
-              if (dirval->filemask & RULE_HINT)
-              {
-                recursivebuthint = true;
-                continue;
+            if ((dirval->filemask & RULE_DIR) && (dirval->filemask & RULE_READ))
+            {
+              match = true;
+              if ((dirval->filemask &
+                   RULE_RECURSIVE))
+              { /* true directory match and */
+                /* not a hint suggests */
+                /* there are no possibility of child dir */
+                val = dirval;
+                if (dirval->filemask & RULE_HINT)
+                {
+                  recursivebuthint = true;
+                  continue;
+                }
+                else
+                {
+                  goto decision;
+                }
               }
               else
               {
-                goto decision;
+                continue; /* We continue the loop to see if we have more nested
+                           */
+                          /* directories and set match to false */
               }
             }
-            else
-            {
-              continue; /* We continue the loop to see if we have more nested
-                         */
-                        /* directories and set match to false */
-            }
+          }
+          else
+          {
+            break;
           }
         }
-        else
-        {
-          break;
-        }
       }
-    }
 
-    if (recursivebuthint)
-    {
-      match = true;
-      goto decision;
-    }
-    if (match)
-    {
-      if (dirval)
-      { /* to please the holy verifier */
-        val = dirval;
+      if (recursivebuthint)
+      {
+        match = true;
         goto decision;
       }
-    }
-
-    if (recursivebuthint)
-    {
-      match = true;
-      goto decision;
+      if (match)
+      {
+        if (dirval)
+        { /* to please the holy verifier */
+          val = dirval;
+          goto decision;
+        }
+      }
     }
   }
   bpf_map_update_elem(&bufk, &two, z, BPF_ANY);

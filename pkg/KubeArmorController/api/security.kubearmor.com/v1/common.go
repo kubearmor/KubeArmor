@@ -24,8 +24,17 @@ type MatchDirectoryType string
 // +kubebuilder:validation:Pattern=(^\/+.*[^\/]$)|(^\/$|^\/.*\/$)
 type MatchSyscallPathType string
 
+// +kubebuilder:validation:XValidation:rule="!(has(self.path) && has(self.dir))",message="fromSource: set either path or dir, not both"
+// +kubebuilder:validation:XValidation:rule="!(has(self.recursive) && self.recursive) || has(self.dir)",message="fromSource: recursive can only be used with dir"
 type MatchSourceType struct {
+	// +kubebuilder:validation:Optional
 	Path MatchPathType `json:"path,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	Dir MatchDirectoryType `json:"dir,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	Recursive bool `json:"recursive,omitempty"`
 }
 
 type ProcessPathType struct {
