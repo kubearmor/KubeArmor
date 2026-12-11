@@ -339,7 +339,7 @@ Now, we will briefly explain how to define a host security policy.
 
   The IP protocol values (`tcp`, `udp`, `icmp`, `icmpv6`, `sctp`) match on the transport protocol of a socket, while the socket type values (`stream`, `dgram`, `raw`, `rdm`, `seqpacket`, `dccp`, `packet`) match on the socket type regardless of the transport protocol in use. Each `matchProtocols` entry accepts only one protocol value, and multiple entries are evaluated with OR logic. Listing both `tcp` and `stream` therefore matches all TCP sockets or all stream sockets; it widens the set of traffic that is matched rather than narrowing it down. Note that `icmpv6` is handled the same way as `icmp` by the AppArmor enforcer.
 
-  Note: The SELinux enforcer only supports the `tcp`, `udp`, `icmp`, and `raw` values; it ignores all other socket types. In addition, SELinux requires `fromSource` for network rules to take effect. Other enforcers support all of the values listed above.
+  Note: The SELinux enforcer only supports the `tcp`, `udp`, `icmp`, and `raw` values; it ignores all other socket types. Other enforcers support all of the values listed above. In Kubernetes mode, the `KubeArmorHostPolicy` CRD marks `fromSource` as required for `network.matchProtocols`, so every enforcer requires a `fromSource` path for network rules to take effect.
 
   For example, the following policy blocks ICMP traffic originating from `/bin/ping` on the selected nodes, which effectively stops `ping`.
 
