@@ -7,7 +7,7 @@ replace (
 	github.com/kubearmor/KubeArmor => ../
 	github.com/kubearmor/KubeArmor/protobuf => ./
 	github.com/mattn/go-sqlite3 => github.com/mattn/go-sqlite3 v1.14.18
-	github.com/pkg/sftp => github.com/pkg/sftp v1.11.0
+	github.com/pkg/sftp => github.com/pkg/sftp v1.13.13
 	golang.org/x/image => golang.org/x/image v0.7.0
 )
 
