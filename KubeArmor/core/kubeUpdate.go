@@ -604,6 +604,35 @@ func (dm *KubeArmorDaemon) HandleUnknownNamespaceNsMap(container *tp.Container) 
 	dm.SystemMonitor.NsMapLock.Unlock()
 }
 
+// appArmorProfileFromAnnotation returns the profile name for an AppArmor
+// annotation value. Only localhost/<profile> values point to a profile on the
+// node, for anything else (unconfined, runtime/default) it returns false.
+func appArmorProfileFromAnnotation(value string) (string, bool) {
+	return strings.CutPrefix(value, "localhost/")
+}
+
+// appArmorProfilesFromAnnotations reads the AppArmor annotations of a pod. It
+// returns the localhost profiles per container, and the containers that ask
+// for any other profile (unconfined, runtime/default), which are left as they are.
+func appArmorProfilesFromAnnotations(annotations map[string]string) (map[string]string, map[string]struct{}) {
+	profiles := map[string]string{}
+	explicitProfiles := map[string]struct{}{}
+
+	for k, v := range annotations {
+		containerName, ok := strings.CutPrefix(k, "container.apparmor.security.beta.kubernetes.io/")
+		if !ok || containerName == "" {
+			continue
+		}
+		if profile, ok := appArmorProfileFromAnnotation(v); ok {
+			profiles[containerName] = profile
+		} else {
+			explicitProfiles[containerName] = struct{}{}
+		}
+	}
+
+	return profiles, explicitProfiles
+}
+
 func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	if event != addEvent && event != updateEvent && event != deleteEvent {
 		return
@@ -778,7 +807,9 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	pod.PrivilegedContainers = make(map[string]struct{})
 	pod.PrivilegedAppArmorProfiles = make(map[string]struct{})
 	if dm.RuntimeEnforcer != nil && dm.RuntimeEnforcer.EnforcerType == "AppArmor" {
-		appArmorAnnotations := map[string]string{}
+		// containers that ask for a non-localhost profile (unconfined,
+		// runtime/default) are left as they are
+		appArmorAnnotations, explicitProfiles := appArmorProfilesFromAnnotations(pod.Annotations)
 		updateAppArmor := false
 		dm.OwnerInfoLock.RLock()
 		if dm.OwnerInfo[pod.Metadata["podName"]].Name != "" {
@@ -840,18 +871,6 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 		}
 		dm.OwnerInfoLock.RUnlock()
 
-		for k, v := range pod.Annotations {
-			if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io") {
-				if v == "unconfined" {
-					containerName := strings.Split(k, "/")[1]
-					appArmorAnnotations[containerName] = v
-				} else {
-					containerName := strings.Split(k, "/")[1]
-					appArmorAnnotations[containerName] = strings.Split(v, "/")[1]
-				}
-			}
-		}
-
 		for _, container := range obj.Spec.Containers {
 			var privileged bool
 			// store privileged containers
@@ -862,7 +881,8 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 				privileged = true
 			}
 			profileName := "kubearmor-" + pod.Metadata["namespaceName"] + "-" + podOwnerName + "-" + container.Name
-			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
+			_, explicit := explicitProfiles[container.Name]
+			if _, ok := appArmorAnnotations[container.Name]; !ok && !explicit && kl.ContainsElement(containers, container.Name) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
 				// if the container is privileged or it has more than one capabilities added

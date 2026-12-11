@@ -42,30 +42,33 @@ func AppArmorAnnotator(pod *corev1.Pod, binding *corev1.Binding, isBinding bool)
 		podOwnerName = pod.ObjectMeta.Name
 	}
 
+	// containers that already ask for a non-localhost profile (unconfined,
+	// runtime/default) are left as they are
+	explicitProfiles := map[string]struct{}{}
+
 	// Get existent kubearmor annotations
 	for k, v := range pod.Annotations {
 		if strings.HasPrefix(k, appArmorAnnotation) {
-			if v == "unconfined" {
-				containerName := strings.Split(k, "/")[1]
-				podAnnotations[containerName] = v
+			containerName := strings.TrimPrefix(k, appArmorAnnotation)
+			if profile, ok := strings.CutPrefix(v, "localhost/"); ok {
+				podAnnotations[containerName] = profile
 			} else {
-				containerName := strings.Split(k, "/")[1]
-				podAnnotations[containerName] = strings.Split(v, "/")[1]
+				explicitProfiles[containerName] = struct{}{}
 			}
 		}
 	}
 
 	// Get the remaining containers / not addressed explicitly in the annotation
 	for _, container := range pod.Spec.Containers {
+		if _, ok := explicitProfiles[container.Name]; ok {
+			continue
+		}
 		if _, ok := podAnnotations[container.Name]; !ok {
 			podAnnotations[container.Name] = "kubearmor-" + pod.Namespace + "-" + podOwnerName + "-" + container.Name
 		}
 	}
 	// Add kubearmor annotations to the pod
 	for k, v := range podAnnotations {
-		if v == "unconfined" {
-			continue
-		}
 		if isBinding {
 			binding.Annotations[appArmorAnnotation+k] = "localhost/" + v
 		} else {
