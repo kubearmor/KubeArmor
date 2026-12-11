@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/types"
@@ -48,12 +49,19 @@ type MetadataDetails struct {
 	Name      string `json:"name"`
 }
 
+// openLogFile opens the hook log for appending. The container runtime runs the
+// hook as root, so the file is created with owner only permissions, and
+// O_NOFOLLOW makes the open fail instead of writing through a symlink another
+// local user left at the path.
+func openLogFile() (*os.File, error) {
+	return os.OpenFile(filepath.Clean(logOutputPath), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+}
+
 func logError(err error) {
 	if err == nil {
 		return
 	}
-	// Append error to /tmp/podman-error.log
-	f, ferr := os.OpenFile(logOutputPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, ferr := openLogFile()
 	if ferr != nil {
 		// if even logging fails, fallback to stderr
 		log.Println("error opening log file:", ferr)
@@ -66,7 +74,7 @@ func logError(err error) {
 func main() {
 	flag.StringVar(&kubeArmorSocket, "kubearmor-socket", "/var/run/kubearmor/ka.sock", "KubeArmor socket")
 	flag.StringVar(&runtimeSocket, "runtime-socket", "", "container runtime socket")
-	flag.StringVar(&logOutputPath, "log-path", "/tmp/podman-error.log", "error log output path")
+	flag.StringVar(&logOutputPath, "log-path", LOGPATH, "error log output path")
 	flag.BoolVar(&detached, "detached", false, "run detached")
 	flag.Parse()
 
@@ -397,12 +405,16 @@ func startDetachedProcess() error {
 	args := os.Args[1:]
 	args = append(args, "--detached")
 	cmd := exec.Command(os.Args[0], args...)
-	logFile, err := os.OpenFile(logOutputPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0666)
+	logFile, err := openLogFile()
 	if err != nil {
-		return err
+		// the detached process is what reports the containers that already
+		// exist, so it still has to start when the log is not writable
+		log.Println("error opening log file:", err)
+	} else {
+		defer logFile.Close()
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
 	}
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
 	err = cmd.Start()
 	if err != nil {
 		return err
