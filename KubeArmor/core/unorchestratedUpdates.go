@@ -6,6 +6,7 @@ package core
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -784,7 +785,7 @@ func (dm *KubeArmorDaemon) ParseAndUpdateContainerSecurityPolicy(event tp.K8sKub
 			// backup SecurityPolicy to file
 			dm.backupKubeArmorContainerPolicy(secPolicy)
 		case "DELETED":
-			dm.removeBackUpPolicy(secPolicy.Metadata["policyName"])
+			dm.removeBackUpPolicy(KubeArmorPolicy, secPolicy.Metadata["policyName"])
 		}
 	}
 	switch event.Type {
@@ -801,11 +802,42 @@ func (dm *KubeArmorDaemon) ParseAndUpdateContainerSecurityPolicy(event tp.K8sKub
 // == Backup & Restore == //
 // ====================== //
 
+// policyBackupDir is where policies are backed up in non-k8s mode
+var policyBackupDir = cfg.PolicyDir
+
+// policyBackupFile returns the backup file of a policy. The kind is part of
+// the name so that policies of different kinds can share a name.
+func policyBackupFile(kind, name string) string {
+	return policyBackupDir + kind + "-" + name + ".yaml"
+}
+
+// removeLegacyBackup removes the backup of a policy made before backups were
+// named after their kind (<name>.yaml), if it holds the given kind of policy
+func removeLegacyBackup(kind, name string) {
+	fname := policyBackupDir + name + ".yaml"
+
+	data, err := os.ReadFile(filepath.Clean(fname))
+	if err != nil {
+		return
+	}
+
+	var backup struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(data, &backup); err != nil || backup.Kind != kind {
+		return
+	}
+
+	if err := kl.RemoveSafe(fname); err != nil {
+		kg.Errf("unable to delete file:%s err=%s", fname, err.Error())
+	}
+}
+
 func (dm *KubeArmorDaemon) backupPolicy(kind string, metadata map[string]string, spec any) {
 	// Check for "/opt/kubearmor/policies" path. If dir not found, create the same
-	if _, err := os.Stat(cfg.PolicyDir); err != nil {
-		if err = os.MkdirAll(cfg.PolicyDir, 0700); err != nil {
-			kg.Warnf("Dir creation failed for [%v]", cfg.PolicyDir)
+	if _, err := os.Stat(policyBackupDir); err != nil {
+		if err = os.MkdirAll(policyBackupDir, 0700); err != nil {
+			kg.Warnf("Dir creation failed for [%v]", policyBackupDir)
 			return
 		}
 	}
@@ -820,46 +852,46 @@ func (dm *KubeArmorDaemon) backupPolicy(kind string, metadata map[string]string,
 		Spec:     spec,
 	}
 
-	var file *os.File
-	var err error
-
-	if file, err = os.Create(cfg.PolicyDir + metadata["policyName"] + ".yaml"); err == nil {
-		if policyBytes, err := json.Marshal(backup); err == nil {
-			if _, err = file.Write(policyBytes); err == nil {
-				if err := file.Close(); err != nil {
-					dm.Logger.Err(err.Error())
-				}
-			}
-		}
+	policyBytes, err := json.Marshal(backup)
+	if err != nil {
+		kg.Warnf("Failed to back up %s %s (%s)", kind, metadata["policyName"], err.Error())
+		return
 	}
 
+	fname := policyBackupFile(kind, metadata["policyName"])
+	if err := os.WriteFile(fname, policyBytes, 0600); err != nil {
+		kg.Warnf("Failed to back up %s %s (%s)", kind, metadata["policyName"], err.Error())
+		return
+	}
+
+	removeLegacyBackup(kind, metadata["policyName"])
 }
 
 // backupKubeArmorHostPolicy Function
 func (dm *KubeArmorDaemon) backupKubeArmorHostPolicy(policy tp.HostSecurityPolicy) {
-	dm.backupPolicy("KubeArmorHostPolicy", policy.Metadata, policy.Spec)
+	dm.backupPolicy(KubeArmorHostPolicy, policy.Metadata, policy.Spec)
 }
 
 // Back up KubeArmor container policies in /opt/kubearmor/policies
 func (dm *KubeArmorDaemon) backupKubeArmorContainerPolicy(policy tp.SecurityPolicy) {
-	dm.backupPolicy("KubeArmorPolicy", policy.Metadata, policy.Spec)
+	dm.backupPolicy(KubeArmorPolicy, policy.Metadata, policy.Spec)
 }
 
 // backupKubeArmorNetworkPolicy Function
 func (dm *KubeArmorDaemon) backupKubeArmorNetworkPolicy(policy tp.NetworkSecurityPolicy) {
-	dm.backupPolicy("KubeArmorNetworkPolicy", policy.Metadata, policy.Spec)
+	dm.backupPolicy(KubeArmorNetworkPolicy, policy.Metadata, policy.Spec)
 }
 
 func (dm *KubeArmorDaemon) restoreKubeArmorPolicies() {
-	if _, err := os.Stat(cfg.PolicyDir); err != nil {
+	if _, err := os.Stat(policyBackupDir); err != nil {
 		kg.Warn("Policies dir not found for restoration")
 		return
 	}
 
 	// List all policies files from "/opt/kubearmor/policies" path
-	if policyFiles, err := os.ReadDir(cfg.PolicyDir); err == nil {
+	if policyFiles, err := os.ReadDir(policyBackupDir); err == nil {
 		for _, file := range policyFiles {
-			if data, err := os.ReadFile(cfg.PolicyDir + file.Name()); err == nil {
+			if data, err := os.ReadFile(filepath.Clean(policyBackupDir + file.Name())); err == nil {
 
 				var k struct {
 					Kind     string            `json:"kind"`
@@ -915,10 +947,10 @@ func (dm *KubeArmorDaemon) restoreKubeArmorPolicies() {
 }
 
 // removeBackUpPolicy Function
-func (dm *KubeArmorDaemon) removeBackUpPolicy(name string) {
+func (dm *KubeArmorDaemon) removeBackUpPolicy(kind, name string) {
+	removeLegacyBackup(kind, name)
 
-	fname := cfg.PolicyDir + name + ".yaml"
-	// Check for "/opt/kubearmor/policies" path. If dir not found, create the same
+	fname := policyBackupFile(kind, name)
 	if _, err := os.Stat(fname); err != nil {
 		kg.Printf("Backup policy [%v] not exist", fname)
 		return
