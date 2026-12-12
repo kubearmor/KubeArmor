@@ -5,6 +5,7 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -33,7 +34,9 @@ func (p *PolicyServer) ContainerPolicy(c context.Context, data *pb.Policy) (*pb.
 		return res, nil
 	}
 	policyEvent := tp.K8sKubeArmorPolicyEvent{}
-	err := json.Unmarshal(data.Policy, &policyEvent)
+	dec := json.NewDecoder(bytes.NewReader(data.Policy))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&policyEvent)
 
 	if err == nil {
 
@@ -48,7 +51,7 @@ func (p *PolicyServer) ContainerPolicy(c context.Context, data *pb.Policy) (*pb.
 
 	} else {
 
-		kg.Warn("Invalid Container Policy Event")
+		kg.Warnf("Invalid Container Policy Event: %v", err)
 
 		res.Status = pb.PolicyStatus_Invalid
 	}
@@ -66,7 +69,9 @@ func (p *PolicyServer) HostPolicy(c context.Context, data *pb.Policy) (*pb.Respo
 	}
 	policyEvent := tp.K8sKubeArmorHostPolicyEvent{}
 
-	err := json.Unmarshal(data.Policy, &policyEvent)
+	dec := json.NewDecoder(bytes.NewReader(data.Policy))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&policyEvent)
 	if err == nil {
 
 		if policyEvent.Object.Metadata.Name != "" {
@@ -82,7 +87,7 @@ func (p *PolicyServer) HostPolicy(c context.Context, data *pb.Policy) (*pb.Respo
 		}
 
 	} else {
-		kg.Warn("Invalid Host Policy Event")
+		kg.Warnf("Invalid Host Policy Event: %v", err)
 		res.Status = pb.PolicyStatus_Invalid
 	}
 
@@ -99,7 +104,9 @@ func (p *PolicyServer) NetworkPolicy(c context.Context, data *pb.Policy) (*pb.Re
 	}
 	policyEvent := tp.K8sKubeArmorNetworkPolicyEvent{}
 
-	err := json.Unmarshal(data.Policy, &policyEvent)
+	dec := json.NewDecoder(bytes.NewReader(data.Policy))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&policyEvent)
 	if err == nil {
 
 		if policyEvent.Object.Metadata.Name != "" {
@@ -115,7 +122,7 @@ func (p *PolicyServer) NetworkPolicy(c context.Context, data *pb.Policy) (*pb.Re
 		}
 
 	} else {
-		kg.Warn("Invalid Network Policy Event")
+		kg.Warnf("Invalid Network Policy Event: %v", err)
 		res.Status = pb.PolicyStatus_Invalid
 	}
 
