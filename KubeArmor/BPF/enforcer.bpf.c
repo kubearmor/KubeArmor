@@ -630,13 +630,19 @@ decision:
         if (is_pts(t))
         {
           setRetval(val->processmask, &retval);
-          goto ringbuf;
+          // a matched Allow rule needs no event: user space drops it
+          if (retval == BLOCK || retval == AUDIT)
+            goto ringbuf;
+          return 0;
         }
       }
       else
       {
         setRetval(val->processmask, &retval);
-        goto ringbuf;
+        // a matched Allow rule needs no event: user space drops it
+        if (retval == BLOCK || retval == AUDIT)
+          goto ringbuf;
+        return 0;
       }
     }
   }
@@ -855,7 +861,10 @@ decision:
     {
       setRetval(val->processmask, &retval);
     }
-    goto ringbuf;
+    // a matched Allow rule needs no event: user space drops it
+    if (retval == BLOCK || retval == AUDIT)
+      goto ringbuf;
+    return 0;
   }
 
   bpf_map_update_elem(&bufk, &one, z, BPF_ANY);
@@ -1013,7 +1022,10 @@ decision:
     if (val)
     {
       setRetval(val->processmask, &retval);
-      goto ringbuf;
+      // a matched Allow rule needs no event: user space drops it
+      if (retval == BLOCK || retval == AUDIT)
+        goto ringbuf;
+      return 0;
     }
   }
 
