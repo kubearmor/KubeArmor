@@ -172,6 +172,7 @@ const (
 	apiObserverMapKsOpensslReadContext       = "ks_openssl_read_context"
 	apiObserverMapKsOpensslWriteContext      = "ks_openssl_write_context"
 	apiObserverMapKsPendingSocketFd          = "ks_pending_socket_fd"
+	apiObserverMapKsPidLastReadFd            = "ks_pid_last_read_fd"
 	apiObserverMapKsPidLastSocketFd          = "ks_pid_last_socket_fd"
 	apiObserverMapKsSslToFd                  = "ks_ssl_to_fd"
 	apiObserverMapKsTgidLastSocketFd         = "ks_tgid_last_socket_fd"
@@ -196,6 +197,8 @@ const (
 	apiObserverProgKaUprobeGoTlsWriteEx      = "ka_uprobe_go_tls_write_ex"
 	apiObserverProgKsKprobeTcpRecvmsg        = "ks_kprobe_tcp_recvmsg"
 	apiObserverProgKsKprobeTcpSendmsg        = "ks_kprobe_tcp_sendmsg"
+	apiObserverProgKsSslDoHandshake          = "ks_ssl_do_handshake"
+	apiObserverProgKsSslFree                 = "ks_ssl_free"
 	apiObserverProgKsSslPending              = "ks_ssl_pending"
 	apiObserverProgKsSslRead                 = "ks_ssl_read"
 	apiObserverProgKsSslReadEx               = "ks_ssl_read_ex"
@@ -278,6 +281,8 @@ type apiObserverProgramSpecs struct {
 	KaUprobeGoTlsWriteEx   *ebpf.ProgramSpec `ebpf:"ka_uprobe_go_tls_write_ex"`
 	KsKprobeTcpRecvmsg     *ebpf.ProgramSpec `ebpf:"ks_kprobe_tcp_recvmsg"`
 	KsKprobeTcpSendmsg     *ebpf.ProgramSpec `ebpf:"ks_kprobe_tcp_sendmsg"`
+	KsSslDoHandshake       *ebpf.ProgramSpec `ebpf:"ks_ssl_do_handshake"`
+	KsSslFree              *ebpf.ProgramSpec `ebpf:"ks_ssl_free"`
 	KsSslPending           *ebpf.ProgramSpec `ebpf:"ks_ssl_pending"`
 	KsSslRead              *ebpf.ProgramSpec `ebpf:"ks_ssl_read"`
 	KsSslReadEx            *ebpf.ProgramSpec `ebpf:"ks_ssl_read_ex"`
@@ -341,6 +346,7 @@ type apiObserverMapSpecs struct {
 	KsOpensslReadContext       *ebpf.MapSpec `ebpf:"ks_openssl_read_context"`
 	KsOpensslWriteContext      *ebpf.MapSpec `ebpf:"ks_openssl_write_context"`
 	KsPendingSocketFd          *ebpf.MapSpec `ebpf:"ks_pending_socket_fd"`
+	KsPidLastReadFd            *ebpf.MapSpec `ebpf:"ks_pid_last_read_fd"`
 	KsPidLastSocketFd          *ebpf.MapSpec `ebpf:"ks_pid_last_socket_fd"`
 	KsSslToFd                  *ebpf.MapSpec `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.MapSpec `ebpf:"ks_tgid_last_socket_fd"`
@@ -414,6 +420,7 @@ type apiObserverMaps struct {
 	KsOpensslReadContext       *ebpf.Map `ebpf:"ks_openssl_read_context"`
 	KsOpensslWriteContext      *ebpf.Map `ebpf:"ks_openssl_write_context"`
 	KsPendingSocketFd          *ebpf.Map `ebpf:"ks_pending_socket_fd"`
+	KsPidLastReadFd            *ebpf.Map `ebpf:"ks_pid_last_read_fd"`
 	KsPidLastSocketFd          *ebpf.Map `ebpf:"ks_pid_last_socket_fd"`
 	KsSslToFd                  *ebpf.Map `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.Map `ebpf:"ks_tgid_last_socket_fd"`
@@ -462,6 +469,7 @@ func (m *apiObserverMaps) Close() error {
 		m.KsOpensslReadContext,
 		m.KsOpensslWriteContext,
 		m.KsPendingSocketFd,
+		m.KsPidLastReadFd,
 		m.KsPidLastSocketFd,
 		m.KsSslToFd,
 		m.KsTgidLastSocketFd,
@@ -500,6 +508,8 @@ type apiObserverPrograms struct {
 	KaUprobeGoTlsWriteEx   *ebpf.Program `ebpf:"ka_uprobe_go_tls_write_ex"`
 	KsKprobeTcpRecvmsg     *ebpf.Program `ebpf:"ks_kprobe_tcp_recvmsg"`
 	KsKprobeTcpSendmsg     *ebpf.Program `ebpf:"ks_kprobe_tcp_sendmsg"`
+	KsSslDoHandshake       *ebpf.Program `ebpf:"ks_ssl_do_handshake"`
+	KsSslFree              *ebpf.Program `ebpf:"ks_ssl_free"`
 	KsSslPending           *ebpf.Program `ebpf:"ks_ssl_pending"`
 	KsSslRead              *ebpf.Program `ebpf:"ks_ssl_read"`
 	KsSslReadEx            *ebpf.Program `ebpf:"ks_ssl_read_ex"`
@@ -541,6 +551,8 @@ func (p *apiObserverPrograms) Close() error {
 		p.KaUprobeGoTlsWriteEx,
 		p.KsKprobeTcpRecvmsg,
 		p.KsKprobeTcpSendmsg,
+		p.KsSslDoHandshake,
+		p.KsSslFree,
 		p.KsSslPending,
 		p.KsSslRead,
 		p.KsSslReadEx,

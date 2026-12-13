@@ -1512,7 +1512,7 @@ func (d *Dissector) processH2Headers(conn *h2Conn, f *http2.MetaHeadersFrame, in
 			streamID: sid,
 			ts:       info.timestamp,
 			srcIP:    info.srcIP, dstIP: info.dstIP,
-			srcPort:  info.srcPort, dstPort: info.dstPort,
+			srcPort: info.srcPort, dstPort: info.dstPort,
 			cgroupID: info.cgroupID,
 			isSSL:    info.isSSL,
 			reqHdrs:  make(map[string]string),

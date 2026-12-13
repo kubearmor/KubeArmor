@@ -107,6 +107,10 @@ static __always_inline void ks_handle_read(void *ctx, __u64 fd, int is_socket_sy
   if (is_socket_syscall) {
     bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd((__u32)fd);
+    if (fd > 2) {
+      __u32 fd_u32 = (__u32)fd;
+      bpf_map_update_elem(&ks_pid_last_read_fd, &id, &fd_u32, BPF_ANY);
+    }
   } else {
     ks_stash_pending_fd(id, (__u32)fd);
   }
@@ -117,6 +121,9 @@ static __always_inline void ks_handle_write(void *ctx, __u64 fd, int is_socket_s
   __u32 tgid = id >> 32;
   if (!ks_is_tracked_tgid(tgid))
     return;
+
+  /* Thread moved on to writing — any previous read() callback is over. */
+  bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
 
   struct ks_ssl_info *info_ptr =
       bpf_map_lookup_elem(&ks_openssl_write_context, &id);
@@ -168,6 +175,9 @@ int ks_sys_exit_read(struct ks_sys_exit_rw_ctx *ctx) {
     return 0;
   bpf_map_delete_elem(&ks_go_kernel_read_context, &id);
   bpf_map_delete_elem(&ks_pending_socket_fd, &id);
+  if ((__s64)ctx->ret <= 0) {
+    bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+  }
   return 0;
 }
 
@@ -249,5 +259,8 @@ int ks_sys_exit_readv(struct ks_sys_exit_rw_ctx *ctx) {
     return 0;
   bpf_map_delete_elem(&ks_go_kernel_read_context, &id);
   bpf_map_delete_elem(&ks_pending_socket_fd, &id);
+  if ((__s64)ctx->ret <= 0) {
+    bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
+  }
   return 0;
 }

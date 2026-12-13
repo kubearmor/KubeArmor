@@ -97,7 +97,8 @@ ks_tcp_forward_openssl(struct pt_regs *ctx, __u64 id,
 /* Shared kprobe handler for tcp_sendmsg / tcp_recvmsg. */
 static __always_inline void
 ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
-              void *map_fd_go_kernel, void *map_fd_go_user_kernel) {
+              void *map_fd_go_kernel, void *map_fd_go_user_kernel,
+              int is_recv) {
   __u64 id = bpf_get_current_pid_tgid();
   __u32 tgid = id >> 32;
   if (!ks_is_tracked_tgid(tgid))
@@ -115,6 +116,9 @@ ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
     __u32 fd = *pending_fd;
     bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd(fd);
+    if (is_recv) {
+      bpf_map_update_elem(&ks_pid_last_read_fd, &id, &fd, BPF_ANY);
+    }
     __u64 key = ((__u64)tgid << 32) | fd;
     bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);
   }
@@ -149,7 +153,7 @@ SEC("kprobe/tcp_sendmsg")
 int ks_kprobe_tcp_sendmsg(struct pt_regs *ctx) {
   ks_tcp_kprobe(ctx, &ks_openssl_write_context,
                 &ks_go_kernel_write_context,
-                &ks_go_user_kernel_write_context);
+                &ks_go_user_kernel_write_context, 0);
   return 0;
 }
 
@@ -157,6 +161,6 @@ SEC("kprobe/tcp_recvmsg")
 int ks_kprobe_tcp_recvmsg(struct pt_regs *ctx) {
   ks_tcp_kprobe(ctx, &ks_openssl_read_context,
                 &ks_go_kernel_read_context,
-                &ks_go_user_kernel_read_context);
+                &ks_go_user_kernel_read_context, 1);
   return 0;
 }

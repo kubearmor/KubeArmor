@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	pb "github.com/kubearmor/api-events-proto/golang"
 	"github.com/google/uuid"
+	pb "github.com/kubearmor/api-events-proto/golang"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

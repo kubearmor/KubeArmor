@@ -516,7 +516,7 @@ func (conn *asmConn) getOrCreateStream(sid uint32, info streamInfo) *h2AsmStream
 			streamID: sid,
 			ts:       info.timestamp,
 			srcIP:    info.srcIP, dstIP: info.dstIP,
-			srcPort:  info.srcPort, dstPort: info.dstPort,
+			srcPort: info.srcPort, dstPort: info.dstPort,
 			cgroupID: info.cgroupID,
 			isSSL:    info.isSSL,
 			reqHdrs:  make(map[string]string),

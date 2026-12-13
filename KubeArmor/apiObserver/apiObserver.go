@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	pb "github.com/kubearmor/api-events-proto/golang"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+	pb "github.com/kubearmor/api-events-proto/golang"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/cgroup"
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/dissector"
@@ -1427,12 +1427,27 @@ func (ao *APIObserver) attachSSLProbesForMatch(m ssl.SSLLibMatch) []link.Link {
 		"SSL_read_ex", ao.objs.KsSslReadEx, ao.objs.KsSslRetReadEx, resolveAddr)...)
 
 	// SSL_pending — proactive context capture for double-read pattern.
-	if l, err := attachUprobeWithFallback(ex, "SSL_pending", ao.objs.KsSslPending, 0); err == nil {
-		links = append(links, l)
-	} else if isStaticSSL {
-		if addr, ok := syms.Address("SSL_pending"); ok {
-			if l, err := ex.Uprobe("", ao.objs.KsSslPending, &link.UprobeOptions{Address: addr}); err == nil {
-				links = append(links, l)
+	// SSL_do_handshake — binds SSL* -> FD on read(ServerHello/ClientHello) before first SSL_write.
+	// SSL_free — removes SSL* -> FD binding immediately on free to prevent heap-reuse collision.
+	singleProbes := []struct {
+		sym  string
+		prog *ebpf.Program
+	}{
+		{"SSL_pending", ao.objs.KsSslPending},
+		{"SSL_do_handshake", ao.objs.KsSslDoHandshake},
+		{"SSL_free", ao.objs.KsSslFree},
+	}
+	for _, sp := range singleProbes {
+		if sp.prog == nil {
+			continue
+		}
+		if l, err := attachUprobeWithFallback(ex, sp.sym, sp.prog, 0); err == nil {
+			links = append(links, l)
+		} else if isStaticSSL {
+			if addr, ok := syms.Address(sp.sym); ok {
+				if l, err := ex.Uprobe("", sp.prog, &link.UprobeOptions{Address: addr}); err == nil {
+					links = append(links, l)
+				}
 			}
 		}
 	}

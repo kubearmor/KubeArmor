@@ -18,9 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	apipb "github.com/kubearmor/api-events-proto/golang"
 	"github.com/google/uuid"
 	pb "github.com/kubearmor/KubeArmor/protobuf"
+	apipb "github.com/kubearmor/api-events-proto/golang"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"

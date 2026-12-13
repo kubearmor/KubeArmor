@@ -134,6 +134,18 @@ struct {
   __type(value, __u32);
 } ks_pid_last_socket_fd SEC(".maps");
 
+/* Per-thread last-READ-socket-FD cache.
+ * Updated ONLY on socket read syscalls (recvfrom/recvmsg or read/readv
+ * confirmed by tcp_recvmsg), and consumed immediately by the synchronous
+ * SSL_do_handshake/SSL_read callback that follows read() in libuv/Node.js.
+ * Prevents write()/connect() on other sockets from clobbering SSL*->FD binding. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 8192);
+  __type(key, __u64);
+  __type(value, __u32);
+} ks_pid_last_read_fd SEC(".maps");
+
 /* Per-process last-socket-FD cache (Java/Netty useTasks=true fallback). */
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);

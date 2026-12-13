@@ -161,7 +161,10 @@ int ks_sys_exit_connect(struct ks_sys_exit_connect_ctx *ctx) {
   bpf_map_update_elem(&ks_connection_context, &key, &flags, BPF_ANY);
 
   /* Also cache for memory BIO fallback — covers first SSL operation
-   * on outgoing connections before any read/write fires. */
+   * on outgoing connections before any read/write fires. Clear any stale
+   * read FD on this thread so the upcoming ClientHello handshake does not
+   * inherit a previous connection's read FD. */
+  bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
   ks_cache_socket_fd(fd);
   return 0;
 }
@@ -193,6 +196,10 @@ int ks_sys_enter_close(struct ks_sys_enter_close_ctx *ctx) {
   __u32 *last_pid_fd = bpf_map_lookup_elem(&ks_pid_last_socket_fd, &id);
   if (last_pid_fd != NULL && *last_pid_fd == fd) {
     bpf_map_delete_elem(&ks_pid_last_socket_fd, &id);
+  }
+  __u32 *last_read_fd = bpf_map_lookup_elem(&ks_pid_last_read_fd, &id);
+  if (last_read_fd != NULL && *last_read_fd == fd) {
+    bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
   }
   __u32 *last_tgid_fd = bpf_map_lookup_elem(&ks_tgid_last_socket_fd, &pid);
   if (last_tgid_fd != NULL && *last_tgid_fd == fd) {
