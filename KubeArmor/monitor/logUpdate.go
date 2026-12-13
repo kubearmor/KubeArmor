@@ -475,6 +475,12 @@ func (mon *SystemMonitor) UpdateLogs() {
 				}
 				log.Data = log.Data + " domain=" + sockAddr["sa_family"]
 
+				// the probe always reads the protocol name (TCP/TCPv6) from the
+				// kernel: an empty one means the eBPF side failed to read it
+				if protocol == "" {
+					mon.Logger.Debugf("%s event with empty protocol (pid=%d, comm=%s)", log.Data, msg.ContextSys.HostPID, strings.TrimRight(string(msg.ContextSys.Comm[:]), "\x00"))
+				}
+
 			case SysConnect: // fd, sockaddr
 				if len(msg.ContextArgs) != 2 {
 					continue

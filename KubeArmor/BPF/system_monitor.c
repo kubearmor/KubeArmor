@@ -2188,6 +2188,19 @@ static __always_inline int get_connection_info(struct sock_common *conn, struct 
     return 0;
 }
 
+// copy the protocol name of a socket (e.g., "TCP", "TCPv6") into dst
+//
+// skc_prot->name is a char array inside struct proto, so it is read straight
+// from kernel memory into dst. Reading it through READ_KERN() would return a
+// pointer to a stack temporary whose lifetime has already ended, and the
+// compiler is free to reuse that slot for dst, wiping the name before the copy
+static __always_inline void get_proto_name(struct sock_common *conn, char *dst, u32 size)
+{
+    struct proto *prot = conn->skc_prot;
+
+    bpf_probe_read_str(dst, size, GET_FIELD_ADDR(prot->name));
+}
+
 SEC("kprobe/__x64_sys_tcp_connect")
 int kprobe__tcp_connect(struct pt_regs *ctx)
 {
@@ -2263,15 +2276,10 @@ int kretprobe__tcp_connect(struct pt_regs *ctx)
         return 0;
     }
 
-    const char *proto_str_p = READ_KERN(conn.skc_prot->name);
-
-    // so far this is the only hack that worked, using a temporary stack variable
-    // skc_prot->name is of size 32
-    // but it's unclear why extending to 32 leading to issues
-    // we're not expecting protocol string (TCP/TCPv6) to exceed 16 bytes size
-    // it's should be safe to use 16 here
+    // skc_prot->name is of size 32, but we're not expecting the protocol
+    // string (TCP/TCPv6) to exceed 16 bytes, so 16 is safe here
     char proto_str[16] = {};
-    bpf_probe_read_str(proto_str, sizeof(proto_str), proto_str_p);
+    get_proto_name(&conn, proto_str, sizeof(proto_str));
 
     args.args[0] = (unsigned long)proto_str;
 
@@ -2361,14 +2369,10 @@ int kretprobe__inet_csk_accept(struct pt_regs *ctx)
         return 0;
     }
 
-    const char *proto_str_p = READ_KERN(conn.skc_prot->name);
-    // so far this is the only hack that worked, using a temporary stack variable
-    // skc_prot->name is of size 32
-    // but it's unclear why extending to 32 leading to issues
-    // we're not expecting protocol string (TCP/TCPv6) to exceed 16 bytes size
-    // it's should be safe to use 16 here
+    // skc_prot->name is of size 32, but we're not expecting the protocol
+    // string (TCP/TCPv6) to exceed 16 bytes, so 16 is safe here
     char proto_str[16] = {};
-    bpf_probe_read_str(proto_str, sizeof(proto_str), proto_str_p);
+    get_proto_name(&conn, proto_str, sizeof(proto_str));
 
     args.args[0] = (unsigned long)proto_str;
 
