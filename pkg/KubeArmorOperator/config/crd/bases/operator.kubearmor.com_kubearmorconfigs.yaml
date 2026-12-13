@@ -72,8 +72,20 @@ spec:
                 type: object
               alertThrottling:
                 type: boolean
+              apiAllowNamespaces:
+                type: string
+              apiBlockNamespaces:
+                type: string
+              apiBlockedAuthorities:
+                type: string
+              apiExcludedPorts:
+                type: string
               controllerPort:
                 type: integer
+              enableAPIObserver:
+                type: boolean
+              matchArgs:
+                type: boolean
               defaultCapabilitiesPosture:
                 enum:
                 - audit

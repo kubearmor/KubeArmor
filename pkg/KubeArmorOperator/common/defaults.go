@@ -96,6 +96,15 @@ var (
 	ConfigEnableNRI                   string = "enableNRI"
 	ConfigDropResourceFromProcessLogs string = "dropResourceFromProcessLogs"
 	ConfigArgMatching                 string = "matchArgs"
+	ConfigEnableAPIObserver           string = "enableAPIObserver"
+	ConfigApiAllowNamespaces          string = "apiAllowNamespaces"
+	ConfigApiBlockNamespaces          string = "apiBlockNamespaces"
+	ConfigApiBlockedAuthorities       string = "apiBlockedAuthorities"
+	ConfigApiExcludedPorts            string = "apiExcludedPorts"
+
+	EnableAPIObserver  bool   = false
+	ApiAllowNamespaces string = ""
+	ApiBlockNamespaces string = ""
 
 	GlobalImagePullSecrets []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
 	GlobalTolerations      []corev1.Toleration           = []corev1.Toleration{}
@@ -229,6 +238,11 @@ var ConfigMapData = map[string]string{
 	ConfigMaxAlertPerSec:              "10",
 	ConfigThrottleSec:                 "30",
 	ConfigArgMatching:                 "true",
+	ConfigEnableAPIObserver:           "false",
+	ConfigApiAllowNamespaces:          "",
+	ConfigApiBlockNamespaces:          "",
+	ConfigApiBlockedAuthorities:       "",
+	ConfigApiExcludedPorts:            "",
 }
 
 var ConfigDefaultSeccompEnabled = "false"
@@ -377,6 +391,25 @@ var CommonVolumesMount = []corev1.VolumeMount{
 		Name:      deployments.KubeArmorConfigMapName,
 		MountPath: filepath.Join("/opt/kubearmor", KubeArmorConfigFileName),
 		SubPath:   KubeArmorConfigFileName,
+	},
+}
+
+var APIObserverTracingVolume = []corev1.Volume{
+	{
+		Name: "sys-kernel-tracing-path",
+		VolumeSource: corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: "/sys/kernel/tracing",
+				Type: &HostPathDirectory,
+			},
+		},
+	},
+}
+
+var APIObserverTracingVolumeMount = []corev1.VolumeMount{
+	{
+		Name:      "sys-kernel-tracing-path",
+		MountPath: "/sys/kernel/tracing",
 	},
 }
 
@@ -630,6 +663,18 @@ func AddOrReplaceArg(add, replace string, args *[]string) {
 	if !added {
 		*args = append(*args, add)
 	}
+}
+
+// SetOrReplaceFlagArg sets or replaces a -<key>=<value> argument in args.
+func SetOrReplaceFlagArg(key, value string, args *[]string) {
+	formatted := "-" + key + "=" + value
+	for i, arg := range *args {
+		if k, _, found := ParseArgument(arg); found && k == key {
+			(*args)[i] = formatted
+			return
+		}
+	}
+	*args = append(*args, formatted)
 }
 
 func GetTlsState() bool {
