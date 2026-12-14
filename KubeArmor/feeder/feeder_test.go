@@ -463,3 +463,200 @@ func TestAlertThrottlingAppArmor(t *testing.T) {
 		t.Fatalf("expected AlertThreshold to preserve PolicyName='ksp-block-shadow' and Enforcer='AppArmor', got PolicyName=%q Enforcer=%q", throttleAlert.PolicyName, throttleAlert.Enforcer)
 	}
 }
+
+func TestAlertThrottleKey(t *testing.T) {
+	fd := &Feeder{ContainerNsKey: map[string]common.OuterKey{
+		"resolved":  {PidNs: 1001, MntNs: 2002},
+		"zero-keys": {PidNs: 0, MntNs: 0},
+	}}
+
+	tests := []struct {
+		name      string
+		log       tp.Log
+		wantKey   OuterKey
+		wantThrot bool
+	}{
+		{
+			name:      "host alert is keyed by host process",
+			log:       tp.Log{Type: "MatchedHostPolicy", ProcessName: "/usr/bin/sleep"},
+			wantKey:   OuterKey{HostProcess: "/usr/bin/sleep"},
+			wantThrot: true,
+		},
+		{
+			name:      "container alert with known namespaces",
+			log:       tp.Log{Type: "MatchedPolicy", ContainerID: "resolved", ProcessName: "/usr/bin/sleep"},
+			wantKey:   OuterKey{PidNs: 1001, MntNs: 2002},
+			wantThrot: true,
+		},
+		{
+			name:      "container alert with unknown container ID is keyed by container ID",
+			log:       tp.Log{Type: "MatchedPolicy", ContainerID: "unknown"},
+			wantKey:   OuterKey{ContainerID: "unknown"},
+			wantThrot: true,
+		},
+		{
+			name:      "container alert with zero namespaces is keyed by container ID",
+			log:       tp.Log{Type: "MatchedPolicy", ContainerID: "zero-keys"},
+			wantKey:   OuterKey{ContainerID: "zero-keys"},
+			wantThrot: true,
+		},
+		{
+			name:      "container alert without a container ID is not throttled",
+			log:       tp.Log{Type: "MatchedPolicy"},
+			wantKey:   OuterKey{},
+			wantThrot: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotKey, gotThrot := fd.alertThrottleKey(tt.log)
+			if gotKey != tt.wantKey || gotThrot != tt.wantThrot {
+				t.Fatalf("alertThrottleKey() = (%+v, %v), want (%+v, %v)", gotKey, gotThrot, tt.wantKey, tt.wantThrot)
+			}
+		})
+	}
+}
+
+// A flood of host alerts from one process must not throttle host alerts from
+// another process, or alerts from a container (issue #3014).
+func TestAlertThrottlingHostPerProcess(t *testing.T) {
+	cfg.GlobalCfg = cloneConfig()
+	cfg.GlobalCfg.GRPC = "55557"
+	cfg.GlobalCfg.LogPath = "none"
+	cfg.GlobalCfg.AlertThrottling = true
+	cfg.GlobalCfg.MaxAlertPerSec = 3
+	cfg.GlobalCfg.ThrottleSec = 30
+	cfg.GlobalCfg.Host = "ubuntu-host-node"
+
+	node := tp.Node{NodeName: "ubuntu-host-node", PolicyEnabled: tp.KubeArmorPolicyEnabled}
+	nodeLock := new(sync.RWMutex)
+
+	fd := NewFeeder(&node, &nodeLock)
+	if fd == nil {
+		t.Fatalf("expected feeder to be created")
+	}
+	defer destroyFeederIfExists(fd, t)
+
+	fd.UpdateEnforcer("AppArmor")
+
+	fd.UpdateHostSecurityPolicies("ADDED", []tp.HostSecurityPolicy{
+		{
+			Metadata: map[string]string{"policyName": "hsp-block-sleep-curl"},
+			Spec: tp.HostSecuritySpec{
+				Action: "Block",
+				Process: tp.ProcessType{
+					MatchPaths: []tp.ProcessPathType{
+						{Path: "/usr/bin/sleep", Action: "Block"},
+						{Path: "/usr/bin/curl", Action: "Block"},
+					},
+				},
+			},
+		},
+	})
+
+	alertUID, alertCh := fd.EventStructs.AddAlertStruct("", 100)
+	defer fd.EventStructs.RemoveAlertStruct(alertUID)
+
+	hostAlert := func(proc string) tp.Log {
+		return tp.Log{
+			Operation:   "Process",
+			Resource:    proc,
+			Source:      "/usr/bin/bash",
+			ProcessName: proc,
+			Result:      "Permission denied",
+		}
+	}
+
+	drain := func() []*pb.Alert {
+		var out []*pb.Alert
+		for len(alertCh) > 0 {
+			out = append(out, <-alertCh)
+		}
+		return out
+	}
+
+	// flood from host process A: 3 alerts + 1 AlertThreshold, the rest dropped
+	for i := 0; i < 6; i++ {
+		fd.PushLog(hostAlert("/usr/bin/sleep"))
+	}
+	got := drain()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 alerts for flooding host process (3 + AlertThreshold), got %d", len(got))
+	}
+	if got[3].Operation != "AlertThreshold" {
+		t.Fatalf("expected 4th alert to be AlertThreshold, got %q", got[3].Operation)
+	}
+
+	// host process B must still be alerted on
+	fd.PushLog(hostAlert("/usr/bin/curl"))
+	got = drain()
+	if len(got) != 1 {
+		t.Fatalf("expected alert for a different host process while another is throttled, got %d", len(got))
+	}
+	if got[0].Type != "MatchedHostPolicy" || got[0].ProcessName != "/usr/bin/curl" || got[0].PolicyName != "hsp-block-sleep-curl" {
+		t.Fatalf("unexpected alert: Type=%s ProcessName=%s PolicyName=%s", got[0].Type, got[0].ProcessName, got[0].PolicyName)
+	}
+
+	// host process A is still throttled
+	fd.PushLog(hostAlert("/usr/bin/sleep"))
+	if got = drain(); len(got) != 0 {
+		t.Fatalf("expected throttled host process to stay throttled, got %d alerts", len(got))
+	}
+
+	// a container alert must not share the host bucket
+	if alert, throttle := fd.shouldDropAlerts(OuterKey{}); alert || throttle {
+		t.Fatalf("host flood leaked into the {0, 0} bucket: alert=%v throttle=%v", alert, throttle)
+	}
+}
+
+// Host process and container ID buckets are removed once their window and
+// throttle period are over, namespace buckets are left to DeleteAlertMapKey.
+func TestSweepStaleAlertKeys(t *testing.T) {
+	cfg.GlobalCfg = cloneConfig()
+	cfg.GlobalCfg.MaxAlertPerSec = 3
+	cfg.GlobalCfg.ThrottleSec = 30
+
+	const second = uint64(1000000000)
+	now := common.GetCurrentTimeStamp()
+
+	fd := &Feeder{AlertMap: map[OuterKey]AlertThrottleState{
+		{HostProcess: "/usr/bin/old"}:          {FirstEventTimestamp: now - 2*second, EventCount: 2},
+		{HostProcess: "/usr/bin/recent"}:       {FirstEventTimestamp: now - second/2, EventCount: 2},
+		{HostProcess: "/usr/bin/throttled"}:    {FirstEventTimestamp: now - 10*second, Throttle: true},
+		{HostProcess: "/usr/bin/throttle-end"}: {FirstEventTimestamp: now - 31*second, Throttle: true},
+		{ContainerID: "gone"}:                  {FirstEventTimestamp: now - 2*second, EventCount: 1},
+		{PidNs: 1001, MntNs: 2002}:             {FirstEventTimestamp: now - 60*second, EventCount: 1},
+	}}
+
+	// a new key triggers the sweep
+	if alert, throttle := fd.shouldDropAlerts(OuterKey{HostProcess: "/usr/bin/new"}); alert || throttle {
+		t.Fatalf("first alert of a new bucket: alert=%v throttle=%v", alert, throttle)
+	}
+
+	for key, wantKept := range map[OuterKey]bool{
+		{HostProcess: "/usr/bin/old"}:          false,
+		{HostProcess: "/usr/bin/recent"}:       true,
+		{HostProcess: "/usr/bin/throttled"}:    true,
+		{HostProcess: "/usr/bin/throttle-end"}: false,
+		{ContainerID: "gone"}:                  false,
+		{PidNs: 1001, MntNs: 2002}:             true,
+		{HostProcess: "/usr/bin/new"}:          true,
+	} {
+		if _, kept := fd.AlertMap[key]; kept != wantKept {
+			t.Errorf("key %+v: kept=%v, want %v", key, kept, wantKept)
+		}
+	}
+
+	// a still throttled host process stays throttled after the sweep
+	if alert, throttle := fd.shouldDropAlerts(OuterKey{HostProcess: "/usr/bin/throttled"}); !alert || !throttle {
+		t.Fatalf("throttled bucket after sweep: alert=%v throttle=%v, want true true", alert, throttle)
+	}
+
+	// the sweep runs at most once per second
+	fd.AlertMap[OuterKey{HostProcess: "/usr/bin/old"}] = AlertThrottleState{FirstEventTimestamp: now - 2*second}
+	fd.shouldDropAlerts(OuterKey{HostProcess: "/usr/bin/another"})
+	if _, kept := fd.AlertMap[OuterKey{HostProcess: "/usr/bin/old"}]; !kept {
+		t.Fatalf("sweep ran again within a second")
+	}
+}
