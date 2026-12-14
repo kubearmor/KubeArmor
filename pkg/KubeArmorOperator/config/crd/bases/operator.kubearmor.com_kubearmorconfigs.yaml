@@ -1826,6 +1826,8 @@ spec:
                       type: object
                     type: array
                 type: object
+              scanTaintedNodes:
+                type: boolean
               seccompEnabled:
                 type: boolean
               throttleSec:

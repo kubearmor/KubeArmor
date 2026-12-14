@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/klog/v2"
 )
 
 func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, apparmorfs, seccompPresent string, initDeploy bool, ociHooks string) *appsv1.DaemonSet {
@@ -356,6 +357,77 @@ func genSnitchServiceAccount() *corev1.ServiceAccount {
 	}
 }
 
+// snitchTolerations returns the tolerations applied to Snitch Jobs.
+// When ScanTaintedNodes is enabled, a wildcard toleration is used so Snitch can
+// schedule onto tainted nodes; otherwise configured global/KubeArmor tolerations apply.
+func snitchTolerations() []corev1.Toleration {
+	if common.ScanTaintedNodes {
+		return []corev1.Toleration{
+			{
+				Operator: corev1.TolerationOpExists,
+			},
+		}
+	}
+	tolerations := make([]corev1.Toleration, 0, len(common.GlobalTolerations)+len(common.KubeArmorTolerations))
+	tolerations = append(tolerations, common.GlobalTolerations...)
+	tolerations = append(tolerations, common.KubeArmorTolerations...)
+	return tolerations
+}
+
+// snitchNodeAffinity constrains the Snitch pod to the target node via kube-scheduler
+// so taints and tolerations are enforced rather than bypassed by spec.NodeName.
+func snitchNodeAffinity(nodename string) *corev1.Affinity {
+	return &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{
+					{
+						MatchExpressions: []corev1.NodeSelectorRequirement{
+							{
+								Key:      "kubernetes.io/hostname",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{nodename},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// hasUntoleratedTaint reports whether node carries any NoSchedule or NoExecute taint
+// that is not matched by Snitch's active tolerations.
+func hasUntoleratedTaint(node *corev1.Node) bool {
+	if node == nil || common.ScanTaintedNodes {
+		return false
+	}
+	tolerations := snitchTolerations()
+	logger := klog.Background()
+	for i := range node.Spec.Taints {
+		taint := &node.Spec.Taints[i]
+		if taint.Effect != corev1.TaintEffectNoSchedule && taint.Effect != corev1.TaintEffectNoExecute {
+			continue
+		}
+		tolerated := false
+		for j := range tolerations {
+			if tolerations[j].ToleratesTaint(logger, taint, false) {
+				tolerated = true
+				break
+			}
+		}
+		if !tolerated {
+			return true
+		}
+	}
+	return false
+}
+
+// isNodeEligibleForSnitch reports whether Snitch should be deployed on node.
+func isNodeEligibleForSnitch(node *corev1.Node) bool {
+	return node != nil && node.Labels[common.OsLabel] == "linux" && !hasUntoleratedTaint(node)
+}
+
 func deploySnitch(nodename string, runtime string) *batchv1.Job {
 	job := batchv1.Job{}
 	job = *addOwnership(&job).(*batchv1.Job)
@@ -373,6 +445,7 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 		Requests: resourceRequest,
 	}
 	job.GenerateName = "kubearmor-snitch-"
+	job.Annotations = map[string]string{"kubearmor.io/node": nodename}
 	var rootUser int64 = 0
 	job.Spec = batchv1.JobSpec{
 		TTLSecondsAfterFinished: &ttls,
@@ -483,7 +556,8 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 				// change for snitch host path
 				ImagePullSecrets:   ImagePullSecrets,
 				HostPID:            common.HostPID,
-				NodeName:           nodename,
+				Tolerations:        snitchTolerations(),
+				Affinity:           snitchNodeAffinity(nodename),
 				RestartPolicy:      corev1.RestartPolicyOnFailure,
 				ServiceAccountName: common.KubeArmorSnitchRoleName,
 				Volumes: []corev1.Volume{
@@ -599,11 +673,13 @@ func addOwnership(obj interface{}) interface{} {
 }
 
 func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
-	processedNodes := 0
 	clusterWatcher.DaemonsetsLock.Lock()
 	clusterWatcher.NodesLock.Lock()
 
-	processedNodes = len(clusterWatcher.Nodes)
+	processedSet := make(map[string]struct{}, len(clusterWatcher.Nodes))
+	for _, n := range clusterWatcher.Nodes {
+		processedSet[n.Name] = struct{}{}
+	}
 	dsCount := 0
 	for _, ds := range clusterWatcher.Daemonsets {
 		if ds > 0 {
@@ -619,8 +695,13 @@ func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
 		clusterWatcher.Log.Warnf("Cannot list nodes, error=%s", err.Error())
 		return false
 	}
-	if !(len(nodes.Items) == processedNodes) {
-		return false
+	for i := range nodes.Items {
+		if !isNodeEligibleForSnitch(&nodes.Items[i]) {
+			continue
+		}
+		if _, ok := processedSet[nodes.Items[i].Name]; !ok {
+			return false
+		}
 	}
 
 	// check if there's any node with securityfs/lsm exists
