@@ -77,20 +77,30 @@ func ContainsElement(slice any, element any) bool {
 
 // MatchesRegex function
 func MatchesRegex(key, element string, array []string) bool {
-	for _, item := range array {
-		if strings.Contains(item, key) {
-			expr, err := regexp.CompilePOSIX(element)
-			if err != nil {
-				kg.Warnf("Failed to compile regex: %s", element)
-				return false
-			}
+	found := false
 
-			return expr.MatchString(item)
+	for _, item := range array {
+		// the identity has to carry this label key, a substring match lets an
+		// unrelated label decide the result for the whole list
+		if !strings.HasPrefix(item, key+"=") {
+			continue
 		}
+
+		expr, err := regexp.CompilePOSIX(element)
+		if err != nil {
+			kg.Warnf("Failed to compile regex: %s", element)
+			return false
+		}
+
+		if expr.MatchString(item) {
+			return true
+		}
+
+		found = true
 	}
 
 	// key not found in array
-	return true
+	return !found
 }
 
 // ObjCommaCanBeExpanded Function
@@ -504,7 +514,7 @@ func MatchIdentities(identities, superIdentities []string) bool {
 	for _, identity := range identities {
 
 		// match regex if container name or host name label present
-		if strings.Contains(identity, "kubearmor.io/container.name") {
+		if strings.HasPrefix(identity, "kubearmor.io/container.name=") {
 			if !MatchesRegex("kubearmor.io/container.name", identity, superIdentities) {
 				matched = false
 				break
