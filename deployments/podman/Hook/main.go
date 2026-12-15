@@ -52,9 +52,28 @@ type MetadataDetails struct {
 // openLogFile opens the hook log for appending. The container runtime runs the
 // hook as root, so the file is created with owner only permissions, and
 // O_NOFOLLOW makes the open fail instead of writing through a symlink another
-// local user left at the path.
+// local user left at the path. A log left behind with wider permissions is
+// tightened through the descriptor, so the path cannot be swapped in between
+// the check and the change.
 func openLogFile() (*os.File, error) {
-	return os.OpenFile(filepath.Clean(logOutputPath), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(filepath.Clean(logOutputPath), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		if err := f.Chmod(0600); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+
+	return f, nil
 }
 
 func logError(err error) {
