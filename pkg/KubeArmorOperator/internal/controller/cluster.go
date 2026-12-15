@@ -31,6 +31,7 @@ import (
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/recommend"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/utils"
 	"go.uber.org/zap"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1errors "k8s.io/apimachinery/pkg/api/errors"
@@ -276,7 +277,10 @@ func (clusterWatcher *ClusterWatcher) hasActiveSnitchJob(nodename string) bool {
 	}
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
-		if j.Status.Succeeded > 0 || j.DeletionTimestamp != nil {
+		jobFailed := slices.ContainsFunc(j.Status.Conditions, func(c batchv1.JobCondition) bool {
+			return c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue
+		})
+		if j.Status.Succeeded > 0 || j.DeletionTimestamp != nil || jobFailed {
 			continue
 		}
 		if strings.HasPrefix(j.Name, "kubearmor-snitch-") && j.Annotations["kubearmor.io/node"] == nodename {

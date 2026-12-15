@@ -382,9 +382,9 @@ func snitchNodeAffinity(nodename string) *corev1.Affinity {
 			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
 				NodeSelectorTerms: []corev1.NodeSelectorTerm{
 					{
-						MatchExpressions: []corev1.NodeSelectorRequirement{
+						MatchFields: []corev1.NodeSelectorRequirement{
 							{
-								Key:      "kubernetes.io/hostname",
+								Key:      "metadata.name",
 								Operator: corev1.NodeSelectorOpIn,
 								Values:   []string{nodename},
 							},
