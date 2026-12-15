@@ -21,6 +21,7 @@ import (
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
 	ksp "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/api/security.kubearmor.com/v1"
 	kspinformer "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/client/informers/externalversions"
+	ctrlcommon "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/common"
 	pb "github.com/kubearmor/KubeArmor/protobuf"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -861,7 +862,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 				pod.PrivilegedContainers[container.Name] = struct{}{}
 				privileged = true
 			}
-			profileName := "kubearmor-" + pod.Metadata["namespaceName"] + "-" + podOwnerName + "-" + container.Name
+			profileName := ctrlcommon.AppArmorProfileName(pod.Metadata["namespaceName"], podOwnerName, container.Name)
 			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
