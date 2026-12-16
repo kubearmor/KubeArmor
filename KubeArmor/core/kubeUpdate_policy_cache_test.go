@@ -120,6 +120,27 @@ func TestUpsertSecurityPolicy(t *testing.T) {
 	}
 }
 
+func TestUpsertNetworkSecurityPolicy(t *testing.T) {
+	policy := func(name, action string) tp.NetworkSecurityPolicy {
+		return tp.NetworkSecurityPolicy{
+			Metadata: map[string]string{"policyName": name},
+			Spec:     tp.NetworkSecuritySpec{Action: action},
+		}
+	}
+
+	dm := newPolicyCacheTestDaemon()
+
+	dm.upsertNetworkSecurityPolicy(policy("knp", "Audit"))
+	if len(dm.NetworkSecurityPolicies) != 1 {
+		t.Fatalf("expected one cached policy, got %d", len(dm.NetworkSecurityPolicies))
+	}
+
+	dm.upsertNetworkSecurityPolicy(policy("knp", "Block"))
+	if len(dm.NetworkSecurityPolicies) != 1 || dm.NetworkSecurityPolicies[0].Spec.Action != "Block" {
+		t.Fatalf("expected the cached policy to be replaced, got %+v", dm.NetworkSecurityPolicies)
+	}
+}
+
 func TestUpsertHostSecurityPolicy(t *testing.T) {
 	policy := func(name, action string) tp.HostSecurityPolicy {
 		return tp.HostSecurityPolicy{

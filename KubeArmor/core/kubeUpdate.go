@@ -2611,6 +2611,21 @@ func (dm *KubeArmorDaemon) upsertHostSecurityPolicy(secPolicy tp.HostSecurityPol
 	dm.HostSecurityPolicies = append(dm.HostSecurityPolicies, secPolicy)
 }
 
+// upsertNetworkSecurityPolicy replaces the cached copy of a modified network
+// security policy, or caches it if it is not there yet.
+func (dm *KubeArmorDaemon) upsertNetworkSecurityPolicy(secPolicy tp.NetworkSecurityPolicy) {
+	dm.NetworkSecurityPoliciesLock.Lock()
+	defer dm.NetworkSecurityPoliciesLock.Unlock()
+
+	for idx, policy := range dm.NetworkSecurityPolicies {
+		if policy.Metadata["policyName"] == secPolicy.Metadata["policyName"] {
+			dm.NetworkSecurityPolicies[idx] = secPolicy
+			return
+		}
+	}
+	dm.NetworkSecurityPolicies = append(dm.NetworkSecurityPolicies, secPolicy)
+}
+
 // UpdateHostSecurityPolicies Function
 func (dm *KubeArmorDaemon) UpdateHostSecurityPolicies() {
 	// Copy host security policies under lock to prevent TOCTOU race condition
@@ -3596,14 +3611,7 @@ func (dm *KubeArmorDaemon) WatchNetworkSecurityPolicies(timeout time.Duration) c
 						return
 					}
 
-					dm.NetworkSecurityPoliciesLock.Lock()
-					for idx, policy := range dm.NetworkSecurityPolicies {
-						if policy.Metadata["policyName"] == secPolicy.Metadata["policyName"] {
-							dm.NetworkSecurityPolicies[idx] = secPolicy
-							break
-						}
-					}
-					dm.NetworkSecurityPoliciesLock.Unlock()
+					dm.upsertNetworkSecurityPolicy(secPolicy)
 
 					dm.Logger.Printf("Detected a Network Security Policy (modified/%s)", secPolicy.Metadata["policyName"])
 
