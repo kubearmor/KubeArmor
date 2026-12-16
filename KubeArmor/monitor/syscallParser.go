@@ -130,6 +130,14 @@ func readStringFromBuff(buff io.Reader) (string, error) {
 		// empty string
 		return "", nil
 	}
+	if size == 1 {
+		// empty string, only the terminating null was sent: consume it
+		// so the arguments that follow are read from the right offset
+		if _, err := readInt8FromBuff(buff); err != nil {
+			return "", fmt.Errorf("error reading string: %v", err)
+		}
+		return "", nil
+	}
 	res, err := readByteSliceFromBuff(buff, int(size-1)) // last byte is string terminating null
 	defer func() {
 		_, _ = readInt8FromBuff(buff) // discard last byte which is string terminating null
