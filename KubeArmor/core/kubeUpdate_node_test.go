@@ -19,7 +19,9 @@ func TestCheckAndUpdateNodeID(t *testing.T) {
 		want      string
 	}{
 		{"uses kubelet machine id", "node-a", "0123456789abcdef", "0123456789abcdef"},
+		{"trims kubelet machine id", "node-a", "  0123456789abcdef\n", "0123456789abcdef"},
 		{"keeps previous id when machine id is empty", "fedcba9876543210", "", "fedcba9876543210"},
+		{"keeps previous id when machine id is blank", "fedcba9876543210", " \n", "fedcba9876543210"},
 		{"empty when nothing is known", "", "", ""},
 	}
 
