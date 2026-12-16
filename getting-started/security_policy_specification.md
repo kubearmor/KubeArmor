@@ -30,12 +30,15 @@ spec:
     matchPaths:
     - path: [absolute executable path]
       ownerOnly: [true|false]              # --> optional
+      execname: [binary name]              # --> optional
+      pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
     matchDirectories:
     - dir: [absolute directory path]
       recursive: [true|false]              # --> optional
       ownerOnly: [true|false]              # --> optional
+      pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
     matchPatterns:
@@ -47,6 +50,7 @@ spec:
     - path: [absolute file path]
       readOnly: [true|false]               # --> optional
       ownerOnly: [true|false]              # --> optional
+      pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
     matchDirectories:
@@ -54,6 +58,7 @@ spec:
       recursive: [true|false]              # --> optional
       readOnly: [true|false]               # --> optional
       ownerOnly: [true|false]              # --> optional
+      pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
     matchPatterns:
@@ -64,6 +69,7 @@ spec:
   network:
     matchProtocols:
     - protocol: [TCP|tcp|UDP|udp|ICMP|icmp]
+      pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
 
@@ -92,6 +98,10 @@ spec:
       - path: [absolute executable path]
       - dir: [absolute directory path]
         recursive: [true|false]              # --> optional
+
+  presets:
+  - name: [preset name]
+    action: [Audit|Block]                  # --> optional
 
   action: [Allow|Audit|Block] (Block by default)
 ```
@@ -140,6 +150,54 @@ Now, we will briefly explain how to define a security policy.
   message: [message]
   ```
 
+### Per-rule Overrides
+
+  `severity`, `tags`, `message` and `action` are not limited to the top of the spec. The same fields can be set on a match section (`process`, `file`, `network`, `capabilities`) and on each individual match rule inside it, which allows a single policy to raise alerts with different severities and messages. The `syscalls` section is the one exception: it accepts `severity`, `tags` and `message`, but not `action`, because syscall rules are always audit-only. Each field is resolved independently, using the most specific value that is set:
+
+  1. the value set on the individual match rule (for example `spec.process.matchPaths[0].severity`)
+  2. the value set on the match section (for example `spec.process.severity`)
+  3. the value set on the policy itself (for example `spec.severity`)
+
+  `tags` is a whole-value override: the most specific non-empty `tags` list replaces the outer list, and the lists are not merged.
+
+  ```yaml
+  apiVersion: security.kubearmor.com/v1
+  kind: KubeArmorPolicy
+  metadata:
+    name: per-rule-overrides
+    namespace: default
+  spec:
+    selector:
+      matchLabels:
+        app: nginx
+    severity: 1
+    tags: ["POLICY"]
+    action: Block
+    process:
+      severity: 2
+      tags: ["PROCESS"]
+      action: Block
+      matchPaths:
+      - path: /bin/ls
+        severity: 5
+        tags: ["SENSITIVE"]
+        message: "ls was executed"
+        action: Audit
+      - path: /bin/cat
+        message: "cat was executed"
+      - path: /bin/rm
+        message: "rm was executed"
+    file:
+      severity: 4
+      matchPaths:
+      - path: /etc/shadow
+        message: "shadow was read"
+  ```
+
+  In the example, the `/bin/ls` rule sets `action: Audit`, so it overrides the `Block` action inherited from the `process` section and the policy, while `/bin/cat` and `/bin/rm` remain blocked. The `tags: ["SENSITIVE"]` on `/bin/ls` also replaces the `PROCESS` tags from the section, so that alert carries `SENSITIVE` alone; tags are replaced as a whole and are not merged. `/bin/cat` and `/bin/rm` inherit severity 2 and the `PROCESS` tag from the `process` section. The `/etc/shadow` rule inherits severity 4 from the `file` section and falls back to the policy-level `Block` action and `POLICY` tag.
+
+  > **NOTE** Write `action` in its capitalized form (`Allow`, `Audit` or `Block`) everywhere, at the policy level as well as below it. A `KubeArmorPolicy` or `KubeArmorClusterPolicy` is validated against the CRD's OpenAPI schema before KubeArmor's Go code ever sees it, and that schema accepts only `Allow`, `Audit` and `Block`. The lowercase aliases (`allow`, `audit`, `block`) are accepted only for the policy-level `action`, and only in non-Kubernetes (VM/bare-metal) mode, where KubeArmor normalizes them into the capitalized form.
+
 ### Selector
 
 #### MatchLabels
@@ -181,12 +239,15 @@ Now, we will briefly explain how to define a security policy.
       matchPaths:
       - path: [absolute executable path]
         ownerOnly: [true|false]            # --> optional
+        execname: [binary name]            # --> optional
+        pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute executable path]
       matchDirectories:
       - dir: [absolute directory path]
         recursive: [true|false]            # --> optional
         ownerOnly: [true|false]            # --> optional
+        pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute executable path]
       matchPatterns:
@@ -194,7 +255,7 @@ Now, we will briefly explain how to define a security policy.
         ownerOnly: [true|false]            # --> optional
   ```
 
-  In each match, there are three options.
+  In each match, there are the following options.
 
   * ownerOnly \(static action: allow owner only; otherwise block all\)
 
@@ -216,6 +277,21 @@ Now, we will briefly explain how to define a security policy.
           - path: /bin/bash
     ```
 
+  * execname
+
+    Besides an absolute path, matchPaths can select executables by their binary name using execname. The value is a binary name only, without any directory separator (e.g., sleep), and it matches the execution of any binary with that name, regardless of the directory it resides in. When execname is set, it takes precedence over path in the same matchPaths entry. A value that contains a `/` (for example `/bin/sleep` or `sbin/sleep`) is rejected by the CRD's OpenAPI schema, which allows only characters other than `/` in this field, so the policy is refused at admission time before KubeArmor ever sees it.
+  * pts
+
+    The pts option scopes a rule to actions that originate from a pseudo-terminal (TTY), such as commands entered in an interactive shell. If pts is set to false, only actions performed by processes that have a pseudo-terminal attached are matched; actions without an attached TTY (e.g., processes started directly by a container runtime or a system daemon) are not matched. If pts is set to true or omitted, the rule applies regardless of whether a pseudo-terminal is attached. Only the BPF-LSM enforcer implements `pts`: the AppArmor and SELinux enforcers ignore it, so on a host using either of those LSMs the rule applies to every matching action, whether or not a pseudo-terminal is attached.
+
+    ```text
+      process:
+        matchPaths:
+        - execname: apt
+        - path: /bin/sleep
+          pts: false
+    ```
+
 ### File
 
   The file section is quite similar to the process section.
@@ -226,6 +302,7 @@ Now, we will briefly explain how to define a security policy.
       - path: [absolute file path]
         readOnly: [true|false]             # --> optional
         ownerOnly: [true|false]            # --> optional
+        pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute file path]
       matchDirectories:
@@ -233,6 +310,7 @@ Now, we will briefly explain how to define a security policy.
         recursive: [true|false]            # --> optional
         readOnly: [true|false]             # --> optional
         ownerOnly: [true|false]            # --> optional
+        pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute file path]
       matchPatterns:
@@ -247,6 +325,10 @@ Now, we will briefly explain how to define a security policy.
 
     If this is enabled, the read operation will be only allowed, and any other operations \(e.g., write\) will be blocked.  
 
+  * pts
+
+    As with process executions, pts: false scopes the file rule to operations performed by processes that have a pseudo-terminal attached. Only the BPF-LSM enforcer implements `pts`: the AppArmor and SELinux enforcers ignore it, so on a host using either of those LSMs the rule applies to every matching action, whether or not a pseudo-terminal is attached.
+
 ### Network
 
   In the case of network, there is currently one match type: matchProtocols. You can define specific protocols among TCP, UDP, and ICMP.
@@ -255,9 +337,14 @@ Now, we will briefly explain how to define a security policy.
     network:
       matchProtocols:
       - protocol: [protocol]               # --> [ TCP | tcp | UDP | udp | ICMP | icmp ]
+        pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute file path]
   ```
+
+  * pts
+
+    As with process executions, pts: false scopes the protocol rule to connections made by processes that have a pseudo-terminal attached. Only the BPF-LSM enforcer implements `pts`: the AppArmor and SELinux enforcers ignore it, so on a host using either of those LSMs the rule applies to every matching action, whether or not a pseudo-terminal is attached.
 
 ### Capabilities
 
@@ -325,3 +412,56 @@ There is one options in each match.
   ```text
     action: [Allow|Audit|Block]
   ```
+
+### Presets
+
+  The presets section is optional. A preset is a hardening rule that KubeArmor enforces from its BPF LSM programs directly, so the behavior does not have to be described with process, file, or syscalls matches: a preset is selected by name and given an action.
+
+  ```text
+    presets:
+    - name: [preset name]                    # --> anonymousMapExec | filelessExec | protectEnv | exec | protectProc
+      action: [Audit|Block]                  # --> optional (Block by default)
+  ```
+
+  One policy can declare several presets, and presets can be combined with the other sections of the same policy.
+
+  ```yaml
+  apiVersion: security.kubearmor.com/v1
+  kind: KubeArmorPolicy
+  metadata:
+    name: ksp-presets
+    namespace: multiubuntu
+  spec:
+    selector:
+      matchLabels:
+        group: group-1
+    presets:
+    - name: protectEnv
+      action: Block
+    - name: filelessExec
+      action: Audit
+    severity: 5
+    message: "preset rule is violated"
+  ```
+
+  The supported presets are the following.
+
+  | Preset | Restriction | BPF LSM hook |
+  | --- | --- | --- |
+  | `anonymousMapExec` | Rejects anonymous (not file-backed) memory mappings that request the execute permission, covering both the mapping and the protection change | `mmap_file`, `file_mprotect` |
+  | `filelessExec` | Rejects the execution of binaries stored in `memfd`, `/dev/shm/`, or `/run/shm/` | `bprm_check_security` |
+  | `protectEnv` | Rejects opening `/proc/[pid]/environ` of a process other than the caller | `file_open` |
+  | `exec` | Reports or rejects executions started by a process that has a terminal attached, which targets interactive shells | `bprm_check_security` |
+  | `protectProc` | Rejects accessing `/proc/[pid]/` entries of a process other than the caller | `file_open` |
+
+  Things to keep in mind when using presets.
+
+  * Presets require the BPFLSM enforcer. When a node runs with the AppArmor or the SELinux enforcer, the preset programs are not registered and the presets of a policy have no effect, while the other sections of the same policy are still applied.
+
+  * The action is defined per preset. It defaults to Block and only `Audit` switches a preset to report-only mode; `Allow` is accepted by the CRD but handled as `Block`.
+
+  * Presets apply to the containers of the workloads selected by `selector` on which policy enforcement is enabled, in the same way as the other rules of a policy.
+
+  * Alerts generated by a preset carry the policy name, severity, tags, and message of the policy that declares it, and their enforcer field is prefixed with `PRESET-` (for example `PRESET-ProtectEnvPreset`).
+
+  * Preset names are case-sensitive. A misspelled or unsupported name is ignored without an error; the policy is still accepted by the API server.
