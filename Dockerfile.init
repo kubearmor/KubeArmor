@@ -2,16 +2,19 @@
 # Copyright 2026 Authors of KubeArmor
 
 
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS kubearmor-init
+# Build the archive checked by the BPF Makefile without shipping GCC or binutils.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS libbpf
+RUN apk add --no-cache build-base elfutils-dev zlib-dev linux-headers
+COPY KubeArmor/BPF/libbpf /libbpf
+RUN make -C /libbpf/src BUILD_STATIC_ONLY=1
 
-RUN apk --no-cache update && \
-    apk upgrade --no-cache libcrypto3 libssl3 zlib libexpat busybox busybox-binsh ssl_client && \
-    apk add --no-cache musl musl-utils perl
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS kubearmor-init
 
-RUN apk --no-cache update
-RUN apk --no-cache add bash git clang llvm make gcc bpftool
+RUN apk upgrade --no-cache && \
+    apk add --no-cache bash clang llvm make bpftool
 
 COPY ./KubeArmor/BPF /KubeArmor/BPF/
+COPY --from=libbpf /libbpf/src/libbpf.a /KubeArmor/BPF/libbpf/src/
 COPY ./KubeArmor/build/compile.sh /KubeArmor/compile.sh
 ENTRYPOINT ["/KubeArmor/compile.sh"]
 
