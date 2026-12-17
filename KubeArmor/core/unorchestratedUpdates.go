@@ -284,6 +284,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateContainerSecurityPolicy(event tp.K8sKub
 	secPolicy.Metadata["namespaceName"] = cfg.GlobalCfg.Host
 	secPolicy.Metadata["policyName"] = event.Object.Metadata.Name
 
+	if !kl.IsValidPolicyName(secPolicy.Metadata["policyName"]) {
+		kg.Warnf("Invalid container policy name (%s)", secPolicy.Metadata["policyName"])
+		return pb.PolicyStatus_Invalid
+	}
+
 	if err := kl.Clone(event.Object.Spec, &secPolicy.Spec); err != nil {
 		dm.Logger.Errf("Failed to clone a spec (%s)", err.Error())
 		return pb.PolicyStatus_Failure
@@ -925,7 +930,7 @@ func (dm *KubeArmorDaemon) restoreKubeArmorPolicies() {
 // the name is used as a single file name component under cfg.PolicyDir,
 // so it must not carry path separators or parent directory references
 func policyBackupPath(name string) (string, bool) {
-	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+	if !kl.IsValidPolicyName(name) {
 		return "", false
 	}
 	return cfg.PolicyDir + name + ".yaml", true

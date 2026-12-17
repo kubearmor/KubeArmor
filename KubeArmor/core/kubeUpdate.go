@@ -2639,6 +2639,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateHostSecurityPolicy(event tp.K8sKubeArmo
 	secPolicy.Metadata = map[string]string{}
 	secPolicy.Metadata["policyName"] = event.Object.Metadata.Name
 
+	if !kl.IsValidPolicyName(secPolicy.Metadata["policyName"]) {
+		kg.Warnf("Invalid host policy name (%s)", secPolicy.Metadata["policyName"])
+		return pb.PolicyStatus_Invalid
+	}
+
 	if err := kl.Clone(event.Object.Spec, &secPolicy.Spec); err != nil {
 		dm.Logger.Errf("Failed to clone a spec (%s)", err.Error())
 		return pb.PolicyStatus_Failure
@@ -3328,6 +3333,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateNetworkSecurityPolicy(event tp.K8sKubeA
 
 	secPolicy.Metadata = map[string]string{}
 	secPolicy.Metadata["policyName"] = event.Object.Metadata.Name
+
+	if !kl.IsValidPolicyName(secPolicy.Metadata["policyName"]) {
+		kg.Warnf("Invalid network policy name (%s)", secPolicy.Metadata["policyName"])
+		return pb.PolicyStatus_Invalid
+	}
 
 	if err := kl.Clone(event.Object.Spec, &secPolicy.Spec); err != nil {
 		dm.Logger.Errf("Failed to clone a spec (%s)", err.Error())
