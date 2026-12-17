@@ -62,10 +62,10 @@ RUN CGO_ENABLED=0 go test -covermode=atomic -coverpkg=./... -c . -o kubearmor-te
 
 ### Make executable image
 
-FROM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce AS kubearmor
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS kubearmor
 
 RUN apk --no-cache update && \
-    apk upgrade --no-cache libcrypto3 libssl3 zlib libexpat && \
+    apk upgrade --no-cache libcrypto3 libssl3 zlib libexpat busybox busybox-binsh ssl_client && \
     apk add --no-cache musl musl-utils perl
 
 RUN apk add --no-cache apparmor apparmor-utils bash nftables
