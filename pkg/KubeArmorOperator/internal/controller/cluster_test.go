@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	opv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/api/operator.kubearmor.com/v1"
@@ -302,4 +303,39 @@ func TestUpdateImagesWithImageAndResources(t *testing.T) {
 	assert.Contains(t, updated, "kubearmor")
 	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", common.KubeArmorImage)
 	assert.Equal(t, expectedRes, common.KubeArmorResources)
+}
+
+func TestSetDaemonSetContainers(t *testing.T) {
+	t.Setenv("RELATED_IMAGE_KUBEARMOR", "kubearmor/kubearmor:v2.0.0")
+	t.Setenv("RELATED_IMAGE_KUBEARMOR_INIT", "kubearmor/kubearmor-init:v2.0.0")
+	savedResources := common.KubeArmorResources
+	t.Cleanup(func() { common.KubeArmorResources = savedResources })
+	common.KubeArmorResources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
+	}
+	args := []string{"-gRPC=32767", "-criSocket=unix:///run/containerd/containerd.sock"}
+
+	ds := &appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "init", Image: "kubearmor/kubearmor-init:v1.0.0"}},
+		Containers:     []corev1.Container{{Name: "kubearmor", Image: "kubearmor/kubearmor:v1.0.0", Args: args}},
+	}}}}
+
+	// stale images and resources are replaced, other fields are kept
+	assert.True(t, setDaemonSetContainers(ds))
+	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", ds.Spec.Template.Spec.Containers[0].Image)
+	assert.Equal(t, "kubearmor/kubearmor-init:v2.0.0", ds.Spec.Template.Spec.InitContainers[0].Image)
+	assert.Equal(t, common.KubeArmorResources, ds.Spec.Template.Spec.Containers[0].Resources)
+	assert.NotEmpty(t, ds.Spec.Template.Spec.InitContainers[0].Resources.Requests)
+	assert.Equal(t, args, ds.Spec.Template.Spec.Containers[0].Args)
+
+	// current values report no change, also when the quantity is written differently
+	ds.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("0.05")
+	assert.False(t, setDaemonSetContainers(ds))
+
+	// a DaemonSet without an init container is handled
+	noInit := &appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "kubearmor", Image: "kubearmor/kubearmor:v1.0.0"}},
+	}}}}
+	assert.True(t, setDaemonSetContainers(noInit))
+	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", noInit.Spec.Template.Spec.Containers[0].Image)
 }
