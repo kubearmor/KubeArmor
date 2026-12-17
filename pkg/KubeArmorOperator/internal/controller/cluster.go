@@ -31,8 +31,10 @@ import (
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/recommend"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/utils"
 	"go.uber.org/zap"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -462,6 +464,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					if cfg.Status.Phase == common.RUNNING {
 						common.OperatorConfigCrd = &cfg
 						if firstRun {
+							clusterWatcher.loadOperatingConfig(&cfg)
 							go clusterWatcher.WatchRequiredResources()
 							firstRun = false
 						}
@@ -473,13 +476,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					if common.OperatorConfigCrd == nil {
 						common.OperatorConfigCrd = cfg
 						clusterWatcher.Log.Info("kubearmorconfig CR created")
-						UpdateTlsData(&cfg.Spec)
-						UpdateConfigMapData(&cfg.Spec)
-						UpdateImages(&cfg.Spec)
-						UpdatedKubearmorRelayEnv(&cfg.Spec)
-						UpdatedSeccomp(&cfg.Spec)
-						UpdateRecommendedPolicyConfig(&cfg.Spec)
-						utils.UpdateControllerPort(&cfg.Spec)
+						clusterWatcher.loadOperatingConfig(cfg)
 						// update status to (Installation) Created
 						go clusterWatcher.UpdateCrdStatus(cfg.Name, common.CREATED, common.CREATED_MSG)
 						go clusterWatcher.WatchRequiredResources()
@@ -553,6 +550,107 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 	if ok := cache.WaitForCacheSync(wait.NeverStop, informer.HasSynced); !ok {
 		clusterWatcher.Log.Warn("Failed to wait for cache sync")
 	}
+}
+
+// loadOperatingConfig loads the spec of the operating KubeArmorConfig into the
+// operator state and then reconciles the existing workloads with it.
+func (clusterWatcher *ClusterWatcher) loadOperatingConfig(cfg *opv1.KubeArmorConfig) {
+	UpdateTlsData(&cfg.Spec)
+	UpdateConfigMapData(&cfg.Spec)
+	UpdateImages(&cfg.Spec)
+	UpdatedKubearmorRelayEnv(&cfg.Spec)
+	UpdatedSeccomp(&cfg.Spec)
+	UpdateRecommendedPolicyConfig(&cfg.Spec)
+	utils.UpdateControllerPort(&cfg.Spec)
+	clusterWatcher.reconcileWorkloads()
+}
+
+// reconcileWorkloads sets the image and the resources of the KubeArmor
+// workloads that already exist to the values that this operator deploys.
+// UpdateDaemonsets and WatchRequiredResources only create missing workloads,
+// and UpdateFunc acts only on a spec field that changes while the operator
+// runs. Without this step, an upgraded operator leaves the existing workloads
+// on their old images, and a spec change that the previous operator did not
+// see never reaches them. Only these two fields change, and an object is
+// written only if one of them differs, so a plain restart rolls nothing.
+func (clusterWatcher *ClusterWatcher) reconcileWorkloads() {
+	dsList, err := clusterWatcher.Client.AppsV1().DaemonSets(common.Namespace).List(context.Background(), v1.ListOptions{
+		LabelSelector: "kubearmor-app=kubearmor",
+	})
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot list KubeArmor daemonset(s) error=%s", err.Error())
+	} else {
+		for i := range dsList.Items {
+			ds := &dsList.Items[i]
+			if !setDaemonSetContainers(ds) {
+				continue
+			}
+			if _, err := clusterWatcher.Client.AppsV1().DaemonSets(common.Namespace).Update(context.Background(), ds, v1.UpdateOptions{}); err != nil {
+				clusterWatcher.Log.Warnf("Cannot update daemonset=%s error=%s", ds.Name, err.Error())
+			} else {
+				clusterWatcher.Log.Infof("Reconciled daemonset=%s", ds.Name)
+			}
+		}
+	}
+
+	clusterWatcher.reconcileDeployment(deployments.RelayDeploymentName, "kubearmor-relay-server",
+		common.GetApplicationImage(common.KubeArmorRelayName),
+		resolveResources(common.KubeArmorRelayResources, deployments.GetRelayDeployment(common.Namespace).Spec.Template.Spec.Containers[0].Resources))
+	clusterWatcher.reconcileDeployment(deployments.KubeArmorControllerDeploymentName, "manager",
+		common.GetApplicationImage(common.KubeArmorControllerName),
+		resolveResources(common.KubeArmorControllerResources, deployments.GetKubeArmorControllerDeployment(common.Namespace).Spec.Template.Spec.Containers[0].Resources))
+}
+
+func (clusterWatcher *ClusterWatcher) reconcileDeployment(name, container, image string, resources corev1.ResourceRequirements) {
+	dep, err := clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Get(context.Background(), name, v1.GetOptions{})
+	if utils.IsNotfound(err) {
+		return
+	}
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot get deployment=%s error=%s", name, err.Error())
+		return
+	}
+	containers := dep.Spec.Template.Spec.Containers
+	for i := range containers {
+		if containers[i].Name != container || !setContainer(&containers[i], image, resources) {
+			continue
+		}
+		if _, err := clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Update(context.Background(), dep, v1.UpdateOptions{}); err != nil {
+			clusterWatcher.Log.Warnf("Cannot update deployment=%s error=%s", name, err.Error())
+		} else {
+			clusterWatcher.Log.Infof("Reconciled deployment=%s", name)
+		}
+		return
+	}
+}
+
+// setDaemonSetContainers sets the image and the resources of the agent and
+// init containers of a KubeArmor DaemonSet, with the same resource defaults as
+// generateDaemonset, and reports whether a value changed.
+func setDaemonSetContainers(ds *appsv1.DaemonSet) bool {
+	defaultDS := deployments.GenerateDaemonSet("generic", common.Namespace)
+	changed := setContainer(&ds.Spec.Template.Spec.Containers[0],
+		common.GetApplicationImage(common.KubeArmorName),
+		resolveResources(common.KubeArmorResources, defaultDS.Spec.Template.Spec.Containers[0].Resources))
+	if len(ds.Spec.Template.Spec.InitContainers) > 0 {
+		changed = setContainer(&ds.Spec.Template.Spec.InitContainers[0],
+			common.GetApplicationImage(common.KubeArmorInitName),
+			resolveResources(common.KubeArmorInitResources, defaultDS.Spec.Template.Spec.InitContainers[0].Resources)) || changed
+	}
+	return changed
+}
+
+func setContainer(container *corev1.Container, image string, resources corev1.ResourceRequirements) bool {
+	changed := false
+	if image != "" && container.Image != image {
+		container.Image = image
+		changed = true
+	}
+	if !equality.Semantic.DeepEqual(container.Resources, resources) {
+		container.Resources = *resources.DeepCopy()
+		changed = true
+	}
+	return changed
 }
 
 func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) error {
