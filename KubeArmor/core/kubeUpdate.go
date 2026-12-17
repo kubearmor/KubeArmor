@@ -862,16 +862,18 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 				pod.PrivilegedContainers[container.Name] = struct{}{}
 				privileged = true
 			}
-			profileName := ctrlcommon.AppArmorProfileName(pod.Metadata["namespaceName"], podOwnerName, container.Name)
 			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
-				appArmorAnnotations[container.Name] = profileName
+				appArmorAnnotations[container.Name] = ctrlcommon.AppArmorProfileName(pod.Metadata["namespaceName"], podOwnerName, container.Name)
 				updateAppArmor = true
 				// if the container is privileged or it has more than one capabilities added
 				// handle the apparmor profile generation with privileged rules
 			}
 			if privileged {
-				// container name is unique for all containers in a pod
-				pod.PrivilegedAppArmorProfiles[profileName] = struct{}{}
+				// Key by the profile actually registered in appArmorAnnotations (which may
+				// preserve a pre-upgrade or custom annotation) rather than the newly computed name.
+				if regProfile, ok := appArmorAnnotations[container.Name]; ok && regProfile != "unconfined" {
+					pod.PrivilegedAppArmorProfiles[regProfile] = struct{}{}
+				}
 			}
 		}
 
