@@ -426,7 +426,7 @@ There is one options in each match.
 
   * The rules are added on top of the rules that KubeArmor generates from the other parts of the same policy; they are placed in a dedicated block of the profile and do not replace the generated ones.
 
-  * If a line is not valid AppArmor syntax, `apparmor_parser` rejects the whole profile and the profile is not loaded. KubeArmor logs `Unable to register the AppArmor profile`, but this message only appears during the initial pod baseline registration, and any previously loaded profile remains active. As a result, the other rules of that policy are not enforced through AppArmor either, so it is worth checking the KubeArmor log after applying a policy that uses the apparmor part.
+  * If a line is not valid AppArmor syntax, `apparmor_parser` rejects the whole profile and the profile is not loaded. KubeArmor reports it as `Unable to update <n> host security rule(s) to the KubeArmor host profile in <host>` when the host policy is applied, or as `Unable to register the KubeArmor host profile` during the initial registration; any previously loaded profile remains active. As a result, the other rules of that policy are not enforced through AppArmor either, so it is worth checking the KubeArmor log after applying a policy that uses the apparmor part.
 
   * Raw AppArmor rules do not produce enriched or matched-policy alerts: the `severity`, `tags`, and `message` fields set on the policy are not attached to the alerts these rules raise.
 
