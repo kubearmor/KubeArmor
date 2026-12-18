@@ -14,8 +14,8 @@ allowedCapabilities:
 - MAC_ADMIN
 - SYS_RESOURCE
 - IPC_LOCK
-- CAP_DAC_OVERRIDE
-- CAP_DAC_READ_SEARCH
+- DAC_OVERRIDE
+- DAC_READ_SEARCH
 - NET_ADMIN
 apiVersion: security.openshift.io/v1
 defaultAddCapabilities: null
