@@ -72,6 +72,10 @@ spec:
     # it will be based on the runtime present. This happens because operator won't get KubearmorConfig event(initially).
     enableNRI: [true|false] # DEFAULT - false
 
+    # scanning tainted nodes with snitch
+    # When false, tainted nodes (NoSchedule/NoExecute) are skipped unless matched by globalTolerations or kubearmorImage.tolerations.
+    scanTaintedNodes: [true|false]                             # DEFAULT - false
+
     # global scheduling and environment settings, applied to the kubearmor daemonset
     # (and its init container), relay and controller (see below for precedence rules)
     globalImagePullSecrets:                                    # DEFAULT - []

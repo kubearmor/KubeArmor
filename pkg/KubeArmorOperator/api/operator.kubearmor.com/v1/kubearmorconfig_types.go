@@ -132,6 +132,8 @@ type KubeArmorConfigSpec struct {
 	DropResourceFromProcessLogs bool `json:"dropResourceFromProcessLogs,omitempty"`
 
 	MatchArgs bool `json:"matchArgs,omitempty"`
+
+	ScanTaintedNodes bool `json:"scanTaintedNodes,omitempty"`
 }
 
 // KubeArmorConfigStatus defines the observed state of KubeArmorConfig
