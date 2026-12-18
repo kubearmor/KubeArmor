@@ -130,6 +130,31 @@ static __always_inline u32 get_task_ppid(struct task_struct *task)
     return READ_KERN(parent->pid);
 }
 
+// get_task_start_time returns the start time of the process (thread group leader)
+// that the task belongs to: task->start_time, in nanoseconds of CLOCK_MONOTONIC,
+// the same clock as bpf_ktime_get_ns(). It doesn't change while the process runs
+// (not even on execve), so together with the PID it identifies one process run.
+// The field has had this name since Linux 3.17, so no CO-RE or version handling is
+// needed. (/proc/<pid>/stat "starttime" uses the boot-time clock instead, which
+// also counts time spent in suspend; on systems that never suspended they match.)
+static __always_inline u64 get_task_start_time(struct task_struct *task)
+{
+    struct task_struct *leader = READ_KERN(task->group_leader);
+    if (leader == NULL)
+        return 0;
+    return READ_KERN(leader->start_time);
+}
+
+// get_task_parent_start_time returns the process start time of the task's parent,
+// the same parent whose pid is reported as host_ppid (see get_task_ppid)
+static __always_inline u64 get_task_parent_start_time(struct task_struct *task)
+{
+    struct task_struct *parent = READ_KERN(task->parent);
+    if (parent == NULL)
+        return 0;
+    return get_task_start_time(parent);
+}
+
 static struct file *get_task_file(struct task_struct *task)
 {
     struct mm_struct *mm = READ_KERN(task->mm);

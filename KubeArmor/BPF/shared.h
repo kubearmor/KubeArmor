@@ -178,6 +178,10 @@ typedef struct
 {
   u64 ts;
 
+  // process start times (CLOCK_MONOTONIC ns), see get_task_start_time()
+  u64 start_time;
+  u64 parent_start_time;
+
   u32 pid_id;
   u32 mnt_id;
 
@@ -516,6 +520,20 @@ static __always_inline u32 get_task_ppid(struct task_struct *task)
   return BPF_CORE_READ(task, parent, pid);
 }
 
+// start time of the process (thread group leader) the task belongs to:
+// task->start_time, in ns of CLOCK_MONOTONIC (same clock as bpf_ktime_get_ns()).
+// Must match get_task_start_time() in kernel_helpers.h (system monitor).
+static __always_inline u64 get_task_start_time(struct task_struct *task)
+{
+  return BPF_CORE_READ(task, group_leader, start_time);
+}
+
+// process start time of the parent reported as host_ppid (see get_task_ppid)
+static __always_inline u64 get_task_parent_start_time(struct task_struct *task)
+{
+  return BPF_CORE_READ(task, parent, group_leader, start_time);
+}
+
 static struct file *get_task_file(struct task_struct *task)
 {
   return BPF_CORE_READ(task, mm, exe_file);
@@ -543,6 +561,9 @@ static __always_inline u32 init_context(event *event_data)
   struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
   event_data->ts = bpf_ktime_get_ns();
+
+  event_data->start_time = get_task_start_time(task);
+  event_data->parent_start_time = get_task_parent_start_time(task);
 
   event_data->host_ppid = get_task_ppid(task);
   u32 host_pid = bpf_get_current_pid_tgid() >> 32;
