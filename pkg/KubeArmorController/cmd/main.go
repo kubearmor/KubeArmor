@@ -7,6 +7,8 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"path/filepath"
+	"slices"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -27,6 +29,7 @@ import (
 	securityv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/api/security.kubearmor.com/v1"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorController/handlers"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorController/informer"
+	"github.com/kubearmor/KubeArmor/pkg/KubeArmorController/internal/certloader"
 	controllers "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -88,8 +91,21 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
+	certDir := filepath.Join(os.TempDir(), "k8s-webhook-server", "serving-certs")
+	webhookCertificate, err := certloader.New(filepath.Join(certDir, "tls.crt"), filepath.Join(certDir, "tls.key"),
+		certloader.DefaultPollInterval, setupLog.WithName("webhook-certificate"))
+	if err != nil {
+		setupLog.Error(err, "unable to load webhook TLS certificate; check the mounted certificate and private key")
+		os.Exit(1)
+	}
+	// Give the webhook its own options slice: its certificate must not be reused
+	// by the metrics server. Setting GetCertificate bypasses the inotify watcher.
+	webhookTLSOpts := append(slices.Clone(tlsOpts), func(config *tls.Config) {
+		config.GetCertificate = webhookCertificate.GetCertificate
+	})
 	webhookServer := webhook.NewServer(webhook.Options{
-		TLSOpts: tlsOpts,
+		CertDir: certDir,
+		TLSOpts: webhookTLSOpts,
 		Port:    webhookPort,
 	})
 
@@ -100,7 +116,7 @@ func main() {
 	metricsServerOptions := metricsserver.Options{
 		BindAddress:   metricsAddr,
 		SecureServing: secureMetrics,
-		TLSOpts:       tlsOpts,
+		TLSOpts:       slices.Clone(tlsOpts),
 	}
 
 	if secureMetrics {
@@ -110,9 +126,14 @@ func main() {
 		// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.19.1/pkg/metrics/filters#WithAuthenticationAndAuthorization
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 
-		// TODO(user): If CertDir, CertName, and KeyName are not specified, controller-runtime will automatically
-		// generate self-signed certificates for the metrics server. While convenient for development and testing,
-		// this setup is not recommended for production.
+		// ConfigureMetrics preserves the self-signed certificate fallback when a
+		// metrics certificate/key pair is absent. Production deployments should
+		// supply certificates trusted by their metrics clients.
+	}
+	metricsCertificate, err := certloader.ConfigureMetrics(&metricsServerOptions, setupLog.WithName("metrics-certificate"))
+	if err != nil {
+		setupLog.Error(err, "unable to configure metrics TLS certificate")
+		os.Exit(1)
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
@@ -137,6 +158,20 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
+	}
+	if err := mgr.Add(webhookCertificate); err != nil {
+		setupLog.Error(err, "unable to register webhook certificate polling")
+		os.Exit(1)
+	}
+	if metricsCertificate != nil {
+		if err := mgr.Add(metricsCertificate); err != nil {
+			setupLog.Error(err, "unable to register metrics certificate polling")
+			os.Exit(1)
+		}
+		if err := mgr.AddReadyzCheck("metrics-certificate", metricsCertificate.CheckCertificate); err != nil {
+			setupLog.Error(err, "unable to set up metrics certificate readiness check")
+			os.Exit(1)
+		}
 	}
 
 	if err = (&controllers.KubeArmorPolicyReconciler{
@@ -196,8 +231,12 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("webhook", webhookServer.StartedChecker()); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("webhook-certificate", webhookCertificate.CheckCertificate); err != nil {
+		setupLog.Error(err, "unable to set up webhook certificate readiness check")
 		os.Exit(1)
 	}
 
