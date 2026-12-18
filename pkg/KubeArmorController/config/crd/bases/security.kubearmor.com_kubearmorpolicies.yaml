@@ -84,11 +84,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -138,11 +149,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -178,11 +200,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -272,11 +305,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -304,11 +348,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -376,11 +431,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
@@ -422,11 +488,22 @@ spec:
                         fromSource:
                           items:
                             properties:
+                              dir:
+                                pattern: ^\/$|^\/.*\/$
+                                type: string
                               path:
                                 maxLength: 200
                                 pattern: ^\/+.*[^\/]$
                                 type: string
+                              recursive:
+                                type: boolean
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'fromSource: set either path or dir, not both'
+                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: recursive can only be used with
+                                dir'
+                              rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
                           type: array
                         message:
                           type: string
