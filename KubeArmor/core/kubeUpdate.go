@@ -31,6 +31,8 @@ import (
 const (
 	KubeArmorPolicy        string = "KubeArmorPolicy"
 	KubeArmorClusterPolicy string = "KubeArmorClusterPolicy"
+	KubeArmorHostPolicy    string = "KubeArmorHostPolicy"
+	KubeArmorNetworkPolicy string = "KubeArmorNetworkPolicy"
 	InOperator             string = "In"
 	NotInOperator          string = "NotIn"
 	NamespaceKey           string = "namespace"
@@ -3155,7 +3157,7 @@ func (dm *KubeArmorDaemon) ParseAndUpdateHostSecurityPolicy(event tp.K8sKubeArmo
 			// backup HostSecurityPolicy to file
 			dm.backupKubeArmorHostPolicy(secPolicy)
 		case deleteEvent:
-			dm.removeBackUpPolicy(secPolicy.Metadata["policyName"])
+			dm.removeBackUpPolicy(KubeArmorHostPolicy, secPolicy.Metadata["policyName"])
 		}
 	}
 	switch event.Type {
@@ -3502,7 +3504,7 @@ func (dm *KubeArmorDaemon) ParseAndUpdateNetworkSecurityPolicy(event tp.K8sKubeA
 			// backup NetworkSecurityPolicy to file
 			dm.backupKubeArmorNetworkPolicy(secPolicy)
 		case deleteEvent:
-			dm.removeBackUpPolicy(secPolicy.Metadata["policyName"])
+			dm.removeBackUpPolicy(KubeArmorNetworkPolicy, secPolicy.Metadata["policyName"])
 		}
 	}
 	switch event.Type {
