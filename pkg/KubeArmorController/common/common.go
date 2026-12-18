@@ -5,6 +5,8 @@ package common
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -13,9 +15,26 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-const k8sVisibility = "process,file,network,capabilities"
-const appArmorAnnotation = "container.apparmor.security.beta.kubernetes.io/"
-const KubeArmorRestartedAnnotation = "kubearmor.kubernetes.io/restartedAt"
+const (
+	k8sVisibility                = "process,file,network,capabilities"
+	appArmorAnnotation           = "container.apparmor.security.beta.kubernetes.io/"
+	KubeArmorRestartedAnnotation = "kubearmor.kubernetes.io/restartedAt"
+	maxAppArmorProfileNameLen    = 255
+	appArmorProfileHashLen       = 12
+)
+
+// AppArmorProfileName returns a deterministic, collision-free AppArmor profile name
+// bounded to maxAppArmorProfileNameLen so it fits /etc/apparmor.d/ filename limits.
+func AppArmorProfileName(namespace, ownerName, containerName string) string {
+	sum := sha256.Sum256([]byte(namespace + "\x00" + ownerName + "\x00" + containerName))
+	suffix := "-" + hex.EncodeToString(sum[:])[:appArmorProfileHashLen]
+	prefix := "kubearmor-" + namespace + "-" + ownerName + "-" + containerName
+	maxPrefixLen := maxAppArmorProfileNameLen - len(suffix)
+	if len(prefix) > maxPrefixLen {
+		prefix = strings.TrimRight(prefix[:maxPrefixLen], "-")
+	}
+	return prefix + suffix
+}
 
 // == Add AppArmor annotations == //
 func AppArmorAnnotator(pod *corev1.Pod, binding *corev1.Binding, isBinding bool) {
@@ -58,7 +77,7 @@ func AppArmorAnnotator(pod *corev1.Pod, binding *corev1.Binding, isBinding bool)
 	// Get the remaining containers / not addressed explicitly in the annotation
 	for _, container := range pod.Spec.Containers {
 		if _, ok := podAnnotations[container.Name]; !ok {
-			podAnnotations[container.Name] = "kubearmor-" + pod.Namespace + "-" + podOwnerName + "-" + container.Name
+			podAnnotations[container.Name] = AppArmorProfileName(pod.Namespace, podOwnerName, container.Name)
 		}
 	}
 	// Add kubearmor annotations to the pod
