@@ -1572,8 +1572,24 @@ int kretprobe__execveat(struct pt_regs *ctx)
     return 0;
 }
 
-SEC("kprobe/do_exit")
-int kprobe__do_exit(struct pt_regs *ctx)
+// process_exits remembers which process runs already reported their exit, keyed
+// by tgid and start time (the start time keeps a reused PID apart)
+struct process_exit_key
+{
+    u64 start_time;
+    u32 tgid;
+    u32 pad;
+};
+
+BPF_LRU_HASH(process_exits, struct process_exit_key, u8);
+
+// sched_process_exit fires in do_exit() for every exiting thread, in the context
+// of that thread. It is used instead of a kprobe on do_exit() because it fires
+// after do_exit() has decremented signal->live, so the last thread of a process
+// can be detected reliably (see below). No tracepoint fields are read, so the
+// program does not depend on the tracepoint's format.
+SEC("tracepoint/sched/sched_process_exit")
+int sched_process_exit(void *ctx)
 {
     if (skip_syscall())
         return 0;
@@ -1587,15 +1603,16 @@ int kprobe__do_exit(struct pt_regs *ctx)
     // delete entry for exec (host) pid
     bpf_map_delete_elem(&kubearmor_exec_pids, &tgid);
 
-    sys_context_t context = {};
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 
-    const long code = PT_REGS_PARM1(ctx);
+    sys_context_t context = {};
 
     init_context(&context);
 
     context.event_id = _DO_EXIT;
     context.argnum = 0;
-    context.retval = code;
+    // set by do_exit() before this tracepoint (wait-status format)
+    context.retval = READ_KERN(task->exit_code);
 
     remove_pid_ns();
     bpf_map_delete_elem(&kubearmor_ima_hash_map, &context.host_pid);
@@ -1605,6 +1622,27 @@ int kprobe__do_exit(struct pt_regs *ctx)
         // dropping after map cleanup
         return 0;
     }
+
+    // The event describes the whole process (context.host_pid is the tgid), so it
+    // is only sent when the last thread exits. Each exiting thread decrements
+    // signal->live before this tracepoint, so the last one always reads 0 here,
+    // even when all threads exit at once (exit_group, fatal signal). A thread that
+    // decremented just before it can read 0 as well; the process_exits map lets
+    // only the first of them send the event.
+    struct signal_struct *signal = READ_KERN(task->signal);
+    if (signal == NULL)
+        return 0;
+    if (READ_KERN(signal->live.counter) > 0)
+        return 0;
+
+    struct task_struct *leader = READ_KERN(task->group_leader);
+    struct process_exit_key key = {};
+    key.tgid = context.host_pid;
+    if (leader != NULL)
+        key.start_time = READ_KERN(leader->start_time);
+    u8 seen = 1;
+    if (bpf_map_update_elem(&process_exits, &key, &seen, BPF_NOEXIST) != 0)
+        return 0;
 
     set_buffer_offset(DATA_BUF_TYPE, sizeof(sys_context_t));
 
