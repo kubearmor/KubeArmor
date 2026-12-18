@@ -32,11 +32,11 @@ static __always_inline void save_cmd_args_to_buffer(const char *const *ptr)
         key.ind = i;
         const char *const *curr_ptr = (void *)&ptr[i];
         const char *argp = NULL;
-        bpf_probe_read(&argp, sizeof(argp), curr_ptr);
+        bpf_probe_read_user(&argp, sizeof(argp), curr_ptr);
         if (argp)
         {
             struct argVal temp;
-            bpf_probe_read_str(&temp.argsArray, sizeof(temp.argsArray), argp);
+            bpf_probe_read_user_str(&temp.argsArray, sizeof(temp.argsArray), argp);
             bpf_map_update_elem(&kubearmor_args_store, &key, &temp, BPF_ANY);
         }
         else

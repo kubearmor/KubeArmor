@@ -463,7 +463,7 @@ static __always_inline int save_context_to_buffer(bufs_t *bufs_p, void *ptr)
     return 0;
 }
 
-static __always_inline int save_str_to_buffer(bufs_t *bufs_p, void *ptr)
+static __always_inline int save_str_to_buffer(bufs_t *bufs_p, void *ptr, bool user_ptr)
 {
     u32 *off = get_buffer_offset(DATA_BUF_TYPE);
     if (off == NULL)
@@ -513,7 +513,8 @@ static __always_inline int save_str_to_buffer(bufs_t *bufs_p, void *ptr)
         return 0;
     }
 
-    int sz = bpf_probe_read_str(&(bufs_p->buf[str_pos]), read_size, ptr);
+    int sz = user_ptr ? ka_probe_read_user_str(&(bufs_p->buf[str_pos]), read_size, ptr)
+                      : bpf_probe_read_str(&(bufs_p->buf[str_pos]), read_size, ptr);
     if (sz <= 0)
     {
         return 0;
@@ -630,21 +631,21 @@ static __always_inline int save_file_to_buffer(bufs_t *bufs_p, void *ptr)
 
     bufs_t *string_p = get_buffer(FILE_BUF_TYPE);
     if (string_p == NULL)
-        return save_str_to_buffer(bufs_p, ptr);
+        return save_str_to_buffer(bufs_p, ptr, true);
 
     if (!prepend_path(path, string_p, FILE_BUF_TYPE))
     {
-        return save_str_to_buffer(bufs_p, ptr);
+        return save_str_to_buffer(bufs_p, ptr, true);
     }
 
     u32 *off = get_buffer_offset(FILE_BUF_TYPE);
     if (off == NULL)
-        return save_str_to_buffer(bufs_p, ptr);
+        return save_str_to_buffer(bufs_p, ptr, true);
 
-    return save_str_to_buffer(bufs_p, (void *)&string_p->buf[*off]);
+    return save_str_to_buffer(bufs_p, (void *)&string_p->buf[*off], false);
 }
 
-static __always_inline int save_to_buffer(bufs_t *bufs_p, int buf_type, void *ptr, int size, u8 type)
+static __always_inline int save_mem_to_buffer(bufs_t *bufs_p, int buf_type, void *ptr, int size, u8 type, bool user_ptr)
 {
 // the biggest element that can be saved with this function should be defined here
 #define MAX_ELEMENT_SIZE sizeof(struct sockaddr_un)
@@ -677,7 +678,9 @@ static __always_inline int save_to_buffer(bufs_t *bufs_p, int buf_type, void *pt
         return 0;
     }
 
-    if (bpf_probe_read(&(bufs_p->buf[*off]), size, ptr) == 0)
+    long err = user_ptr ? ka_probe_read_user(&(bufs_p->buf[*off]), size, ptr)
+                        : bpf_probe_read(&(bufs_p->buf[*off]), size, ptr);
+    if (err == 0)
     {
         *off += size;
         set_buffer_offset(buf_type, *off);
@@ -687,14 +690,19 @@ static __always_inline int save_to_buffer(bufs_t *bufs_p, int buf_type, void *pt
     return 0;
 }
 
+static __always_inline int save_to_buffer(bufs_t *bufs_p, int buf_type, void *ptr, int size, u8 type)
+{
+    return save_mem_to_buffer(bufs_p, buf_type, ptr, size, type, false);
+}
+
 static __always_inline int save_argv(bufs_t *bufs_p, void *ptr)
 {
     const char *argp = NULL;
-    bpf_probe_read(&argp, sizeof(argp), ptr);
+    ka_probe_read_user(&argp, sizeof(argp), ptr);
 
     if (argp)
     {
-        return save_str_to_buffer(bufs_p, (void *)(argp));
+        return save_str_to_buffer(bufs_p, (void *)(argp), true);
     }
 
     return 0;
@@ -714,7 +722,7 @@ static __always_inline int save_str_arr_to_buffer(bufs_t *bufs_p, const char __u
     }
 
     char ellipsis[] = "...";
-    save_str_to_buffer(bufs_p, (void *)ellipsis);
+    save_str_to_buffer(bufs_p, (void *)ellipsis, false);
 
 out:
     save_to_buffer(bufs_p, DATA_BUF_TYPE, NULL, 0, STR_ARR_T);
@@ -722,7 +730,7 @@ out:
     return 0;
 }
 
-static __always_inline int save_args_to_buffer(u64 types, args_t *args)
+static __always_inline int save_args_to_buffer(u64 types, args_t *args, bool user_ptr)
 {
     if (types == 0)
     {
@@ -761,7 +769,7 @@ static __always_inline int save_args_to_buffer(u64 types, args_t *args)
             save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)&(args->args[i]), sizeof(int), UMOUNT_FLAG_T);
             break;
         case STR_T:
-            save_str_to_buffer(bufs_p, (void *)args->args[i]);
+            save_str_to_buffer(bufs_p, (void *)args->args[i], user_ptr);
             break;
         case SOCK_DOM_T:
             save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)&(args->args[i]), sizeof(int), SOCK_DOM_T);
@@ -773,17 +781,20 @@ static __always_inline int save_args_to_buffer(u64 types, args_t *args)
             if (args->args[i])
             {
                 short family = 0;
-                bpf_probe_read(&family, sizeof(short), (void *)args->args[i]);
+                if (user_ptr)
+                    ka_probe_read_user(&family, sizeof(short), (void *)args->args[i]);
+                else
+                    bpf_probe_read(&family, sizeof(short), (void *)args->args[i]);
                 switch (family)
                 {
                 case AF_UNIX:
-                    save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_un), SOCKADDR_T);
+                    save_mem_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_un), SOCKADDR_T, user_ptr);
                     break;
                 case AF_INET:
-                    save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_in), SOCKADDR_T);
+                    save_mem_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_in), SOCKADDR_T, user_ptr);
                     break;
                 case AF_INET6:
-                    save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_in6), SOCKADDR_T);
+                    save_mem_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)(args->args[i]), sizeof(struct sockaddr_in6), SOCKADDR_T, user_ptr);
                     break;
                 default:
                     save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)&family, sizeof(short), SOCKADDR_T);
@@ -1347,7 +1358,7 @@ int kprobe__security_bprm_check(struct pt_regs *ctx)
         return 0;
 
     save_context_to_buffer(bufs_p, (void *)&context);
-    save_str_to_buffer(bufs_p, (void *)&string_p->buf[*off]);
+    save_str_to_buffer(bufs_p, (void *)&string_p->buf[*off], false);
 
     events_perf_submit(ctx, DATA_BUF_TYPE);
 
@@ -1411,7 +1422,7 @@ int kprobe__execve(struct pt_regs *ctx)
 
     save_context_to_buffer(bufs_p, (void *)&context);
 
-    save_str_to_buffer(bufs_p, filename);
+    save_str_to_buffer(bufs_p, filename, true);
     save_str_arr_to_buffer(bufs_p, (const char *const *)argv);
 
     events_perf_submit(ctx, DATA_BUF_TYPE);
@@ -1517,7 +1528,7 @@ int kprobe__execveat(struct pt_regs *ctx)
     save_context_to_buffer(bufs_p, (void *)&context);
 
     save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)&dirfd, sizeof(int), INT_T);
-    save_str_to_buffer(bufs_p, (void *)pathname);
+    save_str_to_buffer(bufs_p, (void *)pathname, true);
     save_str_arr_to_buffer(bufs_p, (const char *const *)argv);
     save_to_buffer(bufs_p, DATA_BUF_TYPE, (void *)&flags, sizeof(int), EXEC_FLAGS_T);
 
@@ -1748,7 +1759,7 @@ static __always_inline int trace_ret_generic(u32 id, struct pt_regs *ctx, u64 ty
         return 0;
 
     save_context_to_buffer(bufs_p, (void *)&context);
-    save_args_to_buffer(types, &args);
+    save_args_to_buffer(types, &args, true);
     if (scope == _FILE_PROBE)
     {
         save_all_hashes_to_the_buffer(bufs_p, true);
@@ -1804,7 +1815,7 @@ int kprobe__open(struct pt_regs *ctx)
     struct pt_regs *ctx2 = (struct pt_regs *)PT_REGS_PARM1(ctx);
     const char __user *pathname = (void *)READ_KERN(PT_REGS_PARM1(ctx2));
     char path[8];
-    bpf_probe_read(path, 8, pathname);
+    ka_probe_read_user(path, sizeof(path), pathname);
 
     if (isProcDir(path) == 0 || isSysDir(path) == 0)
     {
@@ -1829,7 +1840,7 @@ int kprobe__openat(struct pt_regs *ctx)
     struct pt_regs *ctx2 = (struct pt_regs *)PT_REGS_PARM1(ctx);
     const char __user *pathname = (void *)READ_KERN(PT_REGS_PARM2(ctx2));
     struct pathname_t path = {};
-    bpf_probe_read_user_str(path.path, sizeof(path.path), pathname);
+    ka_probe_read_user_str(path.path, sizeof(path.path), pathname);
 
     if (isProcDir(path.path) == 0)
     {
@@ -2069,7 +2080,7 @@ int sys_exit_openat(struct tracepoint_syscalls_sys_exit_t *args)
         return 0;
 
     save_context_to_buffer(bufs_p, (void *)&context);
-    save_args_to_buffer(types, &orig_args);
+    save_args_to_buffer(types, &orig_args, true);
 
     events_perf_submit((struct pt_regs *)args, DATA_BUF_TYPE);
 
@@ -2284,7 +2295,7 @@ int kretprobe__tcp_connect(struct pt_regs *ctx)
     args.args[0] = (unsigned long)proto_str;
 
     set_buffer_offset(DATA_BUF_TYPE, sizeof(sys_context_t));
-    save_args_to_buffer(types, &args);
+    save_args_to_buffer(types, &args, false);
     events_perf_submit(ctx, DATA_BUF_TYPE);
 
     return 0;
@@ -2377,7 +2388,7 @@ int kretprobe__inet_csk_accept(struct pt_regs *ctx)
     args.args[0] = (unsigned long)proto_str;
 
     set_buffer_offset(DATA_BUF_TYPE, sizeof(sys_context_t));
-    save_args_to_buffer(types, &args);
+    save_args_to_buffer(types, &args, false);
     events_perf_submit(ctx, DATA_BUF_TYPE);
 
     return 0;
