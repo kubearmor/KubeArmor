@@ -303,3 +303,12 @@ func TestUpdateImagesWithImageAndResources(t *testing.T) {
 	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", common.KubeArmorImage)
 	assert.Equal(t, expectedRes, common.KubeArmorResources)
 }
+
+func TestRemoveDeletedEntriesForNodeSelector(t *testing.T) {
+	ns := map[string]string{
+		"kubernetes.io/os": "linux",
+		"zone":             "-",
+	}
+	RemoveDeletedEntriesForNodeSelector(ns)
+	assert.Equal(t, map[string]string{"kubernetes.io/os": "linux"}, ns)
+}
