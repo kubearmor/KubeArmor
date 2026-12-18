@@ -155,27 +155,37 @@ func TestAppArmorProfile(t *testing.T) {
 	}
 	t.Log("[PASS] Registered AppArmorProfile")
 
-	// unregister AppArmorProfile
+	// register second pod sharing the same AppArmorProfile
+	if ok := enforcer.RegisterAppArmorProfile("test-2", "test-profile", true); !ok {
+		t.Fatalf("Failed to register second pod on AppArmorProfile")
+	}
+
+	// unregister first pod; profile should remain while second pod is active
 	if ok := enforcer.UnregisterAppArmorProfile("test", "test-profile", true); !ok {
-		t.Log("[FAIL] Failed to unregister AppArmorProfile")
+		t.Fatalf("Failed to unregister first pod from AppArmorProfile")
+	}
+	if _, err := os.Stat("/etc/apparmor.d/test-profile"); err != nil {
+		t.Fatalf("Expected /etc/apparmor.d/test-profile to remain while pods still use it: %v", err)
+	}
 
-		if err := enforcer.DestroyAppArmorEnforcer(); err != nil {
-			t.Log("[FAIL] Failed to destroy AppArmor Enforcer")
+	// unregister last pod; profile file and map entries should be removed
+	if ok := enforcer.UnregisterAppArmorProfile("test-2", "test-profile", true); !ok {
+		t.Fatalf("Failed to unregister last pod from AppArmorProfile")
+	}
+	if _, err := os.Stat("/etc/apparmor.d/test-profile"); !os.IsNotExist(err) {
+		t.Fatalf("Expected /etc/apparmor.d/test-profile to be deleted, got err=%v", err)
+	}
+	if _, exists := enforcer.AppArmorProfiles["test-profile"]; exists {
+		t.Fatalf("Expected test-profile to be removed from AppArmorProfiles")
+	}
 
-			if err := logger.DestroyFeeder(); err != nil {
-				t.Log("[FAIL] Failed to destroy logger")
-				return
-			}
-
-			return
-		}
-
-		if err := logger.DestroyFeeder(); err != nil {
-			t.Log("[FAIL] Failed to destroy logger")
-			return
-		}
-
-		return
+	// Ensure concurrent/late policy update after pod deletion does not recreate the profile
+	origK8sEnv := cfg.GlobalCfg.K8sEnv
+	cfg.GlobalCfg.K8sEnv = true
+	enforcer.UpdateAppArmorProfile(tp.EndPoint{NamespaceName: "default", EndPointName: "test"}, "test-profile", nil)
+	cfg.GlobalCfg.K8sEnv = origK8sEnv
+	if _, err := os.Stat("/etc/apparmor.d/test-profile"); !os.IsNotExist(err) {
+		t.Fatalf("Expected /etc/apparmor.d/test-profile not to be recreated after pod deletion, got err=%v", err)
 	}
 	t.Log("[PASS] Unregister AppArmorProfile")
 
