@@ -104,10 +104,10 @@ func NewBPFEnforcer(node tp.Node, pinpath string, logger *fd.Feeder, monitor *mo
 	}
 
 	be.BPFContainerThrottleMap, err = ebpf.NewMapWithOptions(&ebpf.MapSpec{
-		Type:       ebpf.Hash,
+		Type:       ebpf.LRUHash,
 		KeySize:    8,
 		ValueSize:  24,
-		MaxEntries: 256,
+		MaxEntries: 4096,
 		Pinning:    ebpf.PinByName,
 		Name:       "kubearmor_alert_throttle",
 	}, ebpf.MapOptions{
