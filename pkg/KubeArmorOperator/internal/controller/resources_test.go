@@ -4,11 +4,16 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func TestSetCriSocket(t *testing.T) {
@@ -80,4 +85,70 @@ func TestCriSocketIsUnderMountedDir(t *testing.T) {
 			assert.Equal(t, []string{"-criSocket=unix://" + socket}, args)
 		}
 	}
+}
+
+func TestEnsureClusterRoleBinding(t *testing.T) {
+	ctx := context.Background()
+	roleRef := rbacv1.RoleRef{
+		APIGroup: "rbac.authorization.k8s.io",
+		Kind:     "ClusterRole",
+		Name:     "kubearmor-snitch",
+	}
+
+	desired := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "kubearmor-snitch-binding",
+			OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: "operator.kubearmor.com/v1", Kind: "KubeArmorConfig", Name: "kubearmor-config-new"},
+			},
+		},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: "kubearmor-snitch", Namespace: "kubearmor-new"},
+		},
+		RoleRef: roleRef,
+	}
+
+	t.Run("creates when missing", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		action, err := ensureClusterRoleBinding(ctx, client, desired)
+		require.NoError(t, err)
+		assert.Equal(t, "Created", action)
+
+		got, err := client.RbacV1().ClusterRoleBindings().Get(ctx, desired.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, desired.Subjects, got.Subjects)
+	})
+
+	t.Run("no-op when subjects match", func(t *testing.T) {
+		client := fake.NewSimpleClientset(desired.DeepCopy())
+		action, err := ensureClusterRoleBinding(ctx, client, desired)
+		require.NoError(t, err)
+		assert.Equal(t, "", action)
+	})
+
+	t.Run("updates subjects and ownerReferences when namespace changed", func(t *testing.T) {
+		existing := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "kubearmor-snitch-binding",
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "operator.kubearmor.com/v1", Kind: "KubeArmorConfig", Name: "kubearmor-config-old"},
+				},
+			},
+			Subjects: []rbacv1.Subject{
+				{Kind: "ServiceAccount", Name: "kubearmor-snitch", Namespace: "kubearmor-old"},
+			},
+			RoleRef: roleRef,
+		}
+		client := fake.NewSimpleClientset(existing)
+
+		action, err := ensureClusterRoleBinding(ctx, client, desired)
+		require.NoError(t, err)
+		assert.Equal(t, "Updated", action)
+
+		got, err := client.RbacV1().ClusterRoleBindings().Get(ctx, desired.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, desired.Subjects, got.Subjects)
+		assert.Equal(t, desired.OwnerReferences, got.OwnerReferences)
+		assert.Equal(t, roleRef, got.RoleRef)
+	})
 }
