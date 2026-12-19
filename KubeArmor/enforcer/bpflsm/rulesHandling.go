@@ -478,8 +478,6 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 
 // UpdateContainerRules updates individual container map with new rules and resolves conflicting rules
 func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture) {
-	newrules := be.buildRuleList(id, securityPolicies)
-
 	be.ContainerMapLock.Lock()
 	defer be.ContainerMapLock.Unlock()
 
@@ -489,6 +487,8 @@ func (be *BPFEnforcer) UpdateContainerRules(id string, securityPolicies []tp.Sec
 		// so the need to check if the container is present in the map before we apply policy.
 		return
 	}
+
+	newrules := be.buildRuleList(id, securityPolicies)
 
 	if be.ContainerMap[id].Map == nil && !(len(newrules.FileRuleList) == 0 && len(newrules.ProcessRuleList) == 0 && len(newrules.NetworkRuleList) == 0 && len(newrules.CapabilitiesRuleList) == 0) {
 		// We create the inner map only when we have policies specific to that
