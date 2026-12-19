@@ -59,6 +59,17 @@ var defaultCaps = []string{
 	"CAP_AUDIT_WRITE",
 }
 
+// hasCapabilityBeyondDefault reports whether permitted contains any capability
+// outside containerd's default capability set.
+func hasCapabilityBeyondDefault(permitted []string) bool {
+	for _, capName := range permitted {
+		if !slices.Contains(defaultCaps, capName) {
+			return true
+		}
+	}
+	return false
+}
+
 // Containerd Handler
 var Containerd *ContainerdHandler
 
@@ -215,7 +226,7 @@ func (ch *ContainerdHandler) GetContainerInfo(ctx context.Context, containerID, 
 	container.AppArmorProfile = spec.Process.ApparmorProfile
 
 	// if a container has additional caps than default, we mark it as privileged
-	if spec.Process.Capabilities != nil && slices.Compare(spec.Process.Capabilities.Permitted, defaultCaps) >= 0 {
+	if spec.Process.Capabilities != nil && hasCapabilityBeyondDefault(spec.Process.Capabilities.Permitted) {
 		container.Privileged = true
 	}
 
