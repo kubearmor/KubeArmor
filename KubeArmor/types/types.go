@@ -151,6 +151,13 @@ type K8sNodeEvent struct {
 	Object v1.Node `json:"object"`
 }
 
+// AppArmorProfileOptions controls targeted AppArmor baseline relaxations for a profile
+type AppArmorProfileOptions struct {
+	Privileged  bool
+	AllowMount  bool
+	AllowPtrace bool
+}
+
 // K8sPod Structure
 type K8sPod struct {
 	Metadata        map[string]string
@@ -166,6 +173,8 @@ type K8sPod struct {
 	PrivilegedContainers map[string]struct{}
 	// for storing privileged apparmor profile names
 	PrivilegedAppArmorProfiles map[string]struct{}
+	// for storing per-profile AppArmor relaxation options
+	AppArmorProfileOptions map[string]AppArmorProfileOptions
 }
 
 // K8sPodEvent Structure

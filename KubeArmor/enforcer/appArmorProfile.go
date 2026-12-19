@@ -308,6 +308,15 @@ func (ae *AppArmorEnforcer) SetCapabilitiesMatchCapabilities(cap tp.Capabilities
 
 // GenerateProfileBody Function
 func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, privileged bool) (int, Profile) {
+	return ae.GenerateProfileBodyWithOptions(securityPolicies, defaultPosture, tp.AppArmorProfileOptions{
+		Privileged:  privileged,
+		AllowMount:  privileged,
+		AllowPtrace: privileged,
+	})
+}
+
+// GenerateProfileBodyWithOptions builds the AppArmor Profile model with targeted baseline options.
+func (ae *AppArmorEnforcer) GenerateProfileBodyWithOptions(securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, Profile) {
 	// preparation
 
 	count := 0
@@ -315,9 +324,9 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 	var profile Profile
 	profile.Init()
 
-	if privileged {
-		profile.Privileged = true
-	}
+	profile.Privileged = opts.Privileged
+	profile.AllowMount = opts.AllowMount
+	profile.AllowPtrace = opts.AllowPtrace
 
 	for _, secPolicy := range securityPolicies {
 		if len(secPolicy.Spec.AppArmor) > 0 {
@@ -470,8 +479,45 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 
 // == //
 
+func renderAppArmorTemplate(newProfile Profile) (string, error) {
+	// https://helm.sh/docs/howto/charts_tips_and_tricks/
+	// Extend go template with sprig functions
+
+	allFuncs := sprig.GenericFuncMap()
+	delete(allFuncs, "env")
+	delete(allFuncs, "expandenv")
+
+	// Create a new template and parse the letter into it.
+	t, err := template.New("apparmor").Funcs(allFuncs).Parse(BaseTemplate)
+	if err != nil {
+		return "", err
+	}
+
+	var np bytes.Buffer
+	if err := t.Execute(&np, newProfile); err != nil {
+		return "", err
+	}
+	return np.String(), nil
+}
+
+// RenderDefaultAppArmorProfile renders a baseline container profile from BaseTemplate.
+func (ae *AppArmorEnforcer) RenderDefaultAppArmorProfile(appArmorProfile string, opts tp.AppArmorProfileOptions) (string, error) {
+	_, newProfile := ae.GenerateProfileBodyWithOptions(nil, tp.DefaultPosture{}, opts)
+	newProfile.Name = appArmorProfile
+	return renderAppArmorTemplate(newProfile)
+}
+
 // GenerateAppArmorProfile Function
 func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, privileged bool) (int, string, bool) {
+	return ae.GenerateAppArmorProfileWithOptions(appArmorProfile, securityPolicies, defaultPosture, tp.AppArmorProfileOptions{
+		Privileged:  privileged,
+		AllowMount:  privileged,
+		AllowPtrace: privileged,
+	})
+}
+
+// GenerateAppArmorProfileWithOptions generates an AppArmor profile string using targeted profile options.
+func (ae *AppArmorEnforcer) GenerateAppArmorProfileWithOptions(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, string, bool) {
 	// check apparmor profile
 	var oldProfile string
 	if strings.Contains(appArmorProfile, "kubearmor.host") {
@@ -508,34 +554,21 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 
 	// generate a profile body
 
-	count, newProfile := ae.GenerateProfileBody(securityPolicies, defaultPosture, privileged)
+	count, newProfile := ae.GenerateProfileBodyWithOptions(securityPolicies, defaultPosture, opts)
 
 	newProfile.Name = appArmorProfile
 
-	// https://helm.sh/docs/howto/charts_tips_and_tricks/
-	// Extend go template with sprig functions
-
-	allFuncs := sprig.GenericFuncMap()
-	delete(allFuncs, "env")
-	delete(allFuncs, "expandenv")
-
-	// Create a new template and parse the letter into it.
-	t, err := template.New("apparmor").Funcs(allFuncs).Parse(BaseTemplate)
+	rendered, err := renderAppArmorTemplate(newProfile)
 	if err != nil {
-		return 0, err.Error(), false
-	}
-
-	var np bytes.Buffer
-	if err := t.Execute(&np, newProfile); err != nil {
 		return 0, err.Error(), false
 	}
 
 	// check the new profile with the old profile
 
-	if np.String() != oldProfile {
+	if rendered != oldProfile {
 		// check if we need to off load profile
 		oldProfilesNames := ae.rgx.FindAllString(oldProfile, -1)
-		newProfilesNames := ae.rgx.FindAllString(np.String(), -1)
+		newProfilesNames := ae.rgx.FindAllString(rendered, -1)
 		profileToDelete := []string{}
 		for _, oldProf := range oldProfilesNames {
 			if !slices.Contains(newProfilesNames, oldProf) {
@@ -565,7 +598,7 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 			}
 		}
 
-		return count, np.String(), true
+		return count, rendered, true
 	}
 
 	return 0, "", false

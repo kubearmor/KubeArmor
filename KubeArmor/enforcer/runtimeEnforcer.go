@@ -201,7 +201,7 @@ func (re *RuntimeEnforcer) UnregisterContainer(containerID string) {
 }
 
 // UpdateAppArmorProfiles Function
-func (re *RuntimeEnforcer) UpdateAppArmorProfiles(podName string, action string, profiles map[string]string, privilegedProfiles map[string]struct{}) {
+func (re *RuntimeEnforcer) UpdateAppArmorProfiles(podName string, action string, profiles map[string]string, profileOptions map[string]tp.AppArmorProfileOptions) {
 	// skip if runtime enforcer is not active
 	if re == nil {
 		return
@@ -213,12 +213,12 @@ func (re *RuntimeEnforcer) UpdateAppArmorProfiles(podName string, action string,
 				continue
 			}
 
-			_, privileged := privilegedProfiles[profile]
+			opts := profileOptions[profile]
 
 			if action == "ADDED" {
-				re.appArmorEnforcer.RegisterAppArmorProfile(podName, profile, privileged)
+				re.appArmorEnforcer.RegisterAppArmorProfileWithOptions(podName, profile, opts)
 			} else if action == "DELETED" {
-				re.appArmorEnforcer.UnregisterAppArmorProfile(podName, profile, privileged)
+				re.appArmorEnforcer.UnregisterAppArmorProfileWithOptions(podName, profile, opts)
 			}
 		}
 	}
