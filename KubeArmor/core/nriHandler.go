@@ -130,8 +130,7 @@ func (nh *NRIHandler) Synchronize(
 
 		// Overlapping namespace IDs between containers should be impossible
 		// here
-		namespaceKey := namespaceKeyFromContainer(container)
-		nh.containersByNamespaces[namespaceKey] = container.ContainerID
+		nh.trackNamespaces(container)
 
 		nh.handleNewContainer(container)
 	}
@@ -162,20 +161,20 @@ func (nh *NRIHandler) StartContainer(
 	container := nh.nriToKubeArmorContainer(nriContainer)
 	container = nh.mergeContainer(container, false)
 
-	namespaceKey := namespaceKeyFromContainer(container)
-
 	// It's technically possible for a container to crash and a new one to be
 	// started, all before we receive the StopContainer event. And because Linux
 	// can reuse namespace IDs, it's possible for the enforcement configuration
 	// to get confused and messed up, so if namespace IDs ever overlap, we
 	// assume the previous container using those namespaces has already exited.
-	if oldContainerID, ok := nh.containersByNamespaces[namespaceKey]; ok {
-		delete(nh.containers, container.ContainerID)
+	oldContainerID, ok := nh.containersByNamespaces[namespaceKeyFromContainer(container)]
+	if ok && oldContainerID != container.ContainerID {
+		oldContainer := nh.containers[oldContainerID]
+		nh.untrackContainer(oldContainer)
 
-		nh.handleDeletedContainer(nh.containers[oldContainerID])
+		nh.handleDeletedContainer(oldContainer)
 	}
 
-	nh.containersByNamespaces[namespaceKey] = container.ContainerID
+	nh.trackNamespaces(container)
 
 	nh.handleNewContainer(container)
 
@@ -204,8 +203,8 @@ func (nh *NRIHandler) StopContainer(
 
 	// Only handle the container deleted event if it wasn't already 'deleted' by
 	// the StartContainer event (due to a Linux namespace ID collision).
-	if _, ok := nh.containersByNamespaces[namespaceKeyFromContainer(container)]; ok {
-		delete(nh.containers, container.ContainerID)
+	if _, ok := nh.containers[container.ContainerID]; ok {
+		nh.untrackContainer(container)
 
 		nh.handleDeletedContainer(container)
 	}
@@ -231,13 +230,34 @@ func (nh *NRIHandler) RemoveContainer(
 	// Only handle the container deleted event if it wasn't already 'deleted' by
 	// the StartContainer event (due to a Linux namespace ID collision) or
 	// StopContainer event.
-	if _, ok := nh.containersByNamespaces[namespaceKeyFromContainer(container)]; ok {
-		delete(nh.containers, container.ContainerID)
+	if _, ok := nh.containers[container.ContainerID]; ok {
+		nh.untrackContainer(container)
 
 		nh.handleDeletedContainer(container)
 	}
 
 	return nil, nil
+}
+
+// trackNamespaces stores which container uses the namespace IDs of the given
+// container. IDs of 0 are ignored since they mean that the namespaces couldn't
+// be read, e.g. because the container isn't running.
+func (nh *NRIHandler) trackNamespaces(container tp.Container) {
+	key := namespaceKeyFromContainer(container)
+	if key != (namespaceKey{}) {
+		nh.containersByNamespaces[key] = container.ContainerID
+	}
+}
+
+// untrackContainer forgets a container and its namespace IDs, unless the IDs
+// are already used by another container.
+func (nh *NRIHandler) untrackContainer(container tp.Container) {
+	delete(nh.containers, container.ContainerID)
+
+	key := namespaceKeyFromContainer(container)
+	if nh.containersByNamespaces[key] == container.ContainerID {
+		delete(nh.containersByNamespaces, key)
+	}
 }
 
 // mergeContainer updates the container with the container's previously-stored
