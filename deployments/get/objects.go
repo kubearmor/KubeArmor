@@ -571,6 +571,7 @@ func GetKubeArmorControllerDeployment(namespace string) *appsv1.Deployment {
 								"--leader-elect",
 								"--health-probe-bind-address=:8081",
 								"--annotateExisting=false",
+								"--enable-kata-injection=false",
 								"--kata-init-image=kubearmor/kubearmor-init:stable",
 								"--kata-kubearmor-image=kubearmor/kubearmor:stable",
 								"--kata-hook-file-path=/opt/kubearmor_hook_output.json",

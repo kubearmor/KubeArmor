@@ -4,11 +4,18 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	opv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/api/operator.kubearmor.com/v1"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
 func TestSetCriSocket(t *testing.T) {
@@ -80,4 +87,154 @@ func TestCriSocketIsUnderMountedDir(t *testing.T) {
 			assert.Equal(t, []string{"-criSocket=unix://" + socket}, args)
 		}
 	}
+}
+
+func resetKataGlobals() {
+	common.KataConfigLock.Lock()
+	defer common.KataConfigLock.Unlock()
+	common.KataEnabled = false
+	common.KataInitImage = ""
+	common.KataKubeArmorImage = ""
+	common.KataHookFilePath = common.DefaultKataHookFilePath
+	common.KataServiceAccounts = nil
+	common.DisableHostDaemonSet = false
+}
+
+func TestUpdateKataConfigAndSyncControllerArgs(t *testing.T) {
+	t.Cleanup(resetKataGlobals)
+	resetKataGlobals()
+
+	spec := &opv1.KubeArmorConfigSpec{}
+	assert.False(t, UpdateKataConfig(spec))
+
+	var args []string
+	syncControllerArgs(&args)
+	assert.Contains(t, args, "-enable-kata-injection=false")
+	assert.Contains(t, args, "-kata-init-image="+common.GetApplicationImage(common.KubeArmorInitName))
+	assert.Contains(t, args, "-kata-kubearmor-image="+common.GetApplicationImage(common.KubeArmorName))
+	assert.Contains(t, args, "-kata-hook-file-path=/opt/kubearmor_hook_output.json")
+
+	spec.Kata = opv1.KataConfig{
+		Enabled:        true,
+		InitImage:      "myreg/kubearmor-init:v1",
+		KubeArmorImage: "myreg/kubearmor:v1",
+		HookFilePath:   "/var/run/kata_hook.json",
+		ServiceAccounts: []opv1.KataServiceAccount{
+			{Name: "kata-sa", Namespace: "workloads"},
+		},
+	}
+	assert.True(t, UpdateKataConfig(spec))
+	assert.False(t, UpdateKataConfig(spec))
+
+	args = append([]string(nil), common.KubeArmorControllerArgs...)
+	syncControllerArgs(&args)
+	assert.Contains(t, args, "-enable-kata-injection=true")
+	assert.Contains(t, args, "-kata-init-image=myreg/kubearmor-init:v1")
+	assert.Contains(t, args, "-kata-kubearmor-image=myreg/kubearmor:v1")
+	assert.Contains(t, args, "-kata-hook-file-path=/var/run/kata_hook.json")
+}
+
+func TestReconcileKataSidecarClusterRoleBinding(t *testing.T) {
+	t.Cleanup(resetKataGlobals)
+	resetKataGlobals()
+
+	ctx := context.Background()
+	client := k8sfake.NewSimpleClientset()
+
+	// Disabled initially -> no binding created
+	action, err := reconcileKataSidecarClusterRoleBindingWithClient(ctx, client)
+	require.NoError(t, err)
+	assert.Equal(t, "", action)
+	crbs, err := client.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, crbs.Items)
+
+	// Enable with serviceAccounts (including duplicate and empty namespace)
+	UpdateKataConfig(&opv1.KubeArmorConfigSpec{
+		Kata: opv1.KataConfig{
+			Enabled: true,
+			ServiceAccounts: []opv1.KataServiceAccount{
+				{Name: "default", Namespace: "default"},
+				{Name: "default", Namespace: ""},
+				{Name: "app-sa", Namespace: "prod"},
+			},
+		},
+	})
+	action, err = reconcileKataSidecarClusterRoleBindingWithClient(ctx, client)
+	require.NoError(t, err)
+	assert.Equal(t, "created", action)
+
+	crb, err := client.RbacV1().ClusterRoleBindings().Get(ctx, common.KataSidecarClusterRoleBindingName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "kubearmor-clusterrole", crb.RoleRef.Name)
+	require.Len(t, crb.Subjects, 2)
+	assert.Equal(t, "default", crb.Subjects[0].Name)
+	assert.Equal(t, "default", crb.Subjects[0].Namespace)
+	assert.Equal(t, "app-sa", crb.Subjects[1].Name)
+	assert.Equal(t, "prod", crb.Subjects[1].Namespace)
+
+	// Update serviceAccounts -> existing binding subjects updated
+	UpdateKataConfig(&opv1.KubeArmorConfigSpec{
+		Kata: opv1.KataConfig{
+			Enabled: true,
+			ServiceAccounts: []opv1.KataServiceAccount{
+				{Name: "new-sa", Namespace: "ns2"},
+			},
+		},
+	})
+	action, err = reconcileKataSidecarClusterRoleBindingWithClient(ctx, client)
+	require.NoError(t, err)
+	assert.Equal(t, "updated", action)
+
+	crb, err = client.RbacV1().ClusterRoleBindings().Get(ctx, common.KataSidecarClusterRoleBindingName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, crb.Subjects, 1)
+	assert.Equal(t, "new-sa", crb.Subjects[0].Name)
+	assert.Equal(t, "ns2", crb.Subjects[0].Namespace)
+
+	// Disable Kata -> binding deleted
+	UpdateKataConfig(&opv1.KubeArmorConfigSpec{
+		Kata: opv1.KataConfig{
+			Enabled: false,
+			ServiceAccounts: []opv1.KataServiceAccount{
+				{Name: "new-sa", Namespace: "ns2"},
+			},
+		},
+	})
+	action, err = reconcileKataSidecarClusterRoleBindingWithClient(ctx, client)
+	require.NoError(t, err)
+	assert.Equal(t, "deleted", action)
+
+	crbs, err = client.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, crbs.Items)
+}
+
+func TestDisableHostDaemonSet(t *testing.T) {
+	t.Cleanup(resetKataGlobals)
+	resetKataGlobals()
+
+	ctx := context.Background()
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kubearmor-bpf-containerd-abcde",
+			Namespace: common.Namespace,
+			Labels:    map[string]string{"kubearmor-app": "kubearmor"},
+		},
+		Spec: appsv1.DaemonSetSpec{
+			Template: corev1.PodTemplateSpec{},
+		},
+	}
+	client := k8sfake.NewSimpleClientset(ds)
+
+	assert.True(t, UpdateDisableHostDaemonSet(&opv1.KubeArmorConfigSpec{DisableHostDaemonSet: true}))
+	assert.True(t, common.IsHostDaemonSetDisabled())
+	assert.False(t, UpdateDisableHostDaemonSet(&opv1.KubeArmorConfigSpec{DisableHostDaemonSet: true}))
+
+	deleted, err := deleteHostDaemonSetsWithClient(ctx, client)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ds.Name}, deleted)
+	dsList, err := client.AppsV1().DaemonSets(common.Namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, dsList.Items)
 }

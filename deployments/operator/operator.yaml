@@ -71,8 +71,6 @@ spec:
                 type: object
               alertThrottling:
                 type: boolean
-              matchArgs:
-                type: boolean
               controllerPort:
                 type: integer
               defaultCapabilitiesPosture:
@@ -92,6 +90,8 @@ spec:
                 type: string
               defaultVisibility:
                 type: string
+              disableHostDaemonSet:
+                type: boolean
               dropResourceFromProcessLogs:
                 type: boolean
               enableNRI:
@@ -299,9 +299,10 @@ spec:
                     operator:
                       description: |-
                         Operator represents a key's relationship to the value.
-                        Valid operators are Exists and Equal. Defaults to Equal.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                         Exists is equivalent to wildcard for value, so that a pod can
                         tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                       type: string
                     tolerationSeconds:
                       description: |-
@@ -318,6 +319,32 @@ spec:
                       type: string
                   type: object
                 type: array
+              kata:
+                description: KataConfig defines Kata Containers / CoCo sidecar injection
+                  settings.
+                properties:
+                  enabled:
+                    default: false
+                    type: boolean
+                  hookFilePath:
+                    default: /opt/kubearmor_hook_output.json
+                    type: string
+                  initImage:
+                    type: string
+                  kubearmorImage:
+                    type: string
+                  serviceAccounts:
+                    items:
+                      description: KataServiceAccount identifies a workload ServiceAccount
+                        bound to kubearmor-clusterrole.
+                      properties:
+                        name:
+                          type: string
+                        namespace:
+                          type: string
+                      type: object
+                    type: array
+                type: object
               kubeRbacProxyImage:
                 description: 'Deprecated: This type would be removed in one of the
                   upcoming releases.'
@@ -533,9 +560,10 @@ spec:
                         operator:
                           description: |-
                             Operator represents a key's relationship to the value.
-                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                             Exists is equivalent to wildcard for value, so that a pod can
                             tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                           type: string
                         tolerationSeconds:
                           description: |-
@@ -767,9 +795,10 @@ spec:
                         operator:
                           description: |-
                             Operator represents a key's relationship to the value.
-                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                             Exists is equivalent to wildcard for value, so that a pod can
                             tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                           type: string
                         tolerationSeconds:
                           description: |-
@@ -1001,9 +1030,10 @@ spec:
                         operator:
                           description: |-
                             Operator represents a key's relationship to the value.
-                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                             Exists is equivalent to wildcard for value, so that a pod can
                             tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                           type: string
                         tolerationSeconds:
                           description: |-
@@ -1235,9 +1265,10 @@ spec:
                         operator:
                           description: |-
                             Operator represents a key's relationship to the value.
-                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                             Exists is equivalent to wildcard for value, so that a pod can
                             tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                           type: string
                         tolerationSeconds:
                           description: |-
@@ -1469,9 +1500,10 @@ spec:
                         operator:
                           description: |-
                             Operator represents a key's relationship to the value.
-                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                             Exists is equivalent to wildcard for value, so that a pod can
                             tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
                           type: string
                         tolerationSeconds:
                           description: |-
@@ -1489,6 +1521,8 @@ spec:
                       type: object
                     type: array
                 type: object
+              matchArgs:
+                type: boolean
               maxAlertPerSec:
                 type: integer
               recommendedPolicies:
@@ -1584,10 +1618,19 @@ rules:
   - rbac.authorization.k8s.io
   resources:
   - clusterroles
+  verbs:
+  - create
+  - get
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
   - clusterrolebindings
   verbs:
   - create
   - get
+  - update
+  - delete
 - apiGroups:
   - operator.kubearmor.com
   resources:

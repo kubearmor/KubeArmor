@@ -37,6 +37,7 @@ type PodAnnotator struct {
 	KataInitImage      string
 	KataKubeArmorImage string
 	KataHookFilePath   string
+	KataEnabled        bool
 }
 
 // +kubebuilder:webhook:path=/mutate-pods,mutating=true,failurePolicy=Ignore,groups="",resources=pods;pods/binding,verbs=create;update,versions=v1,name=annotation.kubearmor.com,admissionReviewVersions=v1,sideEffects=NoneOnDryRun
@@ -164,6 +165,9 @@ func isKataPod(pod *corev1.Pod) bool {
 }
 
 func (a *PodAnnotator) shouldInjectKata(ctx context.Context, pod *corev1.Pod, ns string) bool {
+	if !a.KataEnabled {
+		return false
+	}
 	if _, isKA := pod.Labels["kubearmor-app"]; isKA {
 		return false
 	}

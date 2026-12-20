@@ -67,6 +67,15 @@ kubearmorConfig:
   maxAlertPerSec: 10
   throttleSec: 30
   matchArgs: true
+  disableHostDaemonSet: false
+  kata:
+    enabled: false
+    initImage: ""
+    kubearmorImage: ""
+    hookFilePath: "/opt/kubearmor_hook_output.json"
+    serviceAccounts:
+    - name: default
+      namespace: default
 
 # DO NOT CHANGE THIS VALUES 
 # changing these values will require code changes with the operator

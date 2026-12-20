@@ -70,6 +70,27 @@ type Adapters struct {
 	ElasticSearch ElasticSearchAdapter `json:"elasticsearch,omitempty"`
 }
 
+// KataServiceAccount identifies a workload ServiceAccount bound to kubearmor-clusterrole.
+type KataServiceAccount struct {
+	Name      string `json:"name,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// KataConfig defines Kata Containers / CoCo sidecar injection settings.
+type KataConfig struct {
+	// +kubebuilder:default:=false
+	Enabled bool `json:"enabled,omitempty"`
+
+	InitImage string `json:"initImage,omitempty"`
+
+	KubeArmorImage string `json:"kubearmorImage,omitempty"`
+
+	// +kubebuilder:default:="/opt/kubearmor_hook_output.json"
+	HookFilePath string `json:"hookFilePath,omitempty"`
+
+	ServiceAccounts []KataServiceAccount `json:"serviceAccounts,omitempty"`
+}
+
 // KubeArmorConfigSpec defines the desired state of KubeArmorConfig
 type KubeArmorConfigSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
@@ -130,6 +151,10 @@ type KubeArmorConfigSpec struct {
 	DropResourceFromProcessLogs bool `json:"dropResourceFromProcessLogs,omitempty"`
 
 	MatchArgs bool `json:"matchArgs,omitempty"`
+
+	DisableHostDaemonSet bool `json:"disableHostDaemonSet,omitempty"`
+
+	Kata KataConfig `json:"kata,omitempty"`
 }
 
 // KubeArmorConfigStatus defines the observed state of KubeArmorConfig

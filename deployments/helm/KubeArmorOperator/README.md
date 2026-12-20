@@ -36,6 +36,28 @@ helm upgrade --install kubearmor-operator . -n kubearmor --create-namespace
 The operator needs a `KubeArmorConfig` object in order to create resources related to KubeArmor. A default config is present in Helm `values.yaml` which can be overridden during Helm install. To install KubeArmor with default configuration use `--set autoDeploy=true` flag with helm install/upgrade command. It is possible to specify configuration even after KubeArmor resources have been installed by directly editing the created `KubeArmorConfig` CR.
 
 By Default the helm does not deploys the default KubeArmor Configurations (KubeArmorConfig CR) and once installed, the operator waits for the user to create a `KubeArmorConfig` object.
+
+### Kata Containers / Confidential Containers (CoCo)
+
+Install KubeArmorOperator with Kata/CoCo sidecar injection enabled via `autoDeploy=true`:
+
+- **Mixed clusters** (host DaemonSet for `runc` nodes + sidecar injection for Kata/CoCo Pods):
+```bash
+helm upgrade --install kubearmor-operator kubearmor/kubearmor-operator -n kubearmor --create-namespace \
+  --set autoDeploy=true \
+  --set kubearmorConfig.kata.enabled=true
+```
+
+- **Pure Kata/CoCo clusters** (controller + relay + sidecar injection only, no host DaemonSet):
+```bash
+helm upgrade --install kubearmor-operator kubearmor/kubearmor-operator -n kubearmor --create-namespace \
+  --set autoDeploy=true \
+  --set kubearmorConfig.disableHostDaemonSet=true \
+  --set kubearmorConfig.kata.enabled=true
+```
+
+`kubearmor-controller` injects `kubearmor-init` and the `kubearmor` sidecar into Pods whose `spec.runtimeClassName` contains `kata` or `coco` (case-insensitive) and carry `kubearmor.io/kata-inject: "true"` on either the Pod or its Namespace. Set `kubearmorConfig.kata.serviceAccounts` so the operator binds those workload `ServiceAccount`(s) to `kubearmor-clusterrole`.
+
 ## KubeArmorConfig specification
 
 ```yaml
@@ -65,6 +87,19 @@ spec:
 
     # optionally drop the Resource field (full cmdline) from process visibility logs
     dropResourceFromProcessLogs: false                         # DEFAULT - false
+
+    # disable deploying host KubeArmor DaemonSets (for pure Kata/CoCo clusters)
+    disableHostDaemonSet: false                                # DEFAULT - false
+
+    # Kata Containers / CoCo sidecar injection configuration
+    kata:
+        enabled: false                                         # DEFAULT - false
+        initImage: ""                                          # defaults to kubearmorInitImage
+        kubearmorImage: ""                                     # defaults to kubearmorImage
+        hookFilePath: "/opt/kubearmor_hook_output.json"        # DEFAULT - /opt/kubearmor_hook_output.json
+        serviceAccounts:
+        - name: default
+          namespace: default
 
     # enabling NRI
     # Naming convention for kubearmor daemonset in case of NRI will be effective only when initially NRI is available & enabled. 

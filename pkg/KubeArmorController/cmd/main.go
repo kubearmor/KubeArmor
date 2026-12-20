@@ -54,6 +54,7 @@ func main() {
 	var kataInitImage string
 	var kataKubeArmorImage string
 	var kataHookFilePath string
+	var enableKataInjection bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -71,6 +72,7 @@ func main() {
 	flag.StringVar(&kataInitImage, "kata-init-image", "docker.io/kubearmor/kubearmor-init:stable", "KubeArmor init container image for Kata sidecar injection.")
 	flag.StringVar(&kataKubeArmorImage, "kata-kubearmor-image", "docker.io/kubearmor/kubearmor:stable", "KubeArmor sidecar container image for Kata sidecar injection.")
 	flag.StringVar(&kataHookFilePath, "kata-hook-file-path", "/opt/kubearmor_hook_output.json", "OCI hook container info output file path for Kata sidecar injection.")
+	flag.BoolVar(&enableKataInjection, "enable-kata-injection", false, "Enable Kata/CoCo sidecar injection in mutating webhook.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -181,6 +183,7 @@ func main() {
 			KataInitImage:      kataInitImage,
 			KataKubeArmorImage: kataKubeArmorImage,
 			KataHookFilePath:   kataHookFilePath,
+			KataEnabled:        enableKataInjection,
 		},
 	})
 

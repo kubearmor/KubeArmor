@@ -24,10 +24,19 @@ rules:
   - rbac.authorization.k8s.io
   resources:
   - clusterroles
+  verbs:
+  - create
+  - get
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
   - clusterrolebindings
   verbs:
   - create
   - get
+  - update
+  - delete
 - apiGroups:
   - operator.kubearmor.com
   resources:

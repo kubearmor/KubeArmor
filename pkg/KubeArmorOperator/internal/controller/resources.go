@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 )
 
 func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, apparmorfs, seccompPresent string, initDeploy bool, ociHooks string) *appsv1.DaemonSet {
@@ -632,6 +634,10 @@ func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
 		}
 	}
 
+	if common.IsHostDaemonSetDisabled() {
+		return true
+	}
+
 	kaPodsList, err := clusterWatcher.Client.CoreV1().Pods(common.Namespace).List(context.Background(), metav1.ListOptions{
 		LabelSelector: "kubearmor-app=kubearmor",
 	})
@@ -639,14 +645,147 @@ func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
 
 }
 
+func syncControllerArgs(args *[]string) {
+	if args == nil {
+		return
+	}
+	UpdateArgsIfDefinedAndUpdated(args, common.KubeArmorControllerArgs)
+	if annotateExisting {
+		UpdateArgsIfDefinedAndUpdated(args, []string{"annotateExisting=true"})
+	}
+	common.ControllerPortLock.Lock()
+	portArg := "webhook-port=" + strconv.Itoa(common.KubeArmorControllerPort)
+	common.ControllerPortLock.Unlock()
+	UpdateArgsIfDefinedAndUpdated(args, []string{portArg})
+	UpdateArgsIfDefinedAndUpdated(args, common.GetKataControllerArgs())
+}
+
+func buildKataSidecarClusterRoleBinding() *rbacv1.ClusterRoleBinding {
+	common.KataConfigLock.RLock()
+	enabled := common.KataEnabled
+	sas := slices.Clone(common.KataServiceAccounts)
+	common.KataConfigLock.RUnlock()
+
+	if !enabled || len(sas) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(sas))
+	subjects := make([]rbacv1.Subject, 0, len(sas))
+	for _, sa := range sas {
+		if sa.Name == "" {
+			continue
+		}
+		ns := sa.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		key := ns + "/" + sa.Name
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		subjects = append(subjects, rbacv1.Subject{
+			Kind:      "ServiceAccount",
+			Name:      sa.Name,
+			Namespace: ns,
+		})
+	}
+	if len(subjects) == 0 {
+		return nil
+	}
+
+	return &rbacv1.ClusterRoleBinding{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ClusterRoleBinding",
+			APIVersion: "rbac.authorization.k8s.io/v1",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: common.KataSidecarClusterRoleBindingName,
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     deployments.KubeArmorClusterRoleName,
+		},
+		Subjects: subjects,
+	}
+}
+
+func reconcileKataSidecarClusterRoleBindingWithClient(ctx context.Context, client kubernetes.Interface) (string, error) {
+	desired := buildKataSidecarClusterRoleBinding()
+	existing, err := client.RbacV1().ClusterRoleBindings().Get(ctx, common.KataSidecarClusterRoleBindingName, metav1.GetOptions{})
+
+	if desired == nil {
+		if err != nil {
+			if utils.IsNotfound(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		err = client.RbacV1().ClusterRoleBindings().Delete(ctx, common.KataSidecarClusterRoleBindingName, metav1.DeleteOptions{})
+		if err != nil && !utils.IsNotfound(err) {
+			return "", err
+		}
+		return "deleted", nil
+	}
+
+	if utils.IsNotfound(err) {
+		_, err = client.RbacV1().ClusterRoleBindings().Create(ctx, desired, metav1.CreateOptions{})
+		if err != nil {
+			return "", err
+		}
+		return "created", nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	if !reflect.DeepEqual(existing.RoleRef, desired.RoleRef) {
+		if err := client.RbacV1().ClusterRoleBindings().Delete(ctx, desired.Name, metav1.DeleteOptions{}); err != nil && !utils.IsNotfound(err) {
+			return "", err
+		}
+		_, err = client.RbacV1().ClusterRoleBindings().Create(ctx, desired, metav1.CreateOptions{})
+		if err != nil {
+			return "", err
+		}
+		return "recreated", nil
+	}
+
+	if !reflect.DeepEqual(existing.Subjects, desired.Subjects) {
+		existing.Subjects = desired.Subjects
+		_, err = client.RbacV1().ClusterRoleBindings().Update(ctx, existing, metav1.UpdateOptions{})
+		if err != nil {
+			return "", err
+		}
+		return "updated", nil
+	}
+
+	return "", nil
+}
+
+// ReconcileKataSidecarClusterRoleBinding creates, updates, or deletes kubearmor-kata-sidecar-clusterrolebinding
+// based on KubeArmorConfig.spec.kata.
+func (clusterWatcher *ClusterWatcher) ReconcileKataSidecarClusterRoleBinding() error {
+	action, err := reconcileKataSidecarClusterRoleBindingWithClient(context.Background(), clusterWatcher.Client)
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot reconcile cluster role binding %s, error=%s", common.KataSidecarClusterRoleBindingName, err.Error())
+		return err
+	}
+	if action != "" {
+		clusterWatcher.Log.Infof("ClusterRoleBinding %s %s", common.KataSidecarClusterRoleBindingName, action)
+	}
+	return nil
+}
+
 func (clusterWatcher *ClusterWatcher) deployControllerDeployment(deployment *appsv1.Deployment) error {
 	deployment = addOwnership(deployment).(*appsv1.Deployment)
 
-	// add port to controller deployment
+	// add port and synced args to controller deployment
 	common.ControllerPortLock.Lock()
 	deployment.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort = int32(common.KubeArmorControllerPort)
-	UpdateArgsIfDefinedAndUpdated(&deployment.Spec.Template.Spec.Containers[0].Args, []string{"webhook-port=" + strconv.Itoa(common.KubeArmorControllerPort)})
 	common.ControllerPortLock.Unlock()
+	syncControllerArgs(&deployment.Spec.Template.Spec.Containers[0].Args)
 	if common.IfNodeWithSecurtiyFs {
 		deployment.Spec.Template.Spec.NodeSelector = map[string]string{
 			common.SecurityFsLabel: "yes",
@@ -946,18 +1085,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 
 	relayServer := deployments.GetRelayDeployment(common.Namespace)
 
-	UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, []string{
-		"--kata-init-image=" + common.GetApplicationImage(common.KubeArmorInitName),
-		"--kata-kubearmor-image=" + common.GetApplicationImage(common.KubeArmorName),
-	})
-
-	// update args, imagePullSecrets and tolerations
-	UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, common.KubeArmorControllerArgs)
-
-	// add annotateExisting flag to controller args
-	if annotateExisting {
-		UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, []string{"annotateExisting=true"})
-	}
+	syncControllerArgs(&controller.Spec.Template.Spec.Containers[0].Args)
 
 	UpdateImagePullSecretsIfDefinedAndUpdated(&controller.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorControllerImagePullSecrets)
 	UpdateTolerationsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Tolerations, common.KubeArmorControllerTolerations)
@@ -1203,6 +1331,10 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 			}
 		}
 
+		if err := clusterWatcher.ReconcileKataSidecarClusterRoleBinding(); err != nil {
+			installErr = err
+		}
+
 		//configmap
 		_, err := clusterWatcher.Client.CoreV1().ConfigMaps(common.Namespace).Get(context.Background(), configmap.Name, metav1.GetOptions{})
 		if utils.IsNotfound(err) {
@@ -1326,6 +1458,7 @@ func (clusterWatcher *ClusterWatcher) RotateTlsCerts() {
 	// scale down controller deployment to 0
 	controllerDeployment := deployments.GetKubeArmorControllerDeployment(common.Namespace)
 	controllerDeployment = addOwnership(controllerDeployment).(*appsv1.Deployment)
+	syncControllerArgs(&controllerDeployment.Spec.Template.Spec.Containers[0].Args)
 	zeroReplicas := int32(0)
 	controllerDeployment.Spec.Replicas = &zeroReplicas
 	if _, err := clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Update(context.Background(), controllerDeployment, metav1.UpdateOptions{}); err != nil {

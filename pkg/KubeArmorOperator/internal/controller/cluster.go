@@ -382,6 +382,9 @@ func (clusterWatcher *ClusterWatcher) WatchNodes() {
 }
 
 func (clusterWatcher *ClusterWatcher) UpdateDaemonsets(action, enforcer, runtime, socket, nriSocket, btfPresent, apparmorfs, seccompPresent, ociHooks string) {
+	if action == common.AddAction && common.IsHostDaemonSetDisabled() {
+		return
+	}
 	clusterWatcher.Log.Info("updating daemonset")
 	daemonsetName := strings.Join([]string{
 		"kubearmor",
@@ -454,6 +457,11 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					// mark it as current operating config crd
 					if cfg.Status.Phase == common.RUNNING {
 						common.OperatorConfigCrd = &cfg
+						UpdateKataConfig(&cfg.Spec)
+						UpdateDisableHostDaemonSet(&cfg.Spec)
+						if common.IsHostDaemonSetDisabled() {
+							go clusterWatcher.ReconcileHostDaemonSets()
+						}
 						if firstRun {
 							go clusterWatcher.WatchRequiredResources()
 							firstRun = false
@@ -473,6 +481,11 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 						UpdatedSeccomp(&cfg.Spec)
 						UpdateRecommendedPolicyConfig(&cfg.Spec)
 						utils.UpdateControllerPort(&cfg.Spec)
+						UpdateKataConfig(&cfg.Spec)
+						UpdateDisableHostDaemonSet(&cfg.Spec)
+						if common.IsHostDaemonSetDisabled() {
+							go clusterWatcher.ReconcileHostDaemonSets()
+						}
 						// update status to (Installation) Created
 						go clusterWatcher.UpdateCrdStatus(cfg.Name, common.CREATED, common.CREATED_MSG)
 						go clusterWatcher.WatchRequiredResources()
@@ -498,17 +511,33 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 						seccompEnabledUpdated := UpdatedSeccomp(&cfg.Spec)
 						tlsUpdated := UpdateTlsData(&cfg.Spec)
 						UpdateRecommendedPolicyConfig(&cfg.Spec)
+						kataUpdated := UpdateKataConfig(&cfg.Spec)
+						disableHostDaemonSetUpdated := UpdateDisableHostDaemonSet(&cfg.Spec)
 
 						// return if only status has been updated
-						if !tlsUpdated && !relayEnvUpdated && !configChanged && cfg.Status != oldObj.(*opv1.KubeArmorConfig).Status && len(imageUpdated) < 1 && !controllerPortUpdated {
+						if !tlsUpdated && !relayEnvUpdated && !configChanged && !kataUpdated && !disableHostDaemonSetUpdated && cfg.Status != oldObj.(*opv1.KubeArmorConfig).Status && len(imageUpdated) < 1 && !controllerPortUpdated {
 							return
 						}
 						if tlsUpdated {
 							// update tls configuration
 							clusterWatcher.Log.Infof("config tls data updated: %v", cfg.Spec.Tls.Enable)
 						}
+						common.KataConfigLock.RLock()
+						kataEnabled := common.KataEnabled
+						common.KataConfigLock.RUnlock()
+						if kataUpdated || (kataEnabled && (slices.Contains(imageUpdated, "kubearmor") || slices.Contains(imageUpdated, "init"))) {
+							if !slices.Contains(imageUpdated, "controller") {
+								imageUpdated = append(imageUpdated, "controller")
+							}
+						}
 						if len(imageUpdated) > 0 {
 							clusterWatcher.UpdateKubeArmorImages(imageUpdated)
+						}
+						if kataUpdated {
+							clusterWatcher.ReconcileKataSidecarClusterRoleBinding()
+						}
+						if disableHostDaemonSetUpdated {
+							clusterWatcher.ReconcileHostDaemonSets()
 						}
 						if configChanged {
 							// update status to Updating
@@ -700,11 +729,11 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					if container.Name == "manager" {
 						(*containers)[i].Image = common.GetApplicationImage(common.KubeArmorControllerName)
 						(*containers)[i].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorControllerImagePullPolicy)
-						(*containers)[i].Args = common.KubeArmorControllerArgs
+						(*containers)[i].Args = slices.Clone(common.KubeArmorControllerArgs)
 						(*containers)[i].Ports[0].ContainerPort = int32(common.KubeArmorControllerPort)
+						syncControllerArgs(&(*containers)[i].Args)
 					}
 				}
-				UpdateArgsIfDefinedAndUpdated(&controller.Spec.Template.Spec.Containers[0].Args, []string{"webhook-port=" + strconv.Itoa(common.KubeArmorControllerPort)})
 
 				// update with globalNodeSelector
 				AddOrUpdateNodeSelector(controller.Spec.Template.Spec.NodeSelector, common.GlobalNodeSelectors)
@@ -1674,4 +1703,85 @@ func UpdateTlsData(config *opv1.KubeArmorConfigSpec) bool {
 	}
 
 	return updated
+}
+
+// UpdateKataConfig updates the in-memory Kata sidecar settings from KubeArmorConfig.
+func UpdateKataConfig(config *opv1.KubeArmorConfigSpec) bool {
+	common.KataConfigLock.Lock()
+	defer common.KataConfigLock.Unlock()
+
+	hookFilePath := config.Kata.HookFilePath
+	if hookFilePath == "" {
+		hookFilePath = common.DefaultKataHookFilePath
+	}
+
+	changed := common.KataEnabled != config.Kata.Enabled ||
+		common.KataInitImage != config.Kata.InitImage ||
+		common.KataKubeArmorImage != config.Kata.KubeArmorImage ||
+		common.KataHookFilePath != hookFilePath ||
+		!reflect.DeepEqual(common.KataServiceAccounts, config.Kata.ServiceAccounts)
+
+	if changed {
+		common.KataEnabled = config.Kata.Enabled
+		common.KataInitImage = config.Kata.InitImage
+		common.KataKubeArmorImage = config.Kata.KubeArmorImage
+		common.KataHookFilePath = hookFilePath
+		common.KataServiceAccounts = slices.Clone(config.Kata.ServiceAccounts)
+	}
+	return changed
+}
+
+// UpdateDisableHostDaemonSet updates the host DaemonSet suppression setting from KubeArmorConfig.
+func UpdateDisableHostDaemonSet(config *opv1.KubeArmorConfigSpec) bool {
+	common.KataConfigLock.Lock()
+	defer common.KataConfigLock.Unlock()
+
+	if common.DisableHostDaemonSet != config.DisableHostDaemonSet {
+		common.DisableHostDaemonSet = config.DisableHostDaemonSet
+		return true
+	}
+	return false
+}
+
+func deleteHostDaemonSetsWithClient(ctx context.Context, client kubernetes.Interface) ([]string, error) {
+	dsList, err := client.AppsV1().DaemonSets(common.Namespace).List(ctx, v1.ListOptions{
+		LabelSelector: "kubearmor-app=kubearmor",
+	})
+	if err != nil {
+		return nil, err
+	}
+	deleted := make([]string, 0, len(dsList.Items))
+	for _, ds := range dsList.Items {
+		if err := client.AppsV1().DaemonSets(common.Namespace).Delete(ctx, ds.Name, v1.DeleteOptions{}); err != nil && !metav1errors.IsNotFound(err) {
+			return deleted, err
+		}
+		deleted = append(deleted, ds.Name)
+	}
+	return deleted, nil
+}
+
+// ReconcileHostDaemonSets removes existing host DaemonSets when DisableHostDaemonSet is true,
+// or ensures DaemonSets exist for discovered nodes when re-enabled.
+func (clusterWatcher *ClusterWatcher) ReconcileHostDaemonSets() {
+	if common.IsHostDaemonSetDisabled() {
+		deleted, err := deleteHostDaemonSetsWithClient(context.Background(), clusterWatcher.Client)
+		for _, name := range deleted {
+			clusterWatcher.Log.Infof("Deleted host daemonset %s (disableHostDaemonSet=true)", name)
+		}
+		if err != nil {
+			clusterWatcher.Log.Warnf("Cannot delete KubeArmor daemonset(s), error=%s", err.Error())
+			return
+		}
+		clusterWatcher.DaemonsetsLock.Lock()
+		clusterWatcher.Daemonsets = make(map[string]int)
+		clusterWatcher.DaemonsetsLock.Unlock()
+		return
+	}
+
+	clusterWatcher.NodesLock.Lock()
+	nodes := slices.Clone(clusterWatcher.Nodes)
+	clusterWatcher.NodesLock.Unlock()
+	for _, node := range nodes {
+		clusterWatcher.UpdateDaemonsets(common.AddAction, node.Enforcer, node.Runtime, node.RuntimeSocket, node.NRIRuntimeSocket, node.BTF, node.ApparmorFs, node.Seccomp, node.OCIHooks)
+	}
 }

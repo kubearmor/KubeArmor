@@ -94,6 +94,7 @@ spec:
       containers:
       - args:
         - --annotateExisting=false
+        - {{ printf "--enable-kata-injection=%t" .Values.kata.enabled | quote }}
         {{- if .Values.kata.enabled }}
         - {{ printf "--kata-init-image=%s" (.Values.kata.initImage | default (printf "%s:%s" .Values.kubearmorInit.image.repository .Values.kubearmorInit.image.tag)) | quote }}
         - {{ printf "--kata-kubearmor-image=%s" (.Values.kata.kubearmorImage | default (printf "%s:%s" .Values.kubearmor.image.repository .Values.kubearmor.image.tag)) | quote }}

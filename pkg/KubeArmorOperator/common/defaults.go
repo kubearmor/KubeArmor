@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -209,6 +210,19 @@ var (
 
 	ControllerPortLock      sync.Mutex
 	KubeArmorControllerPort = 9443
+
+	// Kata sidecar injection configuration
+	KataSidecarClusterRoleBindingName string = "kubearmor-kata-sidecar-clusterrolebinding"
+	DefaultKataHookFilePath           string = "/opt/kubearmor_hook_output.json"
+	KataConfigLock                    sync.RWMutex
+	KataEnabled                       bool   = false
+	KataInitImage                     string = ""
+	KataKubeArmorImage                string = ""
+	KataHookFilePath                  string = DefaultKataHookFilePath
+	KataServiceAccounts                      = []opv1.KataServiceAccount{}
+
+	// Host DaemonSet toggle (for pure Kata/CoCo clusters)
+	DisableHostDaemonSet bool = false
 )
 var Pointer2True bool = true
 
@@ -630,6 +644,39 @@ func AddOrReplaceArg(add, replace string, args *[]string) {
 
 func GetTlsState() bool {
 	return EnableTls
+}
+
+// GetKataControllerArgs returns the Kata-related CLI flags for kubearmor-controller.
+func GetKataControllerArgs() []string {
+	KataConfigLock.RLock()
+	defer KataConfigLock.RUnlock()
+
+	initImage := KataInitImage
+	if initImage == "" {
+		initImage = GetApplicationImage(KubeArmorInitName)
+	}
+	kubearmorImage := KataKubeArmorImage
+	if kubearmorImage == "" {
+		kubearmorImage = GetApplicationImage(KubeArmorName)
+	}
+	hookFilePath := KataHookFilePath
+	if hookFilePath == "" {
+		hookFilePath = DefaultKataHookFilePath
+	}
+
+	return []string{
+		"--enable-kata-injection=" + strconv.FormatBool(KataEnabled),
+		"--kata-init-image=" + initImage,
+		"--kata-kubearmor-image=" + kubearmorImage,
+		"--kata-hook-file-path=" + hookFilePath,
+	}
+}
+
+// IsHostDaemonSetDisabled reports whether host DaemonSet creation is disabled.
+func IsHostDaemonSetDisabled() bool {
+	KataConfigLock.RLock()
+	defer KataConfigLock.RUnlock()
+	return DisableHostDaemonSet
 }
 
 func AddOrRemoveVolumeMount(src *[]corev1.VolumeMount, dest *[]corev1.VolumeMount, action string) {

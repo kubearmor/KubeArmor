@@ -35,6 +35,7 @@ func newTestPodAnnotator(objects ...runtime.Object) *PodAnnotator {
 		KataInitImage:      "docker.io/kubearmor/kubearmor-init:test",
 		KataKubeArmorImage: "docker.io/kubearmor/kubearmor:test",
 		KataHookFilePath:   "/opt/kubearmor_hook_output.json",
+		KataEnabled:        true,
 	}
 }
 
@@ -246,6 +247,26 @@ func TestKataSidecarMutation(t *testing.T) {
 		resp := annotator.Handle(ctx, newPodAdmissionRequest(admissionv1.Create, "kubearmor", pod))
 		if !resp.Allowed || len(resp.Patches) != 0 || len(resp.Patch) != 0 {
 			t.Fatalf("expected zero patches for kubearmor-app pod, got %+v", resp.Patches)
+		}
+	})
+
+	t.Run("disabled kata injection skips labeled kata pod", func(t *testing.T) {
+		disabledAnnotator := newTestPodAnnotator(labeledNs, unlabeledNs)
+		disabledAnnotator.KataEnabled = false
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-opt-in-disabled",
+				Namespace: "default",
+				Labels:    map[string]string{kataInjectLabel: "true"},
+			},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: strPtr("kata-qemu"),
+				Containers:       []corev1.Container{{Name: "nginx", Image: "nginx:latest"}},
+			},
+		}
+		resp := disabledAnnotator.Handle(ctx, newPodAdmissionRequest(admissionv1.Create, "default", pod))
+		if !resp.Allowed || len(resp.Patches) != 0 || len(resp.Patch) != 0 {
+			t.Fatalf("expected zero patches when KataEnabled is false, got %+v", resp.Patches)
 		}
 	})
 }
