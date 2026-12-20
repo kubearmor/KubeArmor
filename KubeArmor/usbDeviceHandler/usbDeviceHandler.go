@@ -37,6 +37,14 @@ type EnforcementRule struct {
 	Specificity int32 // to handle conflicts between class/subclass/protocol
 }
 
+// usbDevice Structure
+type usbDevice struct { // attributes of a device or an interface that rules are matched against
+	Class    int32
+	SubClass int32
+	Protocol int32
+	Level    int32
+}
+
 // USBDeviceHandler Structure
 type USBDeviceHandler struct {
 	// logs
@@ -47,7 +55,7 @@ type USBDeviceHandler struct {
 	RulesLock *sync.RWMutex
 
 	// blocked device list
-	BlockedDevices     map[EnforcementRule]string // rule -> sysPath (e.g., "2-4.1:1.0")
+	BlockedDevices     map[string]usbDevice // sysPath (e.g., "/sys/bus/usb/devices/2-4.1:1.0") -> device
 	BlockedDevicesLock *sync.RWMutex
 }
 
@@ -60,7 +68,7 @@ func NewUSBDeviceHandler(logger *fd.Feeder) *USBDeviceHandler {
 	de.Rules = []EnforcementRule{}
 	de.RulesLock = &sync.RWMutex{}
 
-	de.BlockedDevices = make(map[EnforcementRule]string)
+	de.BlockedDevices = make(map[string]usbDevice)
 	de.BlockedDevicesLock = &sync.RWMutex{}
 
 	// handle already connected devices
@@ -323,10 +331,47 @@ func parseUSBCodes(info string) (class, subclass, protocol int32, err error) {
 	return c, s, p, nil
 }
 
+// matches Function
+func (r EnforcementRule) matches(d usbDevice) bool { // -1 is wildcard
+	return (r.Class == -1 || r.Class == d.Class) &&
+		(r.SubClass == -1 || r.SubClass == d.SubClass) &&
+		(r.Protocol == -1 || r.Protocol == d.Protocol) &&
+		(r.Level == -1 || r.Level == d.Level)
+}
+
+// getDeviceAction returns the action the current rules and the default posture give for a device.
+// It returns an empty string if the default posture applies but is neither block nor audit.
+// The caller must hold RulesLock.
+func (de *USBDeviceHandler) getDeviceAction(d usbDevice) string {
+	hasAnyAllow := false
+
+	// rules are sorted by specificity, the first match wins
+	for _, r := range de.Rules {
+		if r.matches(d) {
+			return r.Action
+		}
+		if r.Action == "Allow" {
+			hasAnyAllow = true
+		}
+	}
+
+	// there is an explicit allow rule -> default posture
+	if hasAnyAllow {
+		switch strings.ToLower(cfg.GlobalCfg.HostDefaultDevicePosture) {
+		case "block":
+			return "Block"
+		case "audit":
+			return "Audit"
+		}
+		return ""
+	}
+
+	// host log
+	return "Audit"
+}
+
 // handleDeviceAdd Function
 func (de *USBDeviceHandler) handleDeviceAdd(sysPath, info string) {
-	DeviceDefaultAction := cfg.GlobalCfg.HostDefaultDevicePosture // audit or block
-
 	level := int32(getUSBLevel(filepath.Base(sysPath)))
 	class, subclass, protocol, err := parseUSBCodes(info)
 	if err != nil {
@@ -339,100 +384,29 @@ func (de *USBDeviceHandler) handleDeviceAdd(sysPath, info string) {
 		return
 	}
 
+	device := usbDevice{Class: class, SubClass: subclass, Protocol: protocol, Level: level}
+
 	de.RulesLock.RLock()
 	defer de.RulesLock.RUnlock()
 
-	// Wildcard-aware match
-	matches := func(r EnforcementRule) bool {
-		if r.Class != -1 && r.Class != class {
-			return false
-		}
-		if r.SubClass != -1 && r.SubClass != subclass {
-			return false
-		}
-		if r.Protocol != -1 && r.Protocol != protocol {
-			return false
-		}
-		if r.Level != -1 && r.Level != level {
-			return false
-		}
-		return true
-	}
-
-	hasAnyAllow := false
-
-	for i := range de.Rules {
-		r := de.Rules[i]
-		if r.Action == "Allow" {
-			hasAnyAllow = true
-		}
-
-		if !matches(r) {
-			continue
-		}
-
-		switch r.Action {
-		case "Block":
-			de.setDeviceAuthorization(r, sysPath, false)
-			de.generateLog(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Block",
-				},
-				sysPath,
-			)
-			return
-		case "Audit":
-			de.generateLog(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Audit",
-				},
-				sysPath,
-			)
-			return
-		case "Allow":
-			de.generateLog(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Allow",
-				},
-				sysPath,
-			)
-			return
-		}
-	}
-
-	// there is an explicit allow rule -> default posture
-	if hasAnyAllow {
-		if strings.ToLower(DeviceDefaultAction) == "block" {
-			de.setDeviceAuthorization(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "",
-				}, sysPath, false)
-			de.generateLog(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Block",
-				},
-				sysPath,
-			)
-			return
-		} else if strings.ToLower(DeviceDefaultAction) == "audit" {
-			de.generateLog(
-				EnforcementRule{
-					Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Audit",
-				},
-				sysPath,
-			)
-		}
+	action := de.getDeviceAction(device)
+	if action == "" {
 		return
 	}
 
-	// host log
+	if action == "Block" && de.setDeviceAuthorization(sysPath, false) {
+		// remember the device, to authorize it once it is no longer blocked
+		de.BlockedDevicesLock.Lock()
+		de.BlockedDevices[sysPath] = device
+		de.BlockedDevicesLock.Unlock()
+	}
+
 	de.generateLog(
 		EnforcementRule{
-			Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Audit",
+			Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: action,
 		},
 		sysPath,
 	)
-
 }
 
 // handleDeviceRemove Function
@@ -449,6 +423,11 @@ func (de *USBDeviceHandler) handleDeviceRemove(sysPath, info string) {
 		return
 	}
 
+	// the path can be reused by another device
+	de.BlockedDevicesLock.Lock()
+	delete(de.BlockedDevices, sysPath)
+	de.BlockedDevicesLock.Unlock()
+
 	de.generateLog(
 		EnforcementRule{
 			Class: class, SubClass: subclass, Protocol: protocol, Level: level, Action: "Remove",
@@ -457,12 +436,12 @@ func (de *USBDeviceHandler) handleDeviceRemove(sysPath, info string) {
 	)
 }
 
-// setDeviceAuthorization Function
-func (de *USBDeviceHandler) setDeviceAuthorization(rule EnforcementRule, sysPath string, config bool) {
+// setDeviceAuthorization authorizes or deauthorizes a device and returns true if the kernel accepted the change
+func (de *USBDeviceHandler) setDeviceAuthorization(sysPath string, config bool) bool {
 
 	// Check if sysPath exists (may not exist for an interface if parent device is already deauthorized)
 	if _, err := os.Stat(sysPath); os.IsNotExist(err) {
-		return
+		return false
 	}
 
 	authPath := filepath.Join(sysPath, "authorized")
@@ -474,23 +453,23 @@ func (de *USBDeviceHandler) setDeviceAuthorization(rule EnforcementRule, sysPath
 	// #nosec G306
 	if err := os.WriteFile(authPath, []byte(perm), 0644); err != nil {
 		de.Logger.Errf("Failed to write to %s: %v", authPath, err)
-	} else {
-		if config {
-			driverProbePath := "/sys/bus/usb/drivers_probe"
-			sysPathBase := filepath.Base(sysPath)
-			// manual driver probing
-			if err := os.WriteFile(driverProbePath, []byte(sysPathBase), 0200); err != nil {
-				de.Logger.Errf("Failed to write to %s: %v", driverProbePath, err)
-			} else {
-				de.Logger.Debugf("Authorized: %s", filepath.Base(sysPath))
-			}
-		} else {
-			de.Logger.Debugf("Blocked: %s", filepath.Base(sysPath))
-
-			// add this device to BlockedDevices map
-			de.BlockedDevices[rule] = sysPath
-		}
+		return false
 	}
+
+	if !config {
+		de.Logger.Debugf("Blocked: %s", filepath.Base(sysPath))
+		return true
+	}
+
+	driverProbePath := "/sys/bus/usb/drivers_probe"
+	sysPathBase := filepath.Base(sysPath)
+	// manual driver probing
+	if err := os.WriteFile(driverProbePath, []byte(sysPathBase), 0200); err != nil {
+		de.Logger.Errf("Failed to write to %s: %v", driverProbePath, err)
+	} else {
+		de.Logger.Debugf("Authorized: %s", sysPathBase)
+	}
+	return true
 }
 
 // toUint8Safe Function
@@ -536,7 +515,6 @@ func (de *USBDeviceHandler) UpdateHostSecurityPolicies(secPolicies []tp.HostSecu
 		return
 	}
 
-	hasAllow := false
 	newRules := []EnforcementRule{}
 	for _, policy := range secPolicies {
 		if policy.Spec.Device.MatchDevice != nil {
@@ -605,7 +583,6 @@ func (de *USBDeviceHandler) UpdateHostSecurityPolicies(secPolicies []tp.HostSecu
 
 				if strings.EqualFold(dvc.Action, "Allow") {
 					r.Action = "Allow"
-					hasAllow = true
 				} else if strings.EqualFold(dvc.Action, "Audit") {
 					r.Action = "Audit"
 				} else {
@@ -647,32 +624,13 @@ func (de *USBDeviceHandler) UpdateHostSecurityPolicies(secPolicies []tp.HostSecu
 	defer de.RulesLock.Unlock()
 	de.Rules = newRules
 
-	// if there is no allow policy, unblock devices blocked by default block posture if present
+	// unblock only the devices that the new rules and the default posture no longer block
 	de.BlockedDevicesLock.Lock()
 	defer de.BlockedDevicesLock.Unlock()
-	if !hasAllow {
-		for r, sp := range de.BlockedDevices {
-			if r.Action == "" {
-				de.setDeviceAuthorization(r, sp, true)
-				delete(de.BlockedDevices, r)
-			}
-		}
-	}
-
-	// if block policy is deleted, unblock device
-	for rule, sp := range de.BlockedDevices {
-		found := false
-		for _, r := range de.Rules {
-			if r == rule {
-				found = true
-				break
-			}
-		}
-
-		if !found {
-			// unblock
-			de.setDeviceAuthorization(rule, sp, true)
-			delete(de.BlockedDevices, rule)
+	for sysPath, device := range de.BlockedDevices {
+		if de.getDeviceAction(device) != "Block" {
+			de.setDeviceAuthorization(sysPath, true)
+			delete(de.BlockedDevices, sysPath)
 		}
 	}
 }
@@ -685,10 +643,12 @@ func (de *USBDeviceHandler) DestroyUSBDeviceHandler() error {
 	}
 
 	// authorize all blocked USB devices
-	for r, sp := range de.BlockedDevices {
-		de.setDeviceAuthorization(r, sp, true)
-		delete(de.BlockedDevices, r)
+	de.BlockedDevicesLock.Lock()
+	for sysPath := range de.BlockedDevices {
+		de.setDeviceAuthorization(sysPath, true)
+		delete(de.BlockedDevices, sysPath)
 	}
+	de.BlockedDevicesLock.Unlock()
 
 	// Reset Handler to nil if no errors during clean up
 	de = nil
