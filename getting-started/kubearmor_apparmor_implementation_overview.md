@@ -45,5 +45,5 @@ KubeArmor names generated container AppArmor profiles as `kubearmor-<namespace>-
     -p='[{"op":"remove","path":"/spec/template/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1<container>"}]'
   ```
 
-  New pods created afterward will receive the hashed profile name (either from `kubearmor-controller` at admission, or from KubeArmor re-annotating the workload if `-annotateResources=true` is enabled).
+  For multi-container pods, include one `remove` operation per container annotation. New pods created afterward will receive the hashed profile name (either from `kubearmor-controller` at admission, or from KubeArmor re-annotating the workload if `-annotateResources=true` is enabled).
 
