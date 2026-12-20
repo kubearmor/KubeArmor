@@ -27,11 +27,6 @@ type AppArmorEnforcer struct {
 	// logs
 	Logger *fd.Feeder
 
-	// default profile
-	ApparmorDefault string
-	// default privileged profile
-	ApparmorDefaultPrivileged string
-
 	// host profile
 	HostProfile string
 
@@ -39,10 +34,9 @@ type AppArmorEnforcer struct {
 	AppArmorProfiles     map[string][]string
 	AppArmorProfilesLock *sync.RWMutex
 
-	// to keep track of privileged profiles for clean deletion
-	AppArmorPrivilegedProfiles     map[string]struct{}
-	AppArmorProfileOptions         map[string]tp.AppArmorProfileOptions
-	AppArmorPrivilegedProfilesLock *sync.RWMutex
+	// per-profile baseline options for policy updates and clean deletion
+	AppArmorProfileOptions     map[string]tp.AppArmorProfileOptions
+	AppArmorProfileOptionsLock *sync.RWMutex
 
 	// Regex used to get profile Names
 	rgx *regexp.Regexp
@@ -55,44 +49,6 @@ func NewAppArmorEnforcer(node tp.Node, logger *fd.Feeder) *AppArmorEnforcer {
 	// logs
 	ae.Logger = logger
 
-	// default profile
-	ae.ApparmorDefault = `## == Managed by KubeArmor == ##
-#include <tunables/global>
-
-profile apparmor-default flags=(attach_disconnected,mediate_deleted) {
-## == PRE START == ##
-` + AppArmorDefaultPreStart +
-		`
-## == PRE END == ##
-
-## == POLICY START == ##
-## == POLICY END == ##
-
-## == POST START == ##
-` + AppArmorDefaultPostStart +
-		`
-## == POST END == ##
-}
-`
-
-	ae.ApparmorDefaultPrivileged = `## == Managed by KubeArmor == ##
-#include <tunables/global>
-
-profile apparmor-default flags=(attach_disconnected,mediate_deleted) {
-## == PRE START == ##
-` + AppArmorPrivilegedPreStart +
-		`
-## == PRE END == ##
-
-## == POLICY START == ##
-## == POLICY END == ##
-
-## == POST START == ##
-` + AppArmorPrivilegedPostStart +
-		`
-## == POST END == ##
-}
-`
 	// host profile
 	ae.HostProfile = ""
 
@@ -104,9 +60,8 @@ profile apparmor-default flags=(attach_disconnected,mediate_deleted) {
 	ae.AppArmorProfiles = map[string][]string{}
 	ae.AppArmorProfilesLock = &sync.RWMutex{}
 
-	ae.AppArmorPrivilegedProfiles = map[string]struct{}{}
 	ae.AppArmorProfileOptions = map[string]tp.AppArmorProfileOptions{}
-	ae.AppArmorPrivilegedProfilesLock = new(sync.RWMutex)
+	ae.AppArmorProfileOptionsLock = new(sync.RWMutex)
 
 	files, err := os.ReadDir("/etc/apparmor.d")
 	if err != nil {
@@ -186,7 +141,7 @@ func (ae *AppArmorEnforcer) DestroyAppArmorEnforcer() error {
 
 	for profile := range ae.AppArmorProfiles {
 		opts := ae.profileOptionsFor(profile)
-		ae.UnregisterAppArmorProfileWithOptions("", profile, opts)
+		ae.UnregisterAppArmorProfile("", profile, opts)
 	}
 
 	if cfg.GlobalCfg.HostPolicy {
@@ -203,33 +158,14 @@ func (ae *AppArmorEnforcer) DestroyAppArmorEnforcer() error {
 // ================================= //
 
 func (ae *AppArmorEnforcer) profileOptionsFor(profileName string) tp.AppArmorProfileOptions {
-	ae.AppArmorPrivilegedProfilesLock.RLock()
-	defer ae.AppArmorPrivilegedProfilesLock.RUnlock()
+	ae.AppArmorProfileOptionsLock.RLock()
+	defer ae.AppArmorProfileOptionsLock.RUnlock()
 
-	if opts, ok := ae.AppArmorProfileOptions[profileName]; ok {
-		return opts
-	}
-	if _, privileged := ae.AppArmorPrivilegedProfiles[profileName]; privileged {
-		return tp.AppArmorProfileOptions{
-			Privileged:  true,
-			AllowMount:  true,
-			AllowPtrace: true,
-		}
-	}
-	return tp.AppArmorProfileOptions{}
+	return ae.AppArmorProfileOptions[profileName]
 }
 
-// RegisterAppArmorProfile Function
-func (ae *AppArmorEnforcer) RegisterAppArmorProfile(podName, profileName string, privileged bool) bool {
-	return ae.RegisterAppArmorProfileWithOptions(podName, profileName, tp.AppArmorProfileOptions{
-		Privileged:  privileged,
-		AllowMount:  privileged,
-		AllowPtrace: privileged,
-	})
-}
-
-// RegisterAppArmorProfileWithOptions registers an AppArmor profile with targeted relaxations.
-func (ae *AppArmorEnforcer) RegisterAppArmorProfileWithOptions(podName, profileName string, opts tp.AppArmorProfileOptions) bool {
+// RegisterAppArmorProfile registers an AppArmor profile with targeted relaxations.
+func (ae *AppArmorEnforcer) RegisterAppArmorProfile(podName, profileName string, opts tp.AppArmorProfileOptions) bool {
 	// skip if AppArmorEnforcer is not active
 	if ae == nil {
 		return true
@@ -295,31 +231,19 @@ func (ae *AppArmorEnforcer) RegisterAppArmorProfileWithOptions(podName, profileN
 
 	ae.AppArmorProfiles[profileName] = []string{podName}
 
-	ae.AppArmorPrivilegedProfilesLock.Lock()
-	if opts.Privileged {
-		ae.AppArmorPrivilegedProfiles[profileName] = struct{}{}
-	}
+	ae.AppArmorProfileOptionsLock.Lock()
 	if opts.Privileged || opts.AllowMount || opts.AllowPtrace {
 		ae.AppArmorProfileOptions[profileName] = opts
 	}
-	ae.AppArmorPrivilegedProfilesLock.Unlock()
+	ae.AppArmorProfileOptionsLock.Unlock()
 
 	ae.Logger.Printf("Registered the AppArmor profile (%s)", profileName)
 
 	return true
 }
 
-// UnregisterAppArmorProfile Function
-func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName string, privileged bool) bool {
-	return ae.UnregisterAppArmorProfileWithOptions(podName, profileName, tp.AppArmorProfileOptions{
-		Privileged:  privileged,
-		AllowMount:  privileged,
-		AllowPtrace: privileged,
-	})
-}
-
-// UnregisterAppArmorProfileWithOptions unregisters or resets an AppArmor profile with targeted relaxations.
-func (ae *AppArmorEnforcer) UnregisterAppArmorProfileWithOptions(podName, profileName string, opts tp.AppArmorProfileOptions) bool {
+// UnregisterAppArmorProfile unregisters or resets an AppArmor profile with targeted relaxations.
+func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName string, opts tp.AppArmorProfileOptions) bool {
 	// skip if AppArmorEnforcer is not active
 	if ae == nil {
 		return true
@@ -392,10 +316,9 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfileWithOptions(podName, profil
 	}
 
 	delete(ae.AppArmorProfiles, profileName)
-	ae.AppArmorPrivilegedProfilesLock.Lock()
-	delete(ae.AppArmorPrivilegedProfiles, profileName)
+	ae.AppArmorProfileOptionsLock.Lock()
 	delete(ae.AppArmorProfileOptions, profileName)
-	ae.AppArmorPrivilegedProfilesLock.Unlock()
+	ae.AppArmorProfileOptionsLock.Unlock()
 
 	ae.Logger.Printf("Unregistered the AppArmor profile (%s)", profileName)
 
@@ -550,7 +473,7 @@ func (ae *AppArmorEnforcer) UpdateAppArmorProfile(endPoint tp.EndPoint, appArmor
 
 	opts := ae.profileOptionsFor(appArmorProfile)
 
-	if policyCount, newProfile, ok := ae.GenerateAppArmorProfileWithOptions(appArmorProfile, securityPolicies, endPoint.DefaultPosture, opts); ok {
+	if policyCount, newProfile, ok := ae.GenerateAppArmorProfile(appArmorProfile, securityPolicies, endPoint.DefaultPosture, opts); ok {
 		// this path is expected to have a single component "apparmor-profile"
 		// and this is to ensure that the filename has no path separators or parent directory references
 		if strings.Contains(appArmorProfile, "/") || strings.Contains(appArmorProfile, "\\") || strings.Contains(appArmorProfile, "..") {
@@ -675,7 +598,7 @@ func (ae *AppArmorEnforcer) UpdateAppArmorHostProfile(secPolicies []tp.HostSecur
 		hostPolicies = append(hostPolicies, hostPolicy)
 	}
 
-	if policyCount, newProfile, ok := ae.GenerateAppArmorProfileWithOptions("kubearmor.host /{usr/,}bin/*sh", hostPolicies, globalDefaultPosture, tp.AppArmorProfileOptions{
+	if policyCount, newProfile, ok := ae.GenerateAppArmorProfile("kubearmor.host /{usr/,}bin/*sh", hostPolicies, globalDefaultPosture, tp.AppArmorProfileOptions{
 		Privileged:  true,
 		AllowMount:  true,
 		AllowPtrace: true,

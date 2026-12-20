@@ -807,7 +807,6 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	}
 
 	pod.PrivilegedContainers = make(map[string]struct{})
-	pod.PrivilegedAppArmorProfiles = make(map[string]struct{})
 	pod.AppArmorProfileOptions = make(map[string]tp.AppArmorProfileOptions)
 	if dm.RuntimeEnforcer != nil && dm.RuntimeEnforcer.EnforcerType == "AppArmor" {
 		appArmorAnnotations := map[string]string{}
@@ -894,10 +893,6 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
-			}
-			if opts.Privileged {
-				// container name is unique for all containers in a pod
-				pod.PrivilegedAppArmorProfiles[profileName] = struct{}{}
 			}
 			if opts.Privileged || opts.AllowMount || opts.AllowPtrace {
 				pod.AppArmorProfileOptions[profileName] = opts

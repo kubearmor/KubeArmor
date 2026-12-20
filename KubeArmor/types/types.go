@@ -167,12 +167,8 @@ type K8sPod struct {
 	ContainerImages map[string]string
 	PodIP           string
 
-	// using two maps here as it is inefficient to
-	// obtain either from just one
 	// for storing privilegd container names
 	PrivilegedContainers map[string]struct{}
-	// for storing privileged apparmor profile names
-	PrivilegedAppArmorProfiles map[string]struct{}
 	// for storing per-profile AppArmor relaxation options
 	AppArmorProfileOptions map[string]AppArmorProfileOptions
 }

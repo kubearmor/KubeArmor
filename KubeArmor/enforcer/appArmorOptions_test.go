@@ -98,7 +98,7 @@ func TestAppArmorOptionsRendering(t *testing.T) {
 				t.Fatalf("RenderDefaultAppArmorProfile failed: %v", err)
 			}
 
-			_, body := ae.GenerateProfileBodyWithOptions([]tp.SecurityPolicy{policy}, posture, tc.opts)
+			_, body := ae.GenerateProfileBody([]tp.SecurityPolicy{policy}, posture, tc.opts)
 			body.Name = profileName
 			policyOut, err := renderAppArmorTemplate(body)
 			if err != nil {

@@ -132,15 +132,12 @@ func TestAppArmorOptionsForContainer(t *testing.T) {
 
 func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 	origPolicy := cfg.GlobalCfg.Policy
-	origLogPath := cfg.GlobalCfg.LogPath
-	origGRPC := cfg.GlobalCfg.GRPC
+	origDebug := cfg.GlobalCfg.Debug
 	cfg.GlobalCfg.Policy = false
-	cfg.GlobalCfg.LogPath = "none"
-	cfg.GlobalCfg.GRPC = "32767"
+	cfg.GlobalCfg.Debug = false
 	defer func() {
 		cfg.GlobalCfg.Policy = origPolicy
-		cfg.GlobalCfg.LogPath = origLogPath
-		cfg.GlobalCfg.GRPC = origGRPC
+		cfg.GlobalCfg.Debug = origDebug
 	}()
 
 	privTrue := true
@@ -204,8 +201,7 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 
 	node := tp.Node{}
 	nodeLock := new(sync.RWMutex)
-	logger := fd.NewFeeder(&node, &nodeLock)
-	defer func() { _ = logger.DestroyFeeder() }()
+	logger := &fd.Feeder{}
 
 	dm := &KubeArmorDaemon{
 		Node:                        node,
@@ -245,15 +241,14 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 
 	want := map[string]struct {
 		privContainer bool
-		privProfile   bool
 		opts          tp.AppArmorProfileOptions
 	}{
-		"normal-pod":     {false, false, tp.AppArmorProfileOptions{}},
-		"netbind-pod":    {false, false, tp.AppArmorProfileOptions{}},
-		"sysadmin-pod":   {false, false, tp.AppArmorProfileOptions{AllowMount: true}},
-		"sysptrace-pod":  {false, false, tp.AppArmorProfileOptions{AllowPtrace: true}},
-		"capsall-pod":    {false, false, tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true}},
-		"privileged-pod": {true, true, tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true}},
+		"normal-pod":     {false, tp.AppArmorProfileOptions{}},
+		"netbind-pod":    {false, tp.AppArmorProfileOptions{}},
+		"sysadmin-pod":   {false, tp.AppArmorProfileOptions{AllowMount: true}},
+		"sysptrace-pod":  {false, tp.AppArmorProfileOptions{AllowPtrace: true}},
+		"capsall-pod":    {false, tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true}},
+		"privileged-pod": {true, tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true}},
 	}
 
 	if len(dm.K8sPods) != len(order) {
@@ -266,14 +261,10 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 		profileName := "kubearmor-default-" + name + "-app"
 
 		_, gotPrivContainer := kp.PrivilegedContainers["app"]
-		_, gotPrivProfile := kp.PrivilegedAppArmorProfiles[profileName]
 		gotOpts := kp.AppArmorProfileOptions[profileName]
 
 		if gotPrivContainer != exp.privContainer {
 			t.Errorf("%s: PrivilegedContainers[app] = %v, want %v", name, gotPrivContainer, exp.privContainer)
-		}
-		if gotPrivProfile != exp.privProfile {
-			t.Errorf("%s: PrivilegedAppArmorProfiles[%s] = %v, want %v", name, profileName, gotPrivProfile, exp.privProfile)
 		}
 		if gotOpts != exp.opts {
 			t.Errorf("%s: AppArmorProfileOptions[%s] = %+v, want %+v", name, profileName, gotOpts, exp.opts)

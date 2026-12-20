@@ -216,9 +216,9 @@ func (re *RuntimeEnforcer) UpdateAppArmorProfiles(podName string, action string,
 			opts := profileOptions[profile]
 
 			if action == "ADDED" {
-				re.appArmorEnforcer.RegisterAppArmorProfileWithOptions(podName, profile, opts)
+				re.appArmorEnforcer.RegisterAppArmorProfile(podName, profile, opts)
 			} else if action == "DELETED" {
-				re.appArmorEnforcer.UnregisterAppArmorProfileWithOptions(podName, profile, opts)
+				re.appArmorEnforcer.UnregisterAppArmorProfile(podName, profile, opts)
 			}
 		}
 	}

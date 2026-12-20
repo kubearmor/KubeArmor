@@ -306,17 +306,8 @@ func (ae *AppArmorEnforcer) SetCapabilitiesMatchCapabilities(cap tp.Capabilities
 
 // == //
 
-// GenerateProfileBody Function
-func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, privileged bool) (int, Profile) {
-	return ae.GenerateProfileBodyWithOptions(securityPolicies, defaultPosture, tp.AppArmorProfileOptions{
-		Privileged:  privileged,
-		AllowMount:  privileged,
-		AllowPtrace: privileged,
-	})
-}
-
-// GenerateProfileBodyWithOptions builds the AppArmor Profile model with targeted baseline options.
-func (ae *AppArmorEnforcer) GenerateProfileBodyWithOptions(securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, Profile) {
+// GenerateProfileBody builds the AppArmor Profile model with targeted baseline options.
+func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, Profile) {
 	// preparation
 
 	count := 0
@@ -502,22 +493,13 @@ func renderAppArmorTemplate(newProfile Profile) (string, error) {
 
 // RenderDefaultAppArmorProfile renders a baseline container profile from BaseTemplate.
 func (ae *AppArmorEnforcer) RenderDefaultAppArmorProfile(appArmorProfile string, opts tp.AppArmorProfileOptions) (string, error) {
-	_, newProfile := ae.GenerateProfileBodyWithOptions(nil, tp.DefaultPosture{}, opts)
+	_, newProfile := ae.GenerateProfileBody(nil, tp.DefaultPosture{}, opts)
 	newProfile.Name = appArmorProfile
 	return renderAppArmorTemplate(newProfile)
 }
 
-// GenerateAppArmorProfile Function
-func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, privileged bool) (int, string, bool) {
-	return ae.GenerateAppArmorProfileWithOptions(appArmorProfile, securityPolicies, defaultPosture, tp.AppArmorProfileOptions{
-		Privileged:  privileged,
-		AllowMount:  privileged,
-		AllowPtrace: privileged,
-	})
-}
-
-// GenerateAppArmorProfileWithOptions generates an AppArmor profile string using targeted profile options.
-func (ae *AppArmorEnforcer) GenerateAppArmorProfileWithOptions(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, string, bool) {
+// GenerateAppArmorProfile generates an AppArmor profile string using targeted profile options.
+func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, opts tp.AppArmorProfileOptions) (int, string, bool) {
 	// check apparmor profile
 	var oldProfile string
 	if strings.Contains(appArmorProfile, "kubearmor.host") {
@@ -554,7 +536,7 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfileWithOptions(appArmorProfile s
 
 	// generate a profile body
 
-	count, newProfile := ae.GenerateProfileBodyWithOptions(securityPolicies, defaultPosture, opts)
+	count, newProfile := ae.GenerateProfileBody(securityPolicies, defaultPosture, opts)
 
 	newProfile.Name = appArmorProfile
 
