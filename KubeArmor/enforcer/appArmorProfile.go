@@ -474,17 +474,15 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, securityPolicies []tp.SecurityPolicy, defaultPosture tp.DefaultPosture, privileged bool) (int, string, bool) {
 	// check apparmor profile
 	var oldProfile string
-	if strings.Contains(appArmorProfile, "kubearmor.host") {
+	isHost := strings.Contains(appArmorProfile, "kubearmor.host")
+	if isHost {
 		if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + "kubearmor.host")); os.IsNotExist(err) {
 			return 0, err.Error(), false
 		}
 
-		// get the old profile
-		profile, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + "kubearmor.host"))
-		if err != nil {
-			return 0, err.Error(), false
-		}
-		oldProfile = string(profile)
+		// the host profile file is truncated once loaded (see ClearKubeArmorHostFile),
+		// so compare against the last profile we loaded instead
+		oldProfile = ae.HostProfile
 	} else {
 		// this path is expected to have a single component "apparmor-profile"
 		// and this is to ensure that the filename has no path separators or parent directory references
@@ -512,6 +510,46 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 
 	newProfile.Name = appArmorProfile
 
+	if isHost {
+		markHostProfile(&newProfile)
+	}
+
+	np, err := renderAppArmorProfile(newProfile)
+	if err != nil {
+		return 0, err.Error(), false
+	}
+
+	// check the new profile with the old profile
+
+	if np != oldProfile {
+		// check if we need to off load profile
+		// (the host profile does this after the new profile is loaded,
+		// see UpdateAppArmorHostProfile)
+		if !isHost {
+			ae.UnloadAppArmorProfiles(ae.StaleAppArmorProfiles(oldProfile, np))
+		}
+
+		return count, np, true
+	}
+
+	return 0, "", false
+}
+
+// markHostProfile prepares a kubearmor.host profile: its fromSource
+// sub-profiles attach to their binary, so they confine every instance of it on
+// the node, including ones not started from a shell confined by kubearmor.host.
+// They get the same privileged baseline as kubearmor.host so host processes
+// keep working.
+func markHostProfile(p *Profile) {
+	p.Host = true
+	for source, val := range p.FromSource {
+		val.Privileged = true
+		p.FromSource[source] = val
+	}
+}
+
+// renderAppArmorProfile renders a profile with BaseTemplate
+func renderAppArmorProfile(p Profile) (string, error) {
 	// https://helm.sh/docs/howto/charts_tips_and_tricks/
 	// Extend go template with sprig functions
 
@@ -522,53 +560,58 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 	// Create a new template and parse the letter into it.
 	t, err := template.New("apparmor").Funcs(allFuncs).Parse(BaseTemplate)
 	if err != nil {
-		return 0, err.Error(), false
+		return "", err
 	}
 
 	var np bytes.Buffer
-	if err := t.Execute(&np, newProfile); err != nil {
-		return 0, err.Error(), false
+	if err := t.Execute(&np, p); err != nil {
+		return "", err
 	}
 
-	// check the new profile with the old profile
+	return np.String(), nil
+}
 
-	if np.String() != oldProfile {
-		// check if we need to off load profile
-		oldProfilesNames := ae.rgx.FindAllString(oldProfile, -1)
-		newProfilesNames := ae.rgx.FindAllString(np.String(), -1)
-		profileToDelete := []string{}
-		for _, oldProf := range oldProfilesNames {
-			if !slices.Contains(newProfilesNames, oldProf) {
-				profileToDelete = append(profileToDelete, oldProf)
-			}
+// StaleAppArmorProfiles returns the profile headers ("profile <name> ... {")
+// that are in oldProfile but no longer in newProfile
+func (ae *AppArmorEnforcer) StaleAppArmorProfiles(oldProfile, newProfile string) []string {
+	newProfilesNames := ae.rgx.FindAllString(newProfile, -1)
+	profileToDelete := []string{}
+	for _, oldProf := range ae.rgx.FindAllString(oldProfile, -1) {
+		if !slices.Contains(newProfilesNames, oldProf) {
+			profileToDelete = append(profileToDelete, oldProf)
 		}
-		if len(profileToDelete) != 0 {
-			file, err := os.CreateTemp("/tmp", "apparmor-")
-			if err != nil {
-				ae.Logger.Warnf("Unable to create tmp file, err=%s", err.Error())
-			} else {
-				defer kl.RemoveSafe(file.Name())
-				writer := bufio.NewWriter(file)
-				for _, prof := range profileToDelete {
-					_, err = writer.WriteString(prof + "} \n")
-					if err != nil {
-						ae.Logger.Warnf("Unable to write deleted profile %s to tmp file, err=%s", prof+"}", err.Error())
-					}
-				}
-				err = writer.Flush()
-				if err != nil {
-					ae.Logger.Warnf("Cannot flush tmp file writer buffer, err=%s", err.Error())
-				}
-				if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-R", file.Name()}); err != nil {
-					ae.Logger.Warnf("Unable to unload %d unused apparmor profiles, err=%s", len(profileToDelete), err.Error())
-				}
-			}
-		}
+	}
+	return profileToDelete
+}
 
-		return count, np.String(), true
+// UnloadAppArmorProfiles removes the given profiles ("profile <name> ... {"
+// headers) from the kernel
+func (ae *AppArmorEnforcer) UnloadAppArmorProfiles(profileToDelete []string) {
+	if len(profileToDelete) == 0 {
+		return
 	}
 
-	return 0, "", false
+	file, err := os.CreateTemp("/tmp", "apparmor-")
+	if err != nil {
+		ae.Logger.Warnf("Unable to create tmp file, err=%s", err.Error())
+		return
+	}
+	defer kl.RemoveSafe(file.Name())
+
+	writer := bufio.NewWriter(file)
+	for _, prof := range profileToDelete {
+		_, err = writer.WriteString(prof + "} \n")
+		if err != nil {
+			ae.Logger.Warnf("Unable to write deleted profile %s to tmp file, err=%s", prof+"}", err.Error())
+		}
+	}
+	err = writer.Flush()
+	if err != nil {
+		ae.Logger.Warnf("Cannot flush tmp file writer buffer, err=%s", err.Error())
+	}
+	if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-R", file.Name()}); err != nil {
+		ae.Logger.Warnf("Unable to unload %d unused apparmor profiles, err=%s", len(profileToDelete), err.Error())
+	}
 }
 
 func addRuletoMap(rule RuleConfig, entity string, m map[string]RuleConfig) {
