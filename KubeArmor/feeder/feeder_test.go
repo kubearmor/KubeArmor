@@ -463,3 +463,23 @@ func TestAlertThrottlingAppArmor(t *testing.T) {
 		t.Fatalf("expected AlertThreshold to preserve PolicyName='ksp-block-shadow' and Enforcer='AppArmor', got PolicyName=%q Enforcer=%q", throttleAlert.PolicyName, throttleAlert.Enforcer)
 	}
 }
+
+func TestFetchProtocolHOPOPT(t *testing.T) {
+	tests := []struct {
+		resource string
+		want     string
+	}{
+		{"domain=AF_UNIX type=SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC protocol=HOPOPT", "stream"},
+		{"domain=AF_UNIX type=SOCK_DGRAM|SOCK_CLOEXEC protocol=HOPOPT", "dgram"},
+		{"domain=AF_INET type=SOCK_STREAM protocol=HOPOPT", "tcp"},
+		{"domain=AF_INET6 type=SOCK_STREAM|SOCK_CLOEXEC protocol=HOPOPT", "tcp"},
+		{"domain=AF_INET type=SOCK_DGRAM protocol=HOPOPT", "udp"},
+		{"domain=AF_INET6 type=SOCK_DGRAM protocol=HOPOPT", "udp"},
+		{"domain=AF_INET type=SOCK_STREAM protocol=TCP", "tcp"},
+	}
+	for _, tt := range tests {
+		if got := fetchProtocol(tt.resource); got != tt.want {
+			t.Errorf("fetchProtocol(%q) = %q, want %q", tt.resource, got, tt.want)
+		}
+	}
+}
