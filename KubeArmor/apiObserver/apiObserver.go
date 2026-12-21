@@ -34,7 +34,6 @@ import (
 	cfg "github.com/kubearmor/KubeArmor/KubeArmor/config"
 	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
-	probe "github.com/kubearmor/KubeArmor/KubeArmor/utils/bpflsmprobe"
 )
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64,arm64 -cc clang apiObserver ../BPF/api_observer.bpf.c -- -I../BPF -I/usr/include -O2 -g
@@ -49,6 +48,7 @@ type APIObserver struct {
 	Logger *fd.Feeder
 
 	nodeName         string
+	k8sEnabled       bool
 	resolveServiceFn ServiceResolver
 	resolvePodFn     PodResolver
 
@@ -138,7 +138,48 @@ type APIObserver struct {
 // Returns empty strings when no match is found. Injected by the core daemon.
 type PodResolver func(ip string) (string, string)
 
-func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver ServiceResolver, podResolver PodResolver) (*APIObserver, error) {
+// perfBufferSizes is the descending list of per-CPU perf ring buffer sizes
+// tried when creating PacketsPoller and TlsPoller readers. Full-RAM nodes
+// allocate the 64 MiB ring on the first attempt; memory-constrained VMs fall
+// back cleanly instead of failing with ENOMEM and disabling capture.
+var perfBufferSizes = []int{
+	64 * 1024 * 1024,
+	16 * 1024 * 1024,
+	4 * 1024 * 1024,
+	1 * 1024 * 1024,
+}
+
+func newPacketsPollerWithFallback(perfMap *ebpf.Map, onPacket func(*poller.RawPacket)) (*poller.PacketsPoller, int, error) {
+	var lastErr error
+	for _, size := range perfBufferSizes {
+		p, err := poller.NewPacketsPoller(perfMap, onPacket, size)
+		if err == nil {
+			return p, size, nil
+		}
+		lastErr = err
+		if !errors.Is(err, syscall.ENOMEM) && !strings.Contains(err.Error(), "cannot allocate memory") {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, lastErr
+}
+
+func newTlsPollerWithFallback(perfMap *ebpf.Map, onChunk func(*events.TlsChunkEvent)) (*poller.TlsPoller, int, error) {
+	var lastErr error
+	for _, size := range perfBufferSizes {
+		p, err := poller.NewTlsPoller(perfMap, onChunk, size)
+		if err == nil {
+			return p, size, nil
+		}
+		lastErr = err
+		if !errors.Is(err, syscall.ENOMEM) && !strings.Contains(err.Error(), "cannot allocate memory") {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, lastErr
+}
+
+func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver ServiceResolver, podResolver PodResolver, k8sEnabled bool) (*APIObserver, error) {
 	if svcResolver == nil {
 		svcResolver = func(ip string) string { return "" }
 	}
@@ -146,16 +187,11 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 		podResolver = func(ip string) (string, string) { return "", "" }
 	}
 
-	err := probe.CheckBPFLSMSupport()
-	if err != nil {
-		logger.Warnf("BPF LSM not supported %s\n", err.Error())
-		return nil, err
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	ao := &APIObserver{
 		Logger:           logger,
 		nodeName:         node.NodeName,
+		k8sEnabled:       k8sEnabled,
 		resolveServiceFn: svcResolver,
 		resolvePodFn:     podResolver,
 		linksByInode:     make(map[uint64][]io.Closer),
@@ -168,13 +204,14 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	}
 	ao.ctx, ao.cancel = ctx, cancel
 	ao.filterer = filter.NewFilterer()
+	ao.filterer.SetObserveLoopback(cfg.GlobalCfg.ApiObserveLoopback)
 
-	if err = rlimit.RemoveMemlock(); err != nil {
+	if err := rlimit.RemoveMemlock(); err != nil {
 		ao.Logger.Errf("Error removing rlimit: %v", err)
 		return nil, err
 	}
 
-	if err = loadApiObserverObjects(&ao.objs, &ebpf.CollectionOptions{
+	if err := loadApiObserverObjects(&ao.objs, &ebpf.CollectionOptions{
 		Maps: ebpf.MapOptions{PinPath: pinpath},
 	}); err != nil {
 		var ve *ebpf.VerifierError
@@ -196,7 +233,7 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	// Attach FD resolution tracepoints, TCP kprobes, and connect/accept/close
 	// tracepoints. These are REQUIRED for SSL capture — without them,
 	// ks_ssl_info.fd stays at -1 and all SSL chunks are dropped.
-	if err = ao.attachKsFdTracepoints(); err != nil {
+	if err := ao.attachKsFdTracepoints(); err != nil {
 		ao.Logger.Warnf("FD tracepoints partially failed (SSL capture degraded): %v", err)
 	} else {
 		ao.Logger.Print("FD tracepoints + TCP kprobes attached (SSL address resolution enabled)")
@@ -204,8 +241,9 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 
 	// Initialize the dissector (protocol parser → pb.APIEvent emitter).
 	dissectCfg := dissector.Config{
-		MaxBodySize: 16384,
-		NodeName:    ao.nodeName,
+		MaxBodySize:     16384,
+		NodeName:        ao.nodeName,
+		ObserveLoopback: cfg.GlobalCfg.ApiObserveLoopback,
 	}
 	ao.dissect = dissector.New(func(evt *pb.APIEvent, seqID uint64) {
 		atomic.AddInt64(&ao.dbgDissectorCalls, 1)
@@ -214,7 +252,7 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 
 	// Initialize the PacketsPoller for plain traffic.
 	var firstPktLogged int32
-	pktsPoller, pErr := poller.NewPacketsPoller(
+	pktsPoller, pktsBufSize, pErr := newPacketsPollerWithFallback(
 		ao.objs.KaPktsBuffer,
 		func(pkt *poller.RawPacket) {
 			// Log the first packet received to confirm the BPF→Go pipeline is live.
@@ -224,21 +262,21 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 			}
 			ao.dissect.HandleRawPacket(pkt)
 		},
-		64*1024*1024,
 	)
 	if pErr != nil {
 		ao.Logger.Warnf("PacketsPoller init failed (plain traffic disabled): %v", pErr)
 	} else {
 		ao.pktsPoller = pktsPoller
 		pktsPoller.Start()
-		ao.Logger.Print("PacketsPoller started (cgroup_skb plain traffic path)")
-		// Log poller stats every 30s to trace the pipeline.
+		ao.Logger.Printf("PacketsPoller started (cgroup_skb plain traffic path, %d MiB/CPU)", pktsBufSize/(1024*1024))
+		// Log poller stats every 30s and reap any ephemeral PIDs tracked via ExecWatcher.
 		ao.wg.Go(func() {
 			t := time.NewTicker(30 * time.Second)
 			defer t.Stop()
 			for {
 				select {
 				case <-t.C:
+					ao.reapDeadTrackedPIDs()
 					s := pktsPoller.Stats()
 					ao.Logger.Debugf("[STATS] PacketsPoller: chunks_got=%d chunks_handled=%d chunks_lost=%d packets_got=%d packets_err=%d",
 						s.ChunksGot, s.ChunksHandled, s.ChunksLost, s.PacketsGot, s.PacketsError)
@@ -272,7 +310,7 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	// Attach cgroup_skb programs to the root cgroup so ALL traffic on the node
 	// passes through our BPF filter. Without this attachment the programs are
 	// loaded but never invoked — zero packets are intercepted.
-	// We use the unified cgroup v2 root (/sys/fs/cgroup).
+	// We use the unified cgroup v2 root (/sys/fs/cgroup or /sys/fs/cgroup/unified).
 	if rootPath, err := ao.cgroupCtrl.AttachRoot(); err != nil {
 		ao.Logger.Warnf("cgroup_skb: failed to attach to root cgroup (traffic capture disabled): %v", err)
 	} else {
@@ -288,12 +326,19 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 	} else {
 		ao.Logger.Print("cgroup_skb: pass-all mode enabled (capturing all cgroup traffic)")
 	}
+	if cfg.GlobalCfg.ApiObserveLoopback {
+		if err := ao.cgroupCtrl.SetObserveLoopback(true); err != nil {
+			ao.Logger.Warnf("cgroup_skb: failed to set observe-loopback mode: %v", err)
+		} else {
+			ao.Logger.Print("API Observer: loopback traffic observation enabled (apiObserveLoopback=true)")
+		}
+	}
 
 	// =========================================================================
 	// Path B: TLS traffic — ks_chunks_buffer TLS poller
 	// =========================================================================
 	var firstTlsChunkLogged int32
-	tlsPoller, err := poller.NewTlsPoller(
+	tlsPoller, tlsBufSize, tlsErr := newTlsPollerWithFallback(
 		ao.objs.KsChunksBuffer,
 		func(chunk *events.TlsChunkEvent) {
 			atomic.AddInt64(&ao.dbgTlsChunks, 1)
@@ -328,14 +373,13 @@ func NewAPIObserver(node tp.Node, pinpath string, logger *fd.Feeder, svcResolver
 			}
 			ao.dissect.HandleTlsChunk(chunk)
 		},
-		64*1024*1024, // 64MB per-CPU perf buffer for TLS chunks (reduced loss probability)
 	)
-	if err != nil {
-		ao.Logger.Warnf("TlsPoller init failed (TLS traffic disabled): %v", err)
+	if tlsErr != nil {
+		ao.Logger.Warnf("TlsPoller init failed (TLS traffic disabled): %v", tlsErr)
 	} else {
 		ao.tlsPoller = tlsPoller
 		tlsPoller.Start()
-		ao.Logger.Print("TlsPoller started (ks_chunks_buffer TLS path)")
+		ao.Logger.Printf("TlsPoller started (ks_chunks_buffer TLS path, %d MiB/CPU)", tlsBufSize/(1024*1024))
 	}
 
 	// =========================================================================
@@ -1115,22 +1159,35 @@ func (ao *APIObserver) scanSSLForExec(snap ProcSnapshot) (bool, error) {
 // ld.so finishes mapping shared objects).
 func (ao *APIObserver) scanSSLForPID(snap ProcSnapshot) (bool, error) {
 	pid := int(snap.PID)
-
-	// Container check: read cgroup only for new PIDs.
-	cgroupPath := fmt.Sprintf("%s/%d/cgroup", ssl.ProcRoot, pid)
-	data, err := os.ReadFile(cgroupPath) // #nosec G304 -- path is ProcRoot + validated integer PID
-	if err != nil {
-		ao.Logger.Debugf("[sslScanner] pid=%d: cgroup read failed (%v) — skipping", pid, err)
-		return true, nil // process exited
-	}
-	cgroup := string(data)
-	if !strings.Contains(cgroup, "kubepods") &&
-		!strings.Contains(cgroup, "docker") &&
-		!strings.Contains(cgroup, "containerd") {
-		return true, nil // not a container PID — skip silently
+	if pid <= 1 || ssl.IsSelfProcess(pid) || ssl.IsInfraProcess(pid) {
+		return true, nil
 	}
 
-	ao.Logger.Debugf("[sslScanner] pid=%d: container cgroup detected — scanning for SSL libs", pid)
+	// In Kubernetes mode, only scan containerized processes so host-level
+	// node daemons (kubelet, sshd, etc.) are skipped. In VM/bare-metal mode
+	// (!k8sEnabled), native host processes ARE observed alongside any
+	// un-orchestrated containers.
+	if ao.k8sEnabled {
+		cgroupPath := fmt.Sprintf("%s/%d/cgroup", ssl.ProcRoot, pid)
+		data, err := os.ReadFile(cgroupPath) // #nosec G304 -- path is ProcRoot + validated integer PID
+		if err != nil {
+			ao.Logger.Debugf("[sslScanner] pid=%d: cgroup read failed (%v) — skipping", pid, err)
+			return true, nil // process exited
+		}
+		cgroup := string(data)
+		if !strings.Contains(cgroup, "kubepods") &&
+			!strings.Contains(cgroup, "docker") &&
+			!strings.Contains(cgroup, "containerd") &&
+			!strings.Contains(cgroup, "crio") {
+			return true, nil // not a container PID — skip silently
+		}
+		ao.Logger.Debugf("[sslScanner] pid=%d: container cgroup detected — scanning for SSL libs", pid)
+	} else {
+		if !ssl.PidExists(pid) {
+			return true, nil
+		}
+		ao.Logger.Debugf("[sslScanner] pid=%d: VM/host mode — scanning for SSL libs", pid)
+	}
 
 	// Discover SSL libraries in this PID's address space.
 	matches := ssl.DiscoverSSLLibsForPID(pid)
@@ -1371,6 +1428,24 @@ func (ao *APIObserver) onPIDGone(pid uint32, snap ProcSnapshot) {
 	ao.attachedMu.Unlock()
 
 	ao.closeLinksForInode(pid, snap.Inode)
+}
+
+// reapDeadTrackedPIDs cleans up per-TGID BPF map entries and library inode
+// refcounts for ephemeral processes tracked via ExecWatcher that exited before
+// UnifiedProcWalker ever observed them.
+func (ao *APIObserver) reapDeadTrackedPIDs() {
+	var deadPIDs []uint32
+	ao.attachedMu.Lock()
+	for pid := range ao.pidLibInodes {
+		if !ssl.PidExists(int(pid)) {
+			deadPIDs = append(deadPIDs, pid)
+		}
+	}
+	ao.attachedMu.Unlock()
+
+	for _, pid := range deadPIDs {
+		ao.onPIDGone(pid, ProcSnapshot{PID: pid})
+	}
 }
 
 // attachExecTracepoints attaches kretprobe/sys_execve from exec_trace.h.
@@ -1706,6 +1781,15 @@ func (ao *APIObserver) populateNsFilter() {
 				ao.allowedNamespaces = append(ao.allowedNamespaces, ns)
 			}
 		}
+		// In VM/bare-metal mode, host systemd services run in individual cgroups
+		// (e.g. /system.slice/*.service) rather than only root cgroup ID 1.
+		// When "host" is in allowedNamespaces on a non-K8s host, enforce the
+		// allowlist in userspace (shouldDropByNamespace) instead of dropping
+		// unknown host cgroups in BPF.
+		if !ao.k8sEnabled && slices.Contains(ao.allowedNamespaces, "host") {
+			ao.Logger.Printf("Namespace filter: ALLOWLIST mode (userspace for VM host) — tracing namespaces: %v", ao.allowedNamespaces)
+			return
+		}
 		if err := ao.objs.NsFilterConfig.Put(uint32(0), uint8(nsFilterAllowlist)); err != nil {
 			ao.Logger.Warnf("Namespace filter: failed to set allowlist mode: %v", err)
 			return
@@ -1726,15 +1810,16 @@ func (ao *APIObserver) populateNsFilter() {
 		}
 		ao.Logger.Printf("Namespace filter: BLOCKLIST mode — blocking namespaces: %v", ao.blockedNamespaces)
 
-		// Always block host cgroup (ID 1) in blocklist mode.
-		// In K3s, the API server, kubelet, and other infrastructure components
-		// run as host processes with root cgroup ID 1. Without this, host-level
-		// SSL uprobes capture all K8s API traffic (metrics-server, controller-manager, etc.).
-		marker := uint8(1)
-		if err := ao.objs.NsCgroupMap.Put(uint64(1), marker); err != nil {
-			ao.Logger.Warnf("Namespace filter: failed to auto-block host cgroup ID 1: %v", err)
-		} else {
-			ao.Logger.Print("Namespace filter: auto-blocked host cgroup (root cgroup ID 1)")
+		// In K8s mode (or when "host" is explicitly blocked), block root cgroup ID 1
+		// so host-level K8s daemons (apiserver, kubelet) are dropped early in BPF.
+		// In VM mode, host traffic is the primary workload so do not auto-block it.
+		if ao.k8sEnabled || slices.Contains(ao.blockedNamespaces, "host") {
+			marker := uint8(1)
+			if err := ao.objs.NsCgroupMap.Put(uint64(1), marker); err != nil {
+				ao.Logger.Warnf("Namespace filter: failed to auto-block host cgroup ID 1: %v", err)
+			} else {
+				ao.Logger.Print("Namespace filter: auto-blocked host cgroup (root cgroup ID 1)")
+			}
 		}
 	}
 }
@@ -1946,6 +2031,36 @@ func (ao *APIObserver) DestroyAPIObserver() error {
 	// Wait for all ao.wg goroutines to drain so that they stop accessing feeder
 	// state before DestroyFeeder is called by the caller.
 	ao.wg.Wait()
+
+	if ao.sockResolver != nil {
+		ao.sockResolver.Stop()
+	}
+
+	// Close lifecycle-level links (kprobes, tracepoints).
+	ao.linksMu.Lock()
+	for _, l := range ao.links {
+		if err := l.Close(); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	ao.links = nil
+	ao.linksMu.Unlock()
+
+	// Close all per-inode uprobe links.
+	ao.linksByInodeMu.Lock()
+	for _, links := range ao.linksByInode {
+		for _, l := range links {
+			if err := l.Close(); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+		}
+	}
+	ao.linksByInode = make(map[uint64][]io.Closer)
+	ao.linksByInodeMu.Unlock()
+
+	if err := ao.objs.Close(); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	}
 
 	return cleanupErr
 }

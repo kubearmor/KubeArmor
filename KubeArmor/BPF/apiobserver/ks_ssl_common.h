@@ -394,8 +394,10 @@ static __always_inline void ks_output_ssl_chunk(struct pt_regs *ctx,
 
   ks_add_address_to_chunk(ctx, chunk, id, chunk->fd, info);
 
-  /* Drop IPv4 loopback TLS traffic in-kernel (consistent with plaintext path). */
-  if (chunk->address_info.family == AF_INET &&
+  /* Drop IPv4 loopback TLS traffic in-kernel unless apiObserveLoopback is enabled
+   * (consistent with plaintext path). */
+  if (!ka_should_observe_loopback() &&
+      chunk->address_info.family == AF_INET &&
       (is_loopback(chunk->address_info.saddr4) ||
        is_loopback(chunk->address_info.daddr4))) {
     return;

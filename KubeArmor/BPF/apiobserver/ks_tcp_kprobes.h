@@ -111,22 +111,28 @@ ks_tcp_kprobe(struct pt_regs *ctx, void *map_fd_openssl,
   /* Promote pending read/write FD now that tcp_sendmsg/tcp_recvmsg confirmed
    * it belongs to a real TCP socket (not a file/pipe), then delete it so it
    * cannot leak into a subsequent syscall on the same thread. */
+  __u32 confirmed_fd = 0;
   __u32 *pending_fd = bpf_map_lookup_elem(&ks_pending_socket_fd, &id);
   if (pending_fd != NULL && *pending_fd > 2) {
-    __u32 fd = *pending_fd;
+    confirmed_fd = *pending_fd;
     bpf_map_delete_elem(&ks_pending_socket_fd, &id);
-    ks_cache_socket_fd(fd);
+    ks_cache_socket_fd(confirmed_fd);
     if (is_recv) {
-      bpf_map_update_elem(&ks_pid_last_read_fd, &id, &fd, BPF_ANY);
+      bpf_map_update_elem(&ks_pid_last_read_fd, &id, &confirmed_fd, BPF_ANY);
     }
-    __u64 key = ((__u64)tgid << 32) | fd;
+    __u64 key = ((__u64)tgid << 32) | confirmed_fd;
     bpf_map_update_elem(&ks_openssl_conn_addr, &key, &addr, BPF_ANY);
   }
 
   /* Try OpenSSL context first (only while an SSL call is actively in flight). */
   struct ks_ssl_info *info_ptr = bpf_map_lookup_elem(map_fd_openssl, &id);
   if (info_ptr != NULL && info_ptr->in_flight) {
-    ks_tcp_forward_openssl(ctx, id, info_ptr, addr, info_ptr->fd);
+    if (confirmed_fd > 2) {
+      info_ptr->fd = confirmed_fd;
+    }
+    if (info_ptr->fd != ks_invalid_fd) {
+      ks_tcp_forward_openssl(ctx, id, info_ptr, addr, info_ptr->fd);
+    }
     return;
   }
 

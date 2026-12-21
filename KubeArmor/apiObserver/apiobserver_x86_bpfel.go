@@ -13,39 +13,6 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-type apiObserverArgBufsK struct {
-	_    structs.HostLayout
-	Okey struct {
-		_     structs.HostLayout
-		PidNs uint32
-		MntNs uint32
-	}
-	Store apiObserverBufsK
-	Arg   [104]int8
-}
-
-type apiObserverArgVal struct {
-	_         structs.HostLayout
-	ArgsArray [104]int8
-}
-
-type apiObserverBufsK struct {
-	_      structs.HostLayout
-	Path   [200]int8
-	Source [200]int8
-}
-
-type apiObserverBufsT struct {
-	_   structs.HostLayout
-	Buf [32768]int8
-}
-
-type apiObserverCmdArgsKey struct {
-	_    structs.HostLayout
-	Tgid uint64
-	Ind  uint64
-}
-
 type apiObserverKaConfiguration struct {
 	_     structs.HostLayout
 	Flags uint32
@@ -143,11 +110,6 @@ type apiObserverSslSymaddrs struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	apiObserverMapArgsBufk                   = "args_bufk"
-	apiObserverMapBufk                       = "bufk"
-	apiObserverMapBufs                       = "bufs"
-	apiObserverMapBufsOff                    = "bufs_off"
-	apiObserverMapCmdArgsBuf                 = "cmd_args_buf"
 	apiObserverMapKaCgroupIds                = "ka_cgroup_ids"
 	apiObserverMapKaExcludedCgroupIds        = "ka_excluded_cgroup_ids"
 	apiObserverMapKaFoundPidEvents           = "ka_found_pid_events"
@@ -177,13 +139,6 @@ const (
 	apiObserverMapKsSslToFd                  = "ks_ssl_to_fd"
 	apiObserverMapKsTgidLastSocketFd         = "ks_tgid_last_socket_fd"
 	apiObserverMapKsTrackedTgids             = "ks_tracked_tgids"
-	apiObserverMapKubearmorAlertThrottle     = "kubearmor_alert_throttle"
-	apiObserverMapKubearmorArgsStore         = "kubearmor_args_store"
-	apiObserverMapKubearmorArguments         = "kubearmor_arguments"
-	apiObserverMapKubearmorConfig            = "kubearmor_config"
-	apiObserverMapKubearmorContainers        = "kubearmor_containers"
-	apiObserverMapKubearmorEvents            = "kubearmor_events"
-	apiObserverMapKubearmorExecPids          = "kubearmor_exec_pids"
 	apiObserverMapNsCgroupMap                = "ns_cgroup_map"
 	apiObserverMapNsFilterConfig             = "ns_filter_config"
 	apiObserverMapPortExclusionMap           = "port_exclusion_map"
@@ -317,11 +272,6 @@ type apiObserverProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type apiObserverMapSpecs struct {
-	ArgsBufk                   *ebpf.MapSpec `ebpf:"args_bufk"`
-	Bufk                       *ebpf.MapSpec `ebpf:"bufk"`
-	Bufs                       *ebpf.MapSpec `ebpf:"bufs"`
-	BufsOff                    *ebpf.MapSpec `ebpf:"bufs_off"`
-	CmdArgsBuf                 *ebpf.MapSpec `ebpf:"cmd_args_buf"`
 	KaCgroupIds                *ebpf.MapSpec `ebpf:"ka_cgroup_ids"`
 	KaExcludedCgroupIds        *ebpf.MapSpec `ebpf:"ka_excluded_cgroup_ids"`
 	KaFoundPidEvents           *ebpf.MapSpec `ebpf:"ka_found_pid_events"`
@@ -351,13 +301,6 @@ type apiObserverMapSpecs struct {
 	KsSslToFd                  *ebpf.MapSpec `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.MapSpec `ebpf:"ks_tgid_last_socket_fd"`
 	KsTrackedTgids             *ebpf.MapSpec `ebpf:"ks_tracked_tgids"`
-	KubearmorAlertThrottle     *ebpf.MapSpec `ebpf:"kubearmor_alert_throttle"`
-	KubearmorArgsStore         *ebpf.MapSpec `ebpf:"kubearmor_args_store"`
-	KubearmorArguments         *ebpf.MapSpec `ebpf:"kubearmor_arguments"`
-	KubearmorConfig            *ebpf.MapSpec `ebpf:"kubearmor_config"`
-	KubearmorContainers        *ebpf.MapSpec `ebpf:"kubearmor_containers"`
-	KubearmorEvents            *ebpf.MapSpec `ebpf:"kubearmor_events"`
-	KubearmorExecPids          *ebpf.MapSpec `ebpf:"kubearmor_exec_pids"`
 	NsCgroupMap                *ebpf.MapSpec `ebpf:"ns_cgroup_map"`
 	NsFilterConfig             *ebpf.MapSpec `ebpf:"ns_filter_config"`
 	PortExclusionMap           *ebpf.MapSpec `ebpf:"port_exclusion_map"`
@@ -391,11 +334,6 @@ func (o *apiObserverObjects) Close() error {
 //
 // It can be passed to loadApiObserverObjects or ebpf.CollectionSpec.LoadAndAssign.
 type apiObserverMaps struct {
-	ArgsBufk                   *ebpf.Map `ebpf:"args_bufk"`
-	Bufk                       *ebpf.Map `ebpf:"bufk"`
-	Bufs                       *ebpf.Map `ebpf:"bufs"`
-	BufsOff                    *ebpf.Map `ebpf:"bufs_off"`
-	CmdArgsBuf                 *ebpf.Map `ebpf:"cmd_args_buf"`
 	KaCgroupIds                *ebpf.Map `ebpf:"ka_cgroup_ids"`
 	KaExcludedCgroupIds        *ebpf.Map `ebpf:"ka_excluded_cgroup_ids"`
 	KaFoundPidEvents           *ebpf.Map `ebpf:"ka_found_pid_events"`
@@ -425,13 +363,6 @@ type apiObserverMaps struct {
 	KsSslToFd                  *ebpf.Map `ebpf:"ks_ssl_to_fd"`
 	KsTgidLastSocketFd         *ebpf.Map `ebpf:"ks_tgid_last_socket_fd"`
 	KsTrackedTgids             *ebpf.Map `ebpf:"ks_tracked_tgids"`
-	KubearmorAlertThrottle     *ebpf.Map `ebpf:"kubearmor_alert_throttle"`
-	KubearmorArgsStore         *ebpf.Map `ebpf:"kubearmor_args_store"`
-	KubearmorArguments         *ebpf.Map `ebpf:"kubearmor_arguments"`
-	KubearmorConfig            *ebpf.Map `ebpf:"kubearmor_config"`
-	KubearmorContainers        *ebpf.Map `ebpf:"kubearmor_containers"`
-	KubearmorEvents            *ebpf.Map `ebpf:"kubearmor_events"`
-	KubearmorExecPids          *ebpf.Map `ebpf:"kubearmor_exec_pids"`
 	NsCgroupMap                *ebpf.Map `ebpf:"ns_cgroup_map"`
 	NsFilterConfig             *ebpf.Map `ebpf:"ns_filter_config"`
 	PortExclusionMap           *ebpf.Map `ebpf:"port_exclusion_map"`
@@ -440,11 +371,6 @@ type apiObserverMaps struct {
 
 func (m *apiObserverMaps) Close() error {
 	return _ApiObserverClose(
-		m.ArgsBufk,
-		m.Bufk,
-		m.Bufs,
-		m.BufsOff,
-		m.CmdArgsBuf,
 		m.KaCgroupIds,
 		m.KaExcludedCgroupIds,
 		m.KaFoundPidEvents,
@@ -474,13 +400,6 @@ func (m *apiObserverMaps) Close() error {
 		m.KsSslToFd,
 		m.KsTgidLastSocketFd,
 		m.KsTrackedTgids,
-		m.KubearmorAlertThrottle,
-		m.KubearmorArgsStore,
-		m.KubearmorArguments,
-		m.KubearmorConfig,
-		m.KubearmorContainers,
-		m.KubearmorEvents,
-		m.KubearmorExecPids,
 		m.NsCgroupMap,
 		m.NsFilterConfig,
 		m.PortExclusionMap,

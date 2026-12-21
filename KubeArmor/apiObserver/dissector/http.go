@@ -50,6 +50,9 @@ type Config struct {
 	MaxBodySize int
 	// NodeName is embedded in pb.Metadata.
 	NodeName string
+	// ObserveLoopback allows loopback (127.0.0.0/8, ::1) traffic to be dissected
+	// when enabled (opt-in for single-VM localhost/reverse-proxy setups).
+	ObserveLoopback bool
 }
 
 // DefaultConfig returns sensible defaults.
@@ -146,7 +149,7 @@ func (d *Dissector) HandleRawPacket(pkt *poller.RawPacket) {
 	// Cheap rejection BEFORE any string formatting: pure ACKs, loopback and
 	// raw TLS records make up the bulk of captured traffic and are dropped
 	// below anyway.
-	if skipRawPacket(pkt) {
+	if skipRawPacket(pkt, d.cfg.ObserveLoopback) {
 		return
 	}
 	info, payload, err := extractTransportPayload(pkt)
@@ -173,11 +176,9 @@ func (d *Dissector) HandleRawPacket(pkt *poller.RawPacket) {
 		return // TCP ACK — no payload
 	}
 
-	// Skip loopback traffic (127.0.0.0/8) on the plain-packet path.
-	// Loopback HTTPS (e.g. kubelet :10250) produces raw encrypted TLS records
-	// that cannot be HTTP-parsed and flood the log with noise. The TLS uprobe
-	// path handles decrypted plaintext for these connections if needed.
-	if isLoopbackIP(info.srcIP) || isLoopbackIP(info.dstIP) {
+	// Skip loopback traffic (127.0.0.0/8, ::1) on the plain-packet path unless
+	// apiObserveLoopback is explicitly enabled.
+	if !d.cfg.ObserveLoopback && (isLoopbackIP(info.srcIP) || isLoopbackIP(info.dstIP)) {
 		return
 	}
 
@@ -211,7 +212,7 @@ func (d *Dissector) HandleRawPacket(pkt *poller.RawPacket) {
 // building a streamInfo: loopback traffic, payload-less segments that are not
 // SYNs (SYNs must still reach the state-reset logic), and raw TLS records.
 // Anything it cannot cheaply classify is passed on (returns false).
-func skipRawPacket(pkt *poller.RawPacket) bool {
+func skipRawPacket(pkt *poller.RawPacket, observeLoopback bool) bool {
 	if pkt.IPHdrType != 0x0800 {
 		return false
 	}
@@ -223,7 +224,7 @@ func skipRawPacket(pkt *poller.RawPacket) bool {
 	if ihl < 20 || len(data) < ihl+20 || data[9] != 6 { // TCP only
 		return false
 	}
-	if data[12] == 127 || data[16] == 127 { // 127.0.0.0/8
+	if !observeLoopback && (data[12] == 127 || data[16] == 127) { // 127.0.0.0/8
 		return true
 	}
 	if pkt.IsTCPSyn() {

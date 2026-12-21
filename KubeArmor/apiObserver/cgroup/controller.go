@@ -32,12 +32,32 @@ const (
 	// CONFIGURATION_PASS_ALL_CGROUPS enables observe-all mode in the BPF settings map.
 	// When set, ALL cgroups are observed except those in ka_excluded_cgroup_ids.
 	CONFIGURATION_PASS_ALL_CGROUPS = 1 << 1
+
+	// CONFIGURATION_OBSERVE_LOOPBACK allows loopback (127.0.0.0/8, ::1) traffic
+	// to pass the in-kernel TLS loopback filter (opt-in for VM/localhost setups).
+	CONFIGURATION_OBSERVE_LOOPBACK = 1 << 2
 )
 
 // FindHostCgroupRoot returns the path to the host's cgroup v2 root,
 // bypassing any private cgroup namespace the pod may be running in.
+// Supports both unified cgroup v2 (/sys/fs/cgroup) and hybrid cgroup v1+v2
+// (/sys/fs/cgroup/unified) hosts such as Ubuntu 20.04, Debian 11, and RHEL 8.
 // Exported so other packages (e.g. apiObserver) can build correct cgroup paths.
 func FindHostCgroupRoot() string {
+	// Prefer /proc/1/mountinfo discovery so both K8s pods (private cgroup
+	// namespace, where PID 1's mountRoot appears as "/../../../..") and hybrid
+	// cgroup v1+v2 hosts (/sys/fs/cgroup/unified) resolve to the true host
+	// cgroup2 root.
+	if mp := searchMountpointFromHost("/proc/1/mountinfo"); mp != "" {
+		hostViaInit := filepath.Join("/proc/1/root", mp)
+		if info, err := os.Stat(hostViaInit); err == nil && info.IsDir() {
+			return hostViaInit
+		}
+		if info, err := os.Stat(mp); err == nil && info.IsDir() {
+			return mp
+		}
+	}
+
 	candidates := []string{
 		"/proc/1/root/sys/fs/cgroup", // bypass cgroup namespace via host init
 		cgroupFSRoot,                 // fallback: container's view
@@ -47,12 +67,19 @@ func FindHostCgroupRoot() string {
 			return p
 		}
 	}
+	if mp := searchMountpointFromHost("/proc/self/mountinfo"); mp != "" {
+		if info, err := os.Stat(mp); err == nil && info.IsDir() {
+			return mp
+		}
+	}
 	return cgroupFSRoot
 }
 
 // searchMountpointFromHost scans /proc/<pid>/mountinfo looking for a cgroup2
-// filesystem mounted from the host root (mountRoot == "/").
-// Use pid=1 to read from the host init process when hostPID=true.
+// filesystem representing the host root hierarchy.
+// On the host (or same cgroup namespace), mountRoot is "/".
+// Inside a container with a private cgroup namespace reading /proc/1/mountinfo,
+// the kernel renders the ancestor host root mountRoot as "/.." or "/../../../..".
 func searchMountpointFromHost(mountinfoPath string) string {
 	// #nosec G304
 	f, err := os.Open(filepath.Clean(mountinfoPath))
@@ -85,8 +112,9 @@ func searchMountpointFromHost(mountinfoPath string) string {
 		}
 		fsType := fields[sepIdx+1]
 
-		// cgroup2 mounted from the host root (mountRoot="/") is the full hierarchy.
-		if fsType == "cgroup2" && mountRoot == "/" {
+		// Host cgroup2 root has mountRoot "/" (host view) or "/.." / "/../.."
+		// (when viewed from inside a child cgroup namespace).
+		if fsType == "cgroup2" && (mountRoot == "/" || mountRoot == "/.." || strings.HasPrefix(mountRoot, "/../")) {
 			return mountPoint
 		}
 	}
@@ -109,6 +137,9 @@ type Controller struct {
 
 	// Per-cgroup attachment links (for cleanup on pod removal).
 	cgroupLinks map[uint64][]link.Link
+
+	// Cached BPF ka_settings flags so independent toggles preserve each other.
+	settingsFlags uint32
 }
 
 // Config carries the BPF maps and programs needed by the Controller.
@@ -165,14 +196,34 @@ func (c *Controller) AttachRoot() (string, error) {
 // In pass-all mode, all cgroups are observed except those in the excluded set.
 // In selective mode (default), only cgroups in ka_cgroup_ids are observed.
 func (c *Controller) SetPassAllMode(enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if enabled {
+		c.settingsFlags |= CONFIGURATION_PASS_ALL_CGROUPS
+	} else {
+		c.settingsFlags &^= CONFIGURATION_PASS_ALL_CGROUPS
+	}
+	return c.writeSettingsLocked()
+}
+
+// SetObserveLoopback enables or disables loopback (127.0.0.0/8) capture in BPF.
+func (c *Controller) SetObserveLoopback(enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if enabled {
+		c.settingsFlags |= CONFIGURATION_OBSERVE_LOOPBACK
+	} else {
+		c.settingsFlags &^= CONFIGURATION_OBSERVE_LOOPBACK
+	}
+	return c.writeSettingsLocked()
+}
+
+func (c *Controller) writeSettingsLocked() error {
 	type kaConfig struct {
 		Flags uint32
 		_     uint32
 	}
-	var cfg kaConfig
-	if enabled {
-		cfg.Flags |= CONFIGURATION_PASS_ALL_CGROUPS
-	}
+	cfg := kaConfig{Flags: c.settingsFlags}
 	key := uint32(0)
 	return c.settings.Put(key, cfg)
 }

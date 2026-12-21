@@ -73,6 +73,13 @@ var infraBinaries = []string{
 	"spire-server",
 	"spire_agent",
 	"spire_server",
+	"kubearmor-relay-server",
+	"karmor",
+	"containerd",
+	"containerd-shim-runc-v2",
+	"dockerd",
+	"cri-dockerd",
+	"crio",
 }
 
 // IsInfraProcess returns true if the PID's executable matches a known

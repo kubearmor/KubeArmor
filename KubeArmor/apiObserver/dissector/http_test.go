@@ -13,6 +13,7 @@ import (
 	pb "github.com/kubearmor/api-events-proto/golang"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/events"
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/poller"
 	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
 )
 
@@ -368,5 +369,53 @@ func TestHandleTLSChunkLargeBodyTruncationAndSkip(t *testing.T) {
 	if emitted[1].Request.Path != "/after" || emitted[1].Response.Body != "ok" || emitted[1].LatencyMs != 4 {
 		t.Errorf("event 1 = path:%q body:%q lat:%dms, want /after ok 4ms",
 			emitted[1].Request.Path, emitted[1].Response.Body, emitted[1].LatencyMs)
+	}
+}
+
+func makeRawIPv4TCPPacket(srcIP, dstIP [4]byte, srcPort, dstPort uint16, direction uint8, payload []byte) *poller.RawPacket {
+	buf := make([]byte, 20+20+len(payload))
+	buf[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(buf)))
+	buf[9] = 6 // TCP
+	copy(buf[12:16], srcIP[:])
+	copy(buf[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(buf[20:22], srcPort)
+	binary.BigEndian.PutUint16(buf[22:24], dstPort)
+	buf[32] = 0x50 // TCP data offset = 5 (20 bytes)
+	buf[33] = 0x18 // PSH+ACK
+	copy(buf[40:], payload)
+	return &poller.RawPacket{
+		Timestamp: time.Now(),
+		Direction: direction,
+		IPHdrType: 0x0800,
+		Data:      buf,
+	}
+}
+
+func TestHandleRawPacketObserveLoopback(t *testing.T) {
+	lo := [4]byte{127, 0, 0, 1}
+	reqPkt := makeRawIPv4TCPPacket(lo, lo, 54321, 8080, 1, []byte("GET /vm-local HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"))
+	respPkt := makeRawIPv4TCPPacket(lo, lo, 8080, 54321, 0, []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+
+	// Default (ObserveLoopback=false): loopback packets must be dropped.
+	var droppedEmitted []*pb.APIEvent
+	dDrop := newTestDissector(&droppedEmitted)
+	dDrop.HandleRawPacket(reqPkt)
+	dDrop.HandleRawPacket(respPkt)
+	if len(droppedEmitted) != 0 {
+		t.Fatalf("expected 0 events with ObserveLoopback=false, got %d", len(droppedEmitted))
+	}
+
+	// Enabled (ObserveLoopback=true): loopback HTTP request+response must be dissected.
+	var loEmitted []*pb.APIEvent
+	dAllow := newTestDissector(&loEmitted)
+	dAllow.cfg.ObserveLoopback = true
+	dAllow.HandleRawPacket(reqPkt)
+	dAllow.HandleRawPacket(respPkt)
+	if len(loEmitted) != 1 {
+		t.Fatalf("expected 1 event with ObserveLoopback=true, got %d", len(loEmitted))
+	}
+	if loEmitted[0].Request.Path != "/vm-local" || loEmitted[0].Response.StatusCode != 200 {
+		t.Errorf("unexpected loopback event: path=%q status=%d", loEmitted[0].Request.Path, loEmitted[0].Response.StatusCode)
 	}
 }

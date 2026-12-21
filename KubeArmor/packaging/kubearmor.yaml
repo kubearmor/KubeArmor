@@ -7,3 +7,9 @@ k8s: false
 alertThrottling: true
 maxAlertPerSec: 10
 throttleSec: 30
+enableAPIObserver: false
+# apiExcludedPorts: ""
+# apiBlockedAuthorities: ""
+# apiAllowNamespaces: ""
+# apiBlockNamespaces: ""
+# apiObserveLoopback: false

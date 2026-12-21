@@ -21,7 +21,8 @@ import (
 )
 
 type Filterer struct {
-	dedup *DedupCache
+	dedup           *DedupCache
+	observeLoopback bool
 }
 
 // NewFilterer creates a Filterer with default (pass-everything) rules.
@@ -29,6 +30,13 @@ func NewFilterer() *Filterer {
 	return &Filterer{
 		dedup: NewDedupCache(100 * time.Millisecond),
 	}
+}
+
+// SetObserveLoopback controls whether loopback addresses (127.0.0.0/8, ::1)
+// are allowed through IsLoopbackTraffic. Multicast, link-local, and broadcast
+// traffic remain filtered regardless of this setting.
+func (f *Filterer) SetObserveLoopback(enabled bool) {
+	f.observeLoopback = enabled
 }
 
 // Stop releases resources held by the Filterer, including the dedup cache
@@ -109,8 +117,11 @@ func (f *Filterer) IsLoopbackTraffic(srcIP, dstIP string) bool {
 	if isUnresolved(srcIP) || isUnresolved(dstIP) {
 		return false
 	}
-	// Filter loopback and non-routable IPs consistently across plaintext and TLS paths.
-	return isNonRoutable(srcIP) || isNonRoutable(dstIP)
+	if !f.observeLoopback && (isLoopbackAddr(srcIP) || isLoopbackAddr(dstIP)) {
+		return true
+	}
+	// Always filter non-routable multicast, link-local, and broadcast IPs.
+	return isNonRoutableNonLoopback(srcIP) || isNonRoutableNonLoopback(dstIP)
 }
 
 // isUnresolved returns true when the BPF layer didn't resolve an address.
@@ -120,13 +131,15 @@ func isUnresolved(ip string) bool {
 	return ip == "" || ip == "0.0.0.0" || ip == "::" || ip == "::0"
 }
 
-// isNonRoutable returns true for IPs that are never valid API traffic endpoints:
-// loopback (127.x / ::1), multicast (224-239.x), link-local (169.254.x),
+// isLoopbackAddr returns true for IPv4/IPv6 loopback addresses (127.0.0.0/8, ::1).
+func isLoopbackAddr(ip string) bool {
+	return strings.HasPrefix(ip, "127.") || ip == "::1" || ip == "0:0:0:0:0:0:0:1" || strings.HasPrefix(ip, "::ffff:127.")
+}
+
+// isNonRoutableNonLoopback returns true for non-routable IPs that are never
+// valid API traffic endpoints: multicast (224-239.x), link-local (169.254.x),
 // broadcast (255.255.255.255).
-func isNonRoutable(ip string) bool {
-	if strings.HasPrefix(ip, "127.") || ip == "::1" || ip == "0:0:0:0:0:0:0:1" || strings.HasPrefix(ip, "::ffff:127.") {
-		return true
-	}
+func isNonRoutableNonLoopback(ip string) bool {
 	if ip == "255.255.255.255" {
 		return true
 	}
@@ -171,11 +184,19 @@ func (f *Filterer) ShouldTraceConnection(srcName, dstName, srcNS, dstNS string) 
 // and should never appear in user-facing API event streams. Traffic matching
 // these services is dropped early to reduce capture + processing overhead.
 var infraGRPCServices = []string{
-	"spire.api.server.",        // SPIRE server APIs (entry, bundle, agent, etc.)
-	"spire.api.agent.",         // SPIRE agent APIs
-	"spire.plugin.",            // SPIRE plugin interfaces (keymanager, nodeattestor, etc.)
-	"envoy.service.discovery.", // Envoy xDS (ADS, CDS, LDS, etc.)
-	"envoy.service.ext_proc.",  // Envoy external processing
+	"spire.api.server.",           // SPIRE server APIs (entry, bundle, agent, etc.)
+	"spire.api.agent.",            // SPIRE agent APIs
+	"spire.plugin.",               // SPIRE plugin interfaces (keymanager, nodeattestor, etc.)
+	"envoy.service.discovery.",    // Envoy xDS (ADS, CDS, LDS, etc.)
+	"envoy.service.ext_proc.",     // Envoy external processing
+	"protobuf.APIObserverService", // KubeArmor API Observer gRPC stream/metrics
+	"feeder.LogService",           // KubeArmor log/alert feeder gRPC stream
+	"policy.PolicyService",        // KubeArmor unorchestrated policy management
+	"policy.ProbeService",         // KubeArmor unorchestrated probe service
+	"state_agent.StateAgent",      // KubeArmor state agent
+	"kvm.KVM",                     // KubeArmor KVM agent
+	"grpc.reflection.v1.",         // gRPC server reflection v1
+	"grpc.reflection.v1alpha.",    // gRPC server reflection v1alpha
 }
 
 // infraAuthorities lists :authority header values (exact or prefix) that

@@ -521,8 +521,8 @@ func (dm *KubeArmorDaemon) SetHealthStatus(serviceName string, healthStatus grpc
 func KubeArmor() {
 	// create a daemon
 	dm := NewKubeArmorDaemon()
-	// Enable KubeArmorHostPolicy for both VM and KVMAgent and in non-k8s env
-	if cfg.GlobalCfg.KVMAgent || (!cfg.GlobalCfg.K8sEnv && cfg.GlobalCfg.HostPolicy) {
+	// Initialize node metadata and config watcher for VM, KVMAgent, and non-K8s modes
+	if cfg.GlobalCfg.KVMAgent || !cfg.GlobalCfg.K8sEnv {
 
 		dm.NodeLock.Lock()
 
@@ -787,23 +787,76 @@ func KubeArmor() {
 		// Build ClusterIP->FQDN resolver for :authority enrichment.
 		resolver := dm.buildServiceResolver()
 
-		// Build Pod resolver for Namespace/Name enrichment.
+		// Build workload resolver for Namespace/Name enrichment.
+		// In K8s mode, matches PodIP against K8s EndPoints.
+		// In VM/non-K8s mode, matches un-orchestrated container IPs first, then
+		// local host interface IPs (enriched as namespace "host", name NodeName).
+		var localIPsMu sync.Mutex
+		var localIPs map[string]struct{}
+		var localIPsExpiry time.Time
+		isLocalHostIP := func(ip string) bool {
+			if ip == "" {
+				return false
+			}
+			if ip == dm.Node.NodeIP || ip == "127.0.0.1" || ip == "::1" || strings.HasPrefix(ip, "127.") {
+				return true
+			}
+			now := time.Now()
+			localIPsMu.Lock()
+			if localIPs == nil || now.After(localIPsExpiry) {
+				fresh := make(map[string]struct{})
+				if addrs, err := net.InterfaceAddrs(); err == nil {
+					for _, a := range addrs {
+						if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+							fresh[ipNet.IP.String()] = struct{}{}
+						}
+					}
+				}
+				localIPs = fresh
+				localIPsExpiry = now.Add(30 * time.Second)
+			}
+			_, ok := localIPs[ip]
+			localIPsMu.Unlock()
+			return ok
+		}
+
 		podResolver := func(ip string) (string, string) {
 			dm.EndPointsLock.RLock()
-			defer dm.EndPointsLock.RUnlock()
 			for _, ep := range dm.EndPoints {
-				if ep.PodIP == ip {
-					return ep.NamespaceName, ep.EndPointName
+				if ep.PodIP != "" && ep.PodIP == ip {
+					ns, name := ep.NamespaceName, ep.EndPointName
+					dm.EndPointsLock.RUnlock()
+					return ns, name
+				}
+			}
+			dm.EndPointsLock.RUnlock()
+
+			if !dm.K8sEnabled {
+				dm.ContainersLock.RLock()
+				for _, c := range dm.Containers {
+					if c.ContainerIP != "" && c.ContainerIP == ip {
+						ns, name := c.NamespaceName, c.ContainerName
+						dm.ContainersLock.RUnlock()
+						return ns, name
+					}
+				}
+				dm.ContainersLock.RUnlock()
+
+				if dm.Node.NodeName != "" && isLocalHostIP(ip) {
+					return "host", dm.Node.NodeName
 				}
 			}
 			return "", ""
 		}
 
-		pinPath := kl.GetMapRoot()
+		pinPath := ""
 		if dm.SystemMonitor != nil {
 			pinPath = dm.SystemMonitor.PinPath
+		} else {
+			kl.CheckOrMountBPFFs(cfg.GlobalCfg.BPFFsPath)
+			pinPath = kl.GetMapRoot()
 		}
-		apiObs, err := apiobserver.NewAPIObserver(dm.Node, pinPath, dm.Logger, resolver, podResolver)
+		apiObs, err := apiobserver.NewAPIObserver(dm.Node, pinPath, dm.Logger, resolver, podResolver, dm.K8sEnabled)
 		if err != nil {
 			dm.Logger.Warnf("Failed to initialize API Observer: %v", err)
 			if dm.Logger.APIObserverService != nil {
