@@ -476,12 +476,15 @@ func TestFetchProtocolHOPOPT(t *testing.T) {
 		{"domain=AF_INET type=SOCK_DGRAM protocol=HOPOPT", "udp"},
 		{"domain=AF_INET6 type=SOCK_DGRAM protocol=HOPOPT", "udp"},
 		{"domain=AF_INET type=SOCK_STREAM protocol=TCP", "tcp"},
+		{"type=SOCK_STREAM protocol=HOPOPT domain=AF_INET", "tcp"},
 		{"domain=AF_NETLINK type=SOCK_DGRAM protocol=HOPOPT", "dgram"},
 		{"domain=AF_PACKET type=SOCK_DGRAM protocol=HOPOPT", "dgram"},
 	}
 	for _, tt := range tests {
-		if got := fetchProtocol(tt.resource); got != tt.want {
-			t.Errorf("fetchProtocol(%q) = %q, want %q", tt.resource, got, tt.want)
-		}
+		t.Run(tt.resource, func(t *testing.T) {
+			if got := fetchProtocol(tt.resource); got != tt.want {
+				t.Errorf("fetchProtocol(%q) = %q, want %q", tt.resource, got, tt.want)
+			}
+		})
 	}
 }
