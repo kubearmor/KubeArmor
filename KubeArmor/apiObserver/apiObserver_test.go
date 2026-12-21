@@ -151,3 +151,81 @@ func TestFilterAndEmitDropsHTTP1KubeProbeAndBlockedNamespace(t *testing.T) {
 		t.Errorf("unexpected buffered event paths: %+v", ao.eventBuf)
 	}
 }
+
+func TestVMModeHostEnrichmentAndFiltering(t *testing.T) {
+	f := filter.NewFilterer()
+	defer f.Stop()
+	f.SetObserveLoopback(true)
+
+	ao := &APIObserver{
+		Logger:     &fd.Feeder{},
+		nodeName:   "ubuntu-vm-01",
+		k8sEnabled: false,
+		filterer:   f,
+		resolvePodFn: func(ip string) (string, string) {
+			switch ip {
+			case "192.168.56.10", "127.0.0.1":
+				return "host", "ubuntu-vm-01"
+			case "172.17.0.2":
+				return "ubuntu-vm-01", "nginx-container"
+			}
+			return "", ""
+		},
+	}
+
+	// 1. VM host process calling external API gets enriched as host/ubuntu-vm-01.
+	ao.filterAndEmitFromDissector(&pb.APIEvent{
+		Source:      &pb.Workload{Ip: "192.168.56.10", Port: 51000},
+		Destination: &pb.Workload{Ip: "93.184.216.34", Port: 443},
+		Request:     &pb.Request{Method: "GET", Path: "/api/v1/items"},
+		Response:    &pb.Response{StatusCode: 200},
+		Protocol:    "HTTP/1.1",
+	}, 1)
+
+	// 2. Loopback traffic passes when observeLoopback=true.
+	ao.filterAndEmitFromDissector(&pb.APIEvent{
+		Source:      &pb.Workload{Ip: "127.0.0.1", Port: 52000},
+		Destination: &pb.Workload{Ip: "127.0.0.1", Port: 8080},
+		Request:     &pb.Request{Method: "POST", Path: "/local"},
+		Response:    &pb.Response{StatusCode: 201},
+		Protocol:    "HTTP/1.1",
+	}, 1)
+
+	// 3. Un-orchestrated Docker container traffic gets enriched with container name.
+	ao.filterAndEmitFromDissector(&pb.APIEvent{
+		Source:      &pb.Workload{Ip: "192.168.56.10", Port: 53000},
+		Destination: &pb.Workload{Ip: "172.17.0.2", Port: 80},
+		Request:     &pb.Request{Method: "GET", Path: "/container"},
+		Response:    &pb.Response{StatusCode: 200},
+		Protocol:    "HTTP/1.1",
+	}, 1)
+
+	// 4. KubeArmor's own gRPC APIObserverService must be dropped in VM mode.
+	ao.filterAndEmitFromDissector(&pb.APIEvent{
+		Source:      &pb.Workload{Ip: "192.168.56.1", Port: 54000},
+		Destination: &pb.Workload{Ip: "192.168.56.10", Port: 32767},
+		Request: &pb.Request{
+			Method:      "POST",
+			Path:        "/protobuf.APIObserverService/GetAPIMetrics",
+			GrpcService: "protobuf.APIObserverService",
+			GrpcMethod:  "GetAPIMetrics",
+		},
+		Response: &pb.Response{StatusCode: 200},
+		Protocol: "gRPC",
+	}, 1)
+
+	ao.eventBufMu.Lock()
+	defer ao.eventBufMu.Unlock()
+	if len(ao.eventBuf) != 3 {
+		t.Fatalf("expected 3 buffered VM events, got %d", len(ao.eventBuf))
+	}
+	if ao.eventBuf[0].Source.Namespace != "host" || ao.eventBuf[0].Source.Name != "ubuntu-vm-01" {
+		t.Errorf("expected host/ubuntu-vm-01 source enrichment, got %s/%s", ao.eventBuf[0].Source.Namespace, ao.eventBuf[0].Source.Name)
+	}
+	if ao.eventBuf[1].Request.Path != "/local" {
+		t.Errorf("expected loopback event /local, got %q", ao.eventBuf[1].Request.Path)
+	}
+	if ao.eventBuf[2].Destination.Name != "nginx-container" {
+		t.Errorf("expected un-orchestrated container name nginx-container, got %q", ao.eventBuf[2].Destination.Name)
+	}
+}

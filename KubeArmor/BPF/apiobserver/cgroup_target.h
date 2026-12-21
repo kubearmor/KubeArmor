@@ -17,6 +17,7 @@
 /* ---- Configuration flags ---- */
 #define CONFIGURATION_CAPTURE_STOPPED     (1 << 0)
 #define CONFIGURATION_PASS_ALL_CGROUPS    (1 << 1)
+#define CONFIGURATION_OBSERVE_LOOPBACK    (1 << 2)
 
 /* Global configuration struct. Written by userspace on startup and
  * on pod targeting changes. */
@@ -75,4 +76,14 @@ static __always_inline int ka_should_target_cgroup(__u64 cgroup_id) {
     }
     /* Selective mode: only trace cgroups in the target set. */
     return bpf_map_lookup_elem(&ka_cgroup_ids, &cgroup_id) ? 1 : 0;
+}
+
+/*
+ * ka_should_observe_loopback — returns 1 when userspace opted in to observing
+ * loopback (127.0.0.0/8, ::1) traffic via apiObserveLoopback.
+ */
+static __always_inline int ka_should_observe_loopback(void) {
+    __u32 zero = 0;
+    struct ka_configuration *s = bpf_map_lookup_elem(&ka_settings, &zero);
+    return (s && (s->flags & CONFIGURATION_OBSERVE_LOOPBACK)) ? 1 : 0;
 }

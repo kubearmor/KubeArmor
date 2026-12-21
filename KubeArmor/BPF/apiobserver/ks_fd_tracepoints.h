@@ -93,18 +93,18 @@ static __always_inline void ks_handle_read(void *ctx, __u64 fd, int is_socket_sy
   if (!ks_is_tracked_tgid(tgid))
     return;
 
-  struct ks_ssl_info *info_ptr =
-      bpf_map_lookup_elem(&ks_openssl_read_context, &id);
-  if (info_ptr != NULL)
-    ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_read_context);
-
   ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_read_context);
 
-  /* For socket-only syscalls (recvfrom/recvmsg), cache immediately and clear
-   * any stale pending FD from an earlier readv/writev on this thread.
+  /* For socket-only syscalls (recvfrom/recvmsg), attach FD immediately and
+   * clear any stale pending FD from an earlier readv/writev on this thread.
    * For generic read/readv, stash as pending and let tcp_recvmsg promote it
-   * once confirmed to be a TCP socket (prevents file/log FDs clobbering). */
+   * into both caches AND in-flight OpenSSL context once confirmed to be a TCP
+   * socket (prevents file/pipe/eventfd FDs from clobbering info_ptr->fd). */
   if (is_socket_syscall) {
+    struct ks_ssl_info *info_ptr =
+        bpf_map_lookup_elem(&ks_openssl_read_context, &id);
+    if (info_ptr != NULL)
+      ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_read_context);
     bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd((__u32)fd);
     if (fd > 2) {
@@ -125,14 +125,13 @@ static __always_inline void ks_handle_write(void *ctx, __u64 fd, int is_socket_s
   /* Thread moved on to writing — any previous read() callback is over. */
   bpf_map_delete_elem(&ks_pid_last_read_fd, &id);
 
-  struct ks_ssl_info *info_ptr =
-      bpf_map_lookup_elem(&ks_openssl_write_context, &id);
-  if (info_ptr != NULL)
-    ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_write_context);
-
   ks_fd_handle_go(ctx, (__u32)fd, id, &ks_go_kernel_write_context);
 
   if (is_socket_syscall) {
+    struct ks_ssl_info *info_ptr =
+        bpf_map_lookup_elem(&ks_openssl_write_context, &id);
+    if (info_ptr != NULL)
+      ks_fd_handle_openssl(ctx, (__u32)fd, id, info_ptr, &ks_openssl_write_context);
     bpf_map_delete_elem(&ks_pending_socket_fd, &id);
     ks_cache_socket_fd((__u32)fd);
   } else {

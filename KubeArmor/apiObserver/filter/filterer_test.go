@@ -86,3 +86,61 @@ func TestIsDuplicateSeqID(t *testing.T) {
 		t.Fatal("distinct request on same connection (seqID=3) must not be dropped as duplicate")
 	}
 }
+
+func TestIsLoopbackTrafficObserveLoopbackEnabled(t *testing.T) {
+	f := NewFilterer()
+	defer f.Stop()
+	f.SetObserveLoopback(true)
+
+	tests := []struct {
+		name  string
+		srcIP string
+		dstIP string
+		want  bool
+	}{
+		{name: "IPv4 loopback allowed", srcIP: "127.0.0.1", dstIP: "127.0.0.1", want: false},
+		{name: "IPv6 loopback allowed", srcIP: "::1", dstIP: "::1", want: false},
+		{name: "IPv4-mapped loopback allowed", srcIP: "::ffff:127.0.0.1", dstIP: "127.0.0.1", want: false},
+		{name: "link-local still dropped", srcIP: "10.0.0.1", dstIP: "169.254.169.254", want: true},
+		{name: "multicast still dropped", srcIP: "10.0.0.1", dstIP: "224.0.0.251", want: true},
+		{name: "broadcast still dropped", srcIP: "10.0.0.1", dstIP: "255.255.255.255", want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := f.IsLoopbackTraffic(tc.srcIP, tc.dstIP); got != tc.want {
+				t.Fatalf("IsLoopbackTraffic(%q, %q) with observeLoopback=true = %v, want %v", tc.srcIP, tc.dstIP, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsInfrastructureTrafficKubeArmorControlPlane(t *testing.T) {
+	f := NewFilterer()
+	defer f.Stop()
+
+	infraCases := []string{
+		"protobuf.APIObserverService",
+		"feeder.LogService",
+		"policy.PolicyService",
+		"policy.ProbeService",
+		"state_agent.StateAgent",
+		"kvm.KVM",
+	}
+	for _, svc := range infraCases {
+		if !f.IsInfrastructureTraffic("", svc) {
+			t.Errorf("expected KubeArmor gRPC service %q to be filtered as infrastructure traffic", svc)
+		}
+	}
+
+	workloadCases := []string{
+		"proto.Greeter",
+		"ping.PingService",
+		"hipstershop.CartService",
+	}
+	for _, svc := range workloadCases {
+		if f.IsInfrastructureTraffic("", svc) {
+			t.Errorf("workload gRPC service %q must not be filtered as infrastructure traffic", svc)
+		}
+	}
+}

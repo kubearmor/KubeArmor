@@ -83,6 +83,7 @@ type KubearmorConfig struct {
 
 	ApiAllowNamespaces string // API Observer: K8s namespaces to trace (allowlist, comma-separated)
 	ApiBlockNamespaces string // API Observer: K8s namespaces to block (blocklist, comma-separated; "host" for host NS)
+	ApiObserveLoopback bool   // API Observer: observe loopback (127.0.0.0/8, ::1) traffic (useful on single-VM setups)
 
 	USBDeviceHandler bool // enable USB device observability and enforcement
 
@@ -158,6 +159,7 @@ const (
 	ConfigEnableAPIObserver              string = "enableAPIObserver"
 	ConfigApiAllowNamespaces             string = "apiAllowNamespaces"
 	ConfigApiBlockNamespaces             string = "apiBlockNamespaces"
+	ConfigApiObserveLoopback             string = "apiObserveLoopback"
 )
 
 func readCmdLineParams() {
@@ -245,6 +247,7 @@ func readCmdLineParams() {
 
 	apiAllowNamespaces := flag.String(ConfigApiAllowNamespaces, "", "API Observer: comma-separated K8s namespaces to trace (allowlist)")
 	apiBlockNamespaces := flag.String(ConfigApiBlockNamespaces, "", "API Observer: comma-separated K8s namespaces to block (blocklist); 'host' for host namespace")
+	apiObserveLoopback := flag.Bool(ConfigApiObserveLoopback, false, "API Observer: observe loopback (127.0.0.0/8, ::1) traffic (default false)")
 
 	flags := []string{}
 	flag.VisitAll(func(f *flag.Flag) {
@@ -339,6 +342,7 @@ func readCmdLineParams() {
 
 	viper.SetDefault(ConfigApiAllowNamespaces, *apiAllowNamespaces)
 	viper.SetDefault(ConfigApiBlockNamespaces, *apiBlockNamespaces)
+	viper.SetDefault(ConfigApiObserveLoopback, *apiObserveLoopback)
 }
 
 // LoadConfig Load configuration
@@ -443,9 +447,10 @@ func LoadConfig() error {
 	GlobalCfg.PprofAddr = viper.GetString(ConfigPprofAddr)
 	GlobalCfg.EnableAPIObserver = viper.GetBool(ConfigEnableAPIObserver)
 
-	// API Observer namespace allow/block filters are startup-only (require restart to change).
+	// API Observer namespace allow/block and loopback filters are startup-only (require restart to change).
 	GlobalCfg.ApiAllowNamespaces = viper.GetString(ConfigApiAllowNamespaces)
 	GlobalCfg.ApiBlockNamespaces = viper.GetString(ConfigApiBlockNamespaces)
+	GlobalCfg.ApiObserveLoopback = viper.GetBool(ConfigApiObserveLoopback)
 
 	LoadDynamicConfig()
 

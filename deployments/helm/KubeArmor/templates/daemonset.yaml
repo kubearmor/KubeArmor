@@ -34,6 +34,15 @@ spec:
         - {{ printf "-tlsCertPath=%s" .Values.kubearmor.tls.tlsCertPath | quote }}
         - {{ printf "-tlsCertProvider=%s" .Values.kubearmor.tls.tlsCertProvider | quote }}
         {{- end }}
+        {{- if .Values.kubearmorConfigMap.enableAPIObserver }}
+        - "-enableAPIObserver=true"
+        {{- end }}
+        {{- if .Values.kubearmorConfigMap.apiAllowNamespaces }}
+        - {{ printf "-apiAllowNamespaces=%s" .Values.kubearmorConfigMap.apiAllowNamespaces | quote }}
+        {{- end }}
+        {{- if .Values.kubearmorConfigMap.apiBlockNamespaces }}
+        - {{ printf "-apiBlockNamespaces=%s" .Values.kubearmorConfigMap.apiBlockNamespaces | quote }}
+        {{- end }}
 
         {{- with .Values.kubearmor.args }}
         {{- toYaml . | nindent 8 }}

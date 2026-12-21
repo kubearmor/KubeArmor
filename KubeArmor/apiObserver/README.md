@@ -127,13 +127,55 @@ Provides multi-layer filtering before events are emitted:
 
 ## Configuration
 
-| Parameter | CLI Flag | Default | Runtime Configurable | Description |
-|-----------|----------|---------|---------------------|-------------|
-| Enable | `--enableAPIObserver` | `false` | restart required | Master switch for the API Observer |
-| Excluded ports | `--apiExcludedPorts` | (none) | Yes | Comma-separated port list for BPF-level filtering |
-| Blocked authorities | `--apiBlockedAuthorities` | (none) | Yes | Additional `:authority` prefixes to filter |
-| Untracked namespaces | ConfigMap `untrackedNs` | `kube-system, kubearmor, agents` | Yes | Namespaces excluded from tracing |
+| Parameter | CLI Flag / `kubearmor.yaml` | Default | Runtime Configurable | Description |
+|-----------|-----------------------------|---------|----------------------|-------------|
+| Enable | `--enableAPIObserver` / `enableAPIObserver` | `false` | restart required | Master switch for the API Observer |
+| Excluded ports | `--apiExcludedPorts` / `apiExcludedPorts` | (none) | Yes | Comma-separated port list for BPF-level filtering |
+| Blocked authorities | `--apiBlockedAuthorities` / `apiBlockedAuthorities` | (none) | Yes | Additional `:authority` prefixes to filter |
+| Allow namespaces | `--apiAllowNamespaces` / `apiAllowNamespaces` | (none) | restart required | Comma-separated namespace allowlist (supports `host` in VM mode) |
+| Block namespaces | `--apiBlockNamespaces` / `apiBlockNamespaces` | (none) | restart required | Comma-separated namespace blocklist (supports `host` in VM mode) |
+| Observe loopback | `--apiObserveLoopback` / `apiObserveLoopback` | `false` | restart required | Capture `127.0.0.0/8` and `::1` traffic (plaintext and TLS) |
+| Untracked namespaces | ConfigMap `untrackedNs` / `untrackedNs` | `kube-system, kubearmor` | Yes | Namespaces excluded from tracing |
 | Procfs mount | `--procfsMount` | `/proc` | restart required | Host procfs path for container environments |
+
+## VM / Bare-Metal Mode
+
+API Observer runs natively on standalone Linux VMs and bare-metal hosts (systemd or Docker) alongside or without un-orchestrated containers (`k8s: false`).
+
+### Prerequisites
+
+- **Kernel & BTF**: Linux kernel 5.15+ (or enterprise backports such as RHEL 9 5.14+) with CO-RE BTF enabled (`/sys/kernel/btf/vmlinux`) and `cgroup_skb` + uprobe/kprobe/tracepoint support.
+- **Cgroups**: Unified cgroup v2 (`/sys/fs/cgroup`) or hybrid cgroup v1+v2 (`/sys/fs/cgroup/unified`).
+- **LSM**: Works with **AppArmor**, **SELinux**, or **BPF LSM** — BPF LSM is **not** required for API Observer.
+- **Privileges & Memory**: Root (or `CAP_BPF` + `CAP_PERFMON` + `CAP_SYS_ADMIN`) and `LimitMEMLOCK=infinity` (configured in `packaging/kubearmor.service`). On memory-constrained VMs, per-CPU perf buffers automatically step down (`64 -> 16 -> 4 -> 1 MiB/CPU`) on `ENOMEM`.
+
+### Enabling in `/opt/kubearmor/kubearmor.yaml`
+
+```yaml
+cluster: "default"
+gRPC: "32767"
+k8s: false
+enableKubeArmorHostPolicy: true
+enableAPIObserver: true
+# Optional: observe localhost (127.0.0.1 / ::1) reverse-proxy or microservice calls
+# apiObserveLoopback: true
+# Optional (live-reloaded without restart):
+# apiExcludedPorts: "9090,9100"
+# apiBlockedAuthorities: "internal.local"
+```
+
+### Enrichment & Telemetry Consumption
+
+- **Workload enrichment**: Native host processes resolve to `namespace: "host"`, `name: "<hostname>"`. Un-orchestrated Docker/containerd containers resolve to their container namespace and container name.
+- **Self-telemetry suppression**: KubeArmor's own gRPC control-plane services (`protobuf.APIObserverService`, `feeder.LogService`, `policy.PolicyService`, `policy.ProbeService`, `state_agent.StateAgent`, `kvm.KVM`, and `grpc.reflection.*`) are filtered automatically.
+- **Streaming events directly from KubeArmor (no Relay Server required)**:
+  ```bash
+  karmor logs --gRPC=<vm-ip>:32767 --logFilter=api --json
+  ```
+- **Querying aggregated metrics**:
+  ```bash
+  grpcurl -plaintext <vm-ip>:32767 protobuf.APIObserverService/GetAPIMetrics
+  ```
 
 ## Output Format
 

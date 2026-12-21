@@ -69,24 +69,26 @@ ks_refresh_ssl_addr(struct ks_ssl_info *info, __u32 tgid) {
 
 static __always_inline void
 ks_ssl_uprobe(struct pt_regs *ctx, void *ssl, uintptr_t buffer,
-              int num, void *map_fd, uintptr_t count_ptr, int is_read) {
+              int num, void *map_fd, uintptr_t count_ptr, int is_read,
+              int in_flight) {
   if (!ka_should_target_cgroup(bpf_get_current_cgroup_id()))
     return;
 
   __u64 id = bpf_get_current_pid_tgid();
   __u32 tgid = id >> 32;
 
-  /* Reuse existing info if fresh (for double-read pattern), EXCEPT when this
-   * thread switched to a different SSL* object — resetting prevents any FD or
-   * peer address from bleeding across connections. */
-  struct ks_ssl_info info = ks_lookup_ssl_info(ctx, map_fd, id);
-  if (ssl != NULL && info.ssl_ptr != 0 && info.ssl_ptr != (uintptr_t)ssl) {
-    info = ks_new_ssl_info();
-  }
+  /* Always start with a fresh ks_ssl_info instead of reusing a cached entry
+   * via ks_lookup_ssl_info(). Cached entries live up to SSL_INFO_MAX_TTL_NANO
+   * (60s) and can retain a stale/non-socket FD across calls on the same
+   * thread, causing Node.js memory-BIO SSL_read chunks to be dropped until TTL
+   * expiry. FD is always re-resolved below (B: rbio, C: ks_ssl_to_fd, D: last
+   * read); the SSL_pending -> SSL_read and double-read patterns remain
+   * supported via ks_ssl_to_fd (Strategy C). */
+  struct ks_ssl_info info = ks_new_ssl_info();
   info.ssl_ptr = (uintptr_t)ssl;
   info.count_ptr = count_ptr;
   info.buffer = buffer;
-  info.in_flight = 1;
+  info.in_flight = in_flight;
 
   /* Strategy B: extract FD directly from SSL struct via rbio->num walk.
    * Always run when offsets exist so switching SSL objects or buffered reads
@@ -228,14 +230,21 @@ ks_ssl_uretprobe(struct pt_regs *ctx, void *map_fd, __u32 flags) {
     ks_refresh_ssl_addr(&info, tgid);
   }
 
-  /* Persist SSL* -> FD binding ONLY when resolved from an exact source. */
+  /* Persist SSL* -> FD binding ONLY when resolved from an exact source AND
+   * confirmed as a live tracked socket, so a non-socket FD can never poison
+   * ks_ssl_to_fd. */
   if (exact_fd && info.ssl_ptr != 0 && info.fd != ks_invalid_fd) {
-    struct ks_ssl_ptr_key skey = {
-        .ssl_ptr = (__u64)info.ssl_ptr,
-        .tgid = tgid,
-    };
-    __u32 fd_u32 = info.fd;
-    bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
+    __u64 fd_key = ((__u64)tgid << 32) | info.fd;
+    if (info.address_info.family != 0 ||
+        bpf_map_lookup_elem(&ks_connection_context, &fd_key) != NULL ||
+        bpf_map_lookup_elem(&ks_openssl_conn_addr, &fd_key) != NULL) {
+      struct ks_ssl_ptr_key skey = {
+          .ssl_ptr = (__u64)info.ssl_ptr,
+          .tgid = tgid,
+      };
+      __u32 fd_u32 = info.fd;
+      bpf_map_update_elem(&ks_ssl_to_fd, &skey, &fd_u32, BPF_ANY);
+    }
   }
 
   ks_output_ssl_chunk(ctx, &info, count_bytes, id, flags);
@@ -248,7 +257,7 @@ int ks_ssl_write(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, 0, 0);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, 0, 0, 1);
   return 0;
 }
 
@@ -263,7 +272,7 @@ int ks_ssl_read(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, 0, 1);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, 0, 1, 1);
   return 0;
 }
 
@@ -279,7 +288,7 @@ int ks_ssl_write_ex(struct pt_regs *ctx) {
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t written = PT_REGS_PARM4(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, written, 0);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_write_context, written, 0, 1);
   return 0;
 }
 
@@ -295,7 +304,7 @@ int ks_ssl_read_ex(struct pt_regs *ctx) {
   uintptr_t buffer = PT_REGS_PARM2(ctx);
   int num = PT_REGS_PARM3(ctx);
   uintptr_t readbytes = PT_REGS_PARM4(ctx);
-  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, readbytes, 1);
+  ks_ssl_uprobe(ctx, ssl, buffer, num, &ks_openssl_read_context, readbytes, 1, 1);
   return 0;
 }
 
@@ -305,12 +314,13 @@ int ks_ssl_ret_read_ex(struct pt_regs *ctx) {
   return 0;
 }
 
-/* SSL_pending — proactively captures context for upcoming SSL_read.
- * Important for the double-read pattern. */
+/* SSL_pending — proactively captures SSL* -> FD binding for upcoming SSL_read
+ * without leaving in_flight=1 (SSL_pending has no uretprobe and makes no
+ * syscalls). */
 SEC("uprobe/ks_ssl_pending")
 int ks_ssl_pending(struct pt_regs *ctx) {
   void *ssl = (void *)PT_REGS_PARM1(ctx);
-  ks_ssl_uprobe(ctx, ssl, 0, 0, &ks_openssl_read_context, 0, 1);
+  ks_ssl_uprobe(ctx, ssl, 0, 0, &ks_openssl_read_context, 0, 1, 0);
   return 0;
 }
 
