@@ -32,6 +32,17 @@ func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 
 // SetProcessMatchPaths Function
 func (ae *AppArmorEnforcer) SetProcessMatchPaths(path tp.ProcessPathType, prof *Profile, deny bool, head bool) {
+	if len(path.AllowedArgs) > 0 {
+		target := path.Path
+		if len(path.ExecName) > 0 {
+			target = path.ExecName
+		}
+		if ae.Logger != nil {
+			ae.Logger.Warnf("AppArmor enforcer does not support allowedArgs for process rule (%s); skipping rule", target)
+		}
+		return
+	}
+
 	if !deny {
 		prof.File = head
 	}
