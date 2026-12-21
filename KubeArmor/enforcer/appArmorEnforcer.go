@@ -22,6 +22,8 @@ import (
 // == AppArmor Enforcer == //
 // ======================= //
 
+var appArmorDir = "/etc/apparmor.d/"
+
 // AppArmorEnforcer Structure
 type AppArmorEnforcer struct {
 	// logs
@@ -308,12 +310,12 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 		return false
 	}
 
-	if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	if _, err := os.Stat(filepath.Clean(appArmorDir + profileName)); err != nil {
 		ae.Logger.Warnf("Unable to find the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	}
 
-	if content, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	if content, err := os.ReadFile(filepath.Clean(appArmorDir + profileName)); err != nil {
 		ae.Logger.Warnf("Unable to read the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	} else if !strings.Contains(string(content), "KubeArmor") {
@@ -323,7 +325,7 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 
 	// On normal pod deletion when no pods remain, unload and remove the profile file.
 	if podName != "" {
-		profilePath := filepath.Clean("/etc/apparmor.d/" + profileName)
+		profilePath := filepath.Clean(appArmorDir + profileName)
 		if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-R", profilePath}); err != nil {
 			ae.Logger.Warnf("Unable to detach the AppArmor profile (%s, %s)", profileName, err.Error())
 			return false
