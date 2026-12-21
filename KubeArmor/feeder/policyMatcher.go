@@ -6,7 +6,6 @@ package feeder
 import (
 	"math"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -500,16 +499,14 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 
 			match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, patt)
 
-			regexpComp, err := regexp.Compile(patt.Pattern)
+			regexpComp, err := globToRegexp(patt.Pattern)
 			if err != nil {
-				fd.Debugf("MatchPolicy Regexp compilation error: %s\n", patt.Pattern)
+				fd.Warnf("Skipping invalid matchPatterns pattern %q in policy %s: %s", patt.Pattern, policyName, err.Error())
 				continue
 			}
+			// matchPatterns use AppArmor globbing, compiled to a regexp
 			match.Regexp = regexpComp
-			// Using 'Glob' despite compiling 'Regexp', since we don't have
-			// a native pattern matching design yet and 'Glob' is more similar
-			// to AppArmor's pattern matching syntax.
-			match.ResourceType = "Glob"
+			match.ResourceType = "Regexp"
 
 			matches.Policies = append(matches.Policies, match)
 		}
@@ -567,16 +564,14 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 
 			match := fd.newMatchPolicy(endPoint.PolicyEnabled, policyName, fromSource, patt)
 
-			regexpComp, err := regexp.Compile(patt.Pattern)
+			regexpComp, err := globToRegexp(patt.Pattern)
 			if err != nil {
-				fd.Debugf("MatchPolicy Regexp compilation error: %s\n", patt.Pattern)
+				fd.Warnf("Skipping invalid matchPatterns pattern %q in policy %s: %s", patt.Pattern, policyName, err.Error())
 				continue
 			}
+			// matchPatterns use AppArmor globbing, compiled to a regexp
 			match.Regexp = regexpComp
-			// Using 'Glob' despite compiling 'Regexp', since we don't have
-			// a native pattern matching design yet and 'Glob' is more similar
-			// to AppArmor's pattern matching syntax.
-			match.ResourceType = "Glob"
+			match.ResourceType = "Regexp"
 
 			matches.Policies = append(matches.Policies, match)
 		}
@@ -856,16 +851,14 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 
 			match := fd.newMatchPolicy(tp.KubeArmorPolicyEnabled, policyName, fromSource, patt)
 
-			regexpComp, err := regexp.Compile(patt.Pattern)
+			regexpComp, err := globToRegexp(patt.Pattern)
 			if err != nil {
-				fd.Debugf("MatchPolicy Regexp compilation error: %s\n", patt.Pattern)
+				fd.Warnf("Skipping invalid matchPatterns pattern %q in policy %s: %s", patt.Pattern, policyName, err.Error())
 				continue
 			}
+			// matchPatterns use AppArmor globbing, compiled to a regexp
 			match.Regexp = regexpComp
-			// Using 'Glob' despite compiling 'Regexp', since we don't have
-			// a native pattern matching design yet and 'Glob' is more similar
-			// to AppArmor's pattern matching syntax.
-			match.ResourceType = "Glob"
+			match.ResourceType = "Regexp"
 
 			matches.Policies = append(matches.Policies, match)
 		}
@@ -923,16 +916,14 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 
 			match := fd.newMatchPolicy(fd.Node.PolicyEnabled, policyName, fromSource, patt)
 
-			regexpComp, err := regexp.Compile(patt.Pattern)
+			regexpComp, err := globToRegexp(patt.Pattern)
 			if err != nil {
-				fd.Debugf("MatchPolicy Regexp compilation error: %s\n", patt.Pattern)
+				fd.Warnf("Skipping invalid matchPatterns pattern %q in policy %s: %s", patt.Pattern, policyName, err.Error())
 				continue
 			}
+			// matchPatterns use AppArmor globbing, compiled to a regexp
 			match.Regexp = regexpComp
-			// Using 'Glob' despite compiling 'Regexp', since we don't have
-			// a native pattern matching design yet and 'Glob' is more similar
-			// to AppArmor's pattern matching syntax.
-			match.ResourceType = "Glob"
+			match.ResourceType = "Regexp"
 
 			matches.Policies = append(matches.Policies, match)
 		}
@@ -1458,11 +1449,6 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 					matchedRegex := false
 
 					switch secPolicy.ResourceType {
-					case "Glob":
-						// Match using a globbing syntax very similar to the AppArmor's
-						fileMatch, _ := filepath.Match(secPolicy.Resource, log.Resource)
-						procMatch, _ := filepath.Match(secPolicy.Resource, log.ProcessName) // pattern (secPolicy.Resource) -> string (log.Resource)
-						matchedRegex = fileMatch || procMatch
 					case "Regexp":
 						if secPolicy.Regexp != nil {
 							// Match using compiled regular expression
