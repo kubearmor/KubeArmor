@@ -60,7 +60,7 @@ func GetProtocolFromType(proto int32) string {
 func fetchProtocol(resource string) string {
 	// protocol=HOPOPT (0) means "default protocol for the socket type"; it only
 	// implies TCP/UDP for IP sockets, not for e.g. AF_UNIX sockets.
-	isIP := strings.Contains(resource, "domain=AF_INET")
+	isIP := strings.Contains(resource, "domain=AF_INET ") || strings.Contains(resource, "domain=AF_INET6 ")
 	if strings.Contains(resource, "protocol=TCP") || (isIP && strings.Contains(resource, "SOCK_STREAM") && strings.Contains(resource, "protocol=HOPOPT")) {
 		return "tcp"
 	} else if strings.Contains(resource, "protocol=UDP") || (isIP && strings.Contains(resource, "SOCK_DGRAM") && strings.Contains(resource, "protocol=HOPOPT")) {
