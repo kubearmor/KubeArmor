@@ -61,7 +61,7 @@ func fetchProtocol(resource string) string {
 	// protocol=HOPOPT (0) means "default protocol for the socket type"; it only
 	// implies TCP/UDP for IP sockets, not for e.g. AF_UNIX sockets. The domain is
 	// only looked up for HOPOPT, since this runs on every network event.
-	ipDefault := strings.Contains(resource, "protocol=HOPOPT") &&
+	ipDefault := hasField(resource, "protocol=HOPOPT") &&
 		(hasField(resource, "domain=AF_INET") || hasField(resource, "domain=AF_INET6"))
 	if strings.Contains(resource, "protocol=TCP") || (ipDefault && strings.Contains(resource, "SOCK_STREAM")) {
 		return "tcp"
