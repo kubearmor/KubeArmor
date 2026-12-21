@@ -59,7 +59,7 @@ func drainWarnings(ch chan *pb.Message) []string {
 func TestIsMonitoredSyscall(t *testing.T) {
 	monitored := []string{
 		"rmdir", "unlink", "unlinkat", "chown", "fchownat",
-		"setuid", "setgid", "ptrace", "mount", "umount", "umount2",
+		"setuid", "setgid", "ptrace", "mount", "umount2",
 		"UNLINK", "  setuid ",
 	}
 	for _, s := range monitored {
@@ -134,7 +134,7 @@ func TestUpdateSecurityPoliciesWarnsUnmonitoredSyscalls(t *testing.T) {
 				Spec: tp.SecuritySpec{
 					Syscalls: tp.SyscallsType{
 						MatchSyscalls: []tp.SyscallMatchType{
-							{Syscalls: []string{"unlink", "setuid", "mount", "umount", "umount2"}},
+							{Syscalls: []string{"unlink", "setuid", "mount", "umount2"}},
 						},
 					},
 				},

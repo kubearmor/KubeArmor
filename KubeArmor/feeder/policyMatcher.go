@@ -429,9 +429,9 @@ func (fd *Feeder) newMatchPolicy(policyEnabled int, policyName, src string, mp a
 	return match
 }
 
-// monitoredAuditedSyscalls lists the syscalls hooked by the eBPF system monitor
-// that emit Operation="Syscall" events (matching monitor.auditedSyscalls plus
-// umount2, which is the syscall name emitted for SysUmount).
+// monitoredAuditedSyscalls lists the syscall names emitted by the eBPF system
+// monitor for Operation="Syscall" events (note: SysUmount emits SYS_UMOUNT2,
+// so only "umount2" matches syscall alerts, not "umount").
 var monitoredAuditedSyscalls = map[string]struct{}{
 	"rmdir":    {},
 	"unlink":   {},
@@ -442,7 +442,6 @@ var monitoredAuditedSyscalls = map[string]struct{}{
 	"setgid":   {},
 	"ptrace":   {},
 	"mount":    {},
-	"umount":   {},
 	"umount2":  {},
 }
 
