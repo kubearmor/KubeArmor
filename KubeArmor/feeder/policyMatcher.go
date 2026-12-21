@@ -429,6 +429,42 @@ func (fd *Feeder) newMatchPolicy(policyEnabled int, policyName, src string, mp a
 	return match
 }
 
+// monitoredAuditedSyscalls lists the syscalls hooked by the eBPF system monitor
+// that emit Operation="Syscall" events (matching monitor.auditedSyscalls plus
+// umount2, which is the syscall name emitted for SysUmount).
+var monitoredAuditedSyscalls = map[string]struct{}{
+	"rmdir":    {},
+	"unlink":   {},
+	"unlinkat": {},
+	"chown":    {},
+	"fchownat": {},
+	"setuid":   {},
+	"setgid":   {},
+	"ptrace":   {},
+	"mount":    {},
+	"umount":   {},
+	"umount2":  {},
+}
+
+func isMonitoredSyscall(syscallName string) bool {
+	_, ok := monitoredAuditedSyscalls[strings.ToLower(strings.TrimSpace(syscallName))]
+	return ok
+}
+
+func (fd *Feeder) warnUnmonitoredSyscalls(policyName string, syscalls []string, warned map[string]struct{}) {
+	for _, name := range syscalls {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" || isMonitoredSyscall(key) {
+			continue
+		}
+		if _, seen := warned[key]; seen {
+			continue
+		}
+		warned[key] = struct{}{}
+		fd.Warnf("Policy %s references syscall %q which is not monitored by the eBPF system monitor and will not generate syscall alerts", policyName, name)
+	}
+}
+
 // UpdateSecurityPolicies Function
 func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 	name := endPoint.NamespaceName + "_" + endPoint.EndPointName
@@ -678,11 +714,14 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 		}
 
+		warnedSyscalls := make(map[string]struct{})
+
 		// MatchSyscalls
 		for _, syscallRule := range secPolicy.Spec.Syscalls.MatchSyscalls {
 			if len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchType{
 				Tags:     syscallRule.Tags,
@@ -730,6 +769,7 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			if len(syscallRule.Path) == 0 || len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchPathType{
 				Tags:     syscallRule.Tags,
@@ -1048,11 +1088,14 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 		}
 
+		warnedSyscalls := make(map[string]struct{})
+
 		// MatchSyscalls
 		for _, syscallRule := range secPolicy.Spec.Syscalls.MatchSyscalls {
 			if len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchType{
 				Tags:     syscallRule.Tags,
@@ -1100,6 +1143,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			if len(syscallRule.Path) == 0 || len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchPathType{
 				Tags:     syscallRule.Tags,
