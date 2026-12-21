@@ -47,6 +47,10 @@ type FromSourceConfig struct {
 // Profile header has all the details for a new AppArmor profile
 type Profile struct {
 	Name string
+	// Host is set for the node-level kubearmor.host profile. Its fromSource
+	// sub-profiles then attach to their own binary, so they apply no matter
+	// which process starts that binary.
+	Host bool
 	ProfileHeader
 	Rules
 	FromSource  map[string]FromSourceConfig
@@ -146,7 +150,7 @@ profile {{.Name}} flags=(attach_disconnected,mediate_deleted) {
 
 ## == FromSource per binary profiles START == ##
 {{- range $source, $value := $.FromSource}}
-profile {{$v := $.Name | split "."}}{{$v._0}}_{{ regexReplaceAllLiteral "[^a-z A-Z 0-9]" $source "" }} {
+profile {{$v := $.Name | split "."}}{{$v._0}}_{{ regexReplaceAllLiteral "[^a-z A-Z 0-9]" $source "" }}{{ if $.Host }} {{$source}} flags=(attach_disconnected,mediate_deleted){{ end }} {
 	{{$source}} rix,
 	{{template "pre-section" $value }}
   {{template "file-section" $value}}
