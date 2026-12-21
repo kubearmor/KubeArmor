@@ -2,7 +2,7 @@
 # Copyright 2026 Authors of KubeArmor
 
 # Build the manager binary
-FROM golang:1.26.11@sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f AS builder
+FROM golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS builder
 
 WORKDIR /workspace
 # Copy the Go Modules manifests
@@ -31,7 +31,7 @@ COPY --from=builder /workspace/manager .
 ENTRYPOINT ["/manager"]
 
 # Build controller with ubi as base image
-FROM redhat/ubi10-minimal@sha256:3948fdfe71007909b37faf48c52eda28bfab7c4e440d6f4d4619422d06ceeb4c AS controller-ubi
+FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS controller-ubi
 
 ARG VERSION=latest
 
@@ -43,16 +43,10 @@ LABEL name="kubearmor-controller" \
       summary="kubearmor-controller container image based on redhat ubi" \
       description="kubearmor-controller container image based on redhat ubi"
 
-RUN microdnf -y update && \
-    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils && \
-    microdnf clean all
-
-RUN groupadd --gid 1000 default \
-  && useradd --uid 1000 --gid default --shell /bin/bash --create-home default
-      
 WORKDIR /
-COPY --from=builder --chown=default:default /workspace/manager .
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder --chown=1000:1000 /workspace/manager .
 COPY LICENSE /licenses/license.txt
 
-USER 1000
+USER 1000:1000
 ENTRYPOINT ["/manager"]

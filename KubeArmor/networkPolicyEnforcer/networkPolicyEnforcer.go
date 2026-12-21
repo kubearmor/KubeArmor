@@ -1012,7 +1012,15 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 
 	hasQuota := limit != "" && duration != ""
 
-	if !isPodPolicy || len(podIPv4s) > 0 {
+	// If the rule specifies CIDRs only for one address family, don't emit a
+	// CIDR-less (match-all) rule for the other family; it would otherwise
+	// apply the action to all traffic of that family.
+	// Quota rules ignore CIDRs, so they are unaffected.
+	hasCIDRs := len(ipv4CIDRs) > 0 || len(ipv6CIDRs) > 0
+	skipV4 := !hasQuota && hasCIDRs && len(ipv4CIDRs) == 0
+	skipV6 := !hasQuota && hasCIDRs && len(ipv6CIDRs) == 0
+
+	if !skipV4 && (!isPodPolicy || len(podIPv4s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table
 			buildRule("inet", "ip", ipv4CIDRs, podIPv4s)
@@ -1022,7 +1030,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		}
 	}
 
-	if !isPodPolicy || len(podIPv6s) > 0 {
+	if !skipV6 && (!isPodPolicy || len(podIPv6s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table.
 			// For Host policies with quotas, we only compile the global quota once in the IPv4/inet block above,
