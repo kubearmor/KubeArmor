@@ -481,6 +481,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					if cfg.Status.Phase == common.RUNNING {
 						common.OperatorConfigCrd = &cfg
 						if firstRun {
+							loadImagesOnRestart(&cfg.Spec)
 							go clusterWatcher.WatchRequiredResources()
 							firstRun = false
 						}
@@ -518,7 +519,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					// update configmap only if it's operating crd
 					if common.OperatorConfigCrd != nil && cfg.Name == common.OperatorConfigCrd.Name {
 						configChanged := UpdateConfigMapData(&cfg.Spec)
-						imageUpdated := UpdateImages(&cfg.Spec)
+						imageUpdated := takeUpdatedImages(&cfg.Spec)
 						controllerPortUpdated := utils.UpdateControllerPort(&cfg.Spec)
 						relayEnvUpdated := UpdatedKubearmorRelayEnv(&cfg.Spec)
 						seccompEnabledUpdated := UpdatedSeccomp(&cfg.Spec)
@@ -1157,6 +1158,30 @@ func UpdateResourceRequirementsIfDefinedAndUpdated(common *corev1.ResourceRequir
 		return true
 	}
 	return false
+}
+
+// pendingImages are the components whose settings were loaded when the operator
+// restarted, but not yet applied to the existing daemonsets and deployments.
+var pendingImages []string
+
+// loadImagesOnRestart loads the component settings (images, tolerations, etc.) of
+// an already running config, so that a daemonset created before the first informer
+// resync doesn't miss them. The existing resources are updated on that resync.
+func loadImagesOnRestart(config *opv1.KubeArmorConfigSpec) {
+	pendingImages = UpdateImages(config)
+}
+
+// takeUpdatedImages returns the components to update: those changed in config and
+// those still pending from loadImagesOnRestart.
+func takeUpdatedImages(config *opv1.KubeArmorConfigSpec) []string {
+	updated := UpdateImages(config)
+	for _, img := range pendingImages {
+		if !slices.Contains(updated, img) {
+			updated = append(updated, img)
+		}
+	}
+	pendingImages = nil
+	return updated
 }
 
 func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {

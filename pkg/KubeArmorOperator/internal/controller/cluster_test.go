@@ -339,3 +339,27 @@ func TestDaemonsetTolerationsOnCreate(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadImagesOnRestart(t *testing.T) {
+	origTolerations := common.KubeArmorTolerations
+	t.Cleanup(func() {
+		common.KubeArmorTolerations = origTolerations
+		pendingImages = nil
+	})
+
+	// settle the other fields, so that only the tolerations are reported below
+	cfg := &opv1.KubeArmorConfigSpec{}
+	UpdateImages(cfg)
+
+	expected := []corev1.Toleration{{Key: "agent", Operator: corev1.TolerationOpExists}}
+	cfg.KubeArmorImage.Tolerations = expected
+	loadImagesOnRestart(cfg)
+
+	// a daemonset created before the first resync has the tolerations
+	ds := generateDaemonset("kubearmor-test", "bpf", "containerd", "run_containerd_containerd.sock", "", "yes", "yes", "no", true, "no")
+	assert.Equal(t, expected, ds.Spec.Template.Spec.Tolerations)
+
+	// existing resources are still updated on the first resync, and only then
+	assert.Equal(t, []string{"kubearmor"}, takeUpdatedImages(cfg))
+	assert.Empty(t, takeUpdatedImages(cfg))
+}
