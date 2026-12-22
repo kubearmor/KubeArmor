@@ -22,6 +22,8 @@ import (
 // == AppArmor Enforcer == //
 // ======================= //
 
+var appArmorDir = "/etc/apparmor.d/"
+
 // AppArmorEnforcer Structure
 type AppArmorEnforcer struct {
 	// logs
@@ -292,10 +294,13 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 			}
 
 			ae.Logger.Printf("Removed %s from the pod list of the AppArmor profile (%s, %d)", podName, profileName, len(ae.AppArmorProfiles[profileName]))
-			return true
+			if len(ae.AppArmorProfiles[profileName]) > 0 {
+				return true
+			}
+		} else {
+			ae.Logger.Warnf("Unable to find %s from the AppArmor profiles", profileName)
+			return false
 		}
-		ae.Logger.Warnf("Unable to find %s from the AppArmor profiles", profileName)
-		return false
 	}
 
 	// this path is expected to have a single component "apparmor-profile"
@@ -305,17 +310,39 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 		return false
 	}
 
-	if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	if _, err := os.Stat(filepath.Clean(appArmorDir + profileName)); err != nil {
 		ae.Logger.Warnf("Unable to find the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	}
 
-	if content, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	if content, err := os.ReadFile(filepath.Clean(appArmorDir + profileName)); err != nil {
 		ae.Logger.Warnf("Unable to read the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	} else if !strings.Contains(string(content), "KubeArmor") {
 		ae.Logger.Warnf("Unable to unregister the AppArmor profile (%s) (out-of-control)", profileName)
 		return false
+	}
+
+	// On normal pod deletion when no pods remain, unload and remove the profile file.
+	if podName != "" {
+		profilePath := filepath.Clean(appArmorDir + profileName)
+		if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-R", profilePath}); err != nil {
+			ae.Logger.Warnf("Unable to detach the AppArmor profile (%s, %s)", profileName, err.Error())
+			return false
+		}
+
+		if err := kl.RemoveSafe(profilePath); err != nil {
+			ae.Logger.Warnf("Unable to remove the AppArmor profile (%s, %s)", profileName, err.Error())
+			return false
+		}
+
+		delete(ae.AppArmorProfiles, profileName)
+		ae.AppArmorPrivilegedProfilesLock.Lock()
+		delete(ae.AppArmorPrivilegedProfiles, profileName)
+		ae.AppArmorPrivilegedProfilesLock.Unlock()
+
+		ae.Logger.Printf("Unregistered and removed the AppArmor profile (%s)", profileName)
+		return true
 	}
 
 	var newProfile string
@@ -498,6 +525,14 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorHostProfile() bool {
 
 // UpdateAppArmorProfile Function
 func (ae *AppArmorEnforcer) UpdateAppArmorProfile(endPoint tp.EndPoint, appArmorProfile string, securityPolicies []tp.SecurityPolicy) {
+	ae.AppArmorProfilesLock.Lock()
+	defer ae.AppArmorProfilesLock.Unlock()
+
+	if cfg.GlobalCfg.K8sEnv {
+		if pods, ok := ae.AppArmorProfiles[appArmorProfile]; !ok || len(pods) == 0 {
+			return
+		}
+	}
 
 	/* For privileged profiles, we maintain a separate map so that privileged pods
 	   are identified separately and their profiles are generated accordingly
