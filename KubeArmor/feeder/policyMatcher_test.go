@@ -68,7 +68,7 @@ func TestIsMonitoredSyscall(t *testing.T) {
 		}
 	}
 
-	unmonitored := []string{"chmod", "fchmod", "fchmodat", "kill", "rename", "truncate", ""}
+	unmonitored := []string{"chmod", "fchmod", "fchmodat", "kill", "rename", "truncate", "umount", ""}
 	for _, s := range unmonitored {
 		if isMonitoredSyscall(s) {
 			t.Errorf("expected %q to be flagged as an unmonitored syscall", s)
@@ -144,7 +144,7 @@ func TestUpdateSecurityPoliciesWarnsUnmonitoredSyscalls(t *testing.T) {
 				Spec: tp.SecuritySpec{
 					Syscalls: tp.SyscallsType{
 						MatchSyscalls: []tp.SyscallMatchType{
-							{Syscalls: []string{"rename", "truncate"}},
+							{Syscalls: []string{"rename", "truncate", "umount"}},
 						},
 					},
 				},
@@ -155,8 +155,17 @@ func TestUpdateSecurityPoliciesWarnsUnmonitoredSyscalls(t *testing.T) {
 	fd.UpdateSecurityPolicies("ADDED", endPoint)
 	warnings := drainWarnings(msgCh)
 
-	if len(warnings) != 2 {
-		t.Fatalf("expected 2 warnings (rename, truncate), got %d: %v", len(warnings), warnings)
+	if len(warnings) != 3 {
+		t.Fatalf("expected 3 warnings (rename, truncate, umount), got %d: %v", len(warnings), warnings)
+	}
+	umountWarned := false
+	for _, w := range warnings {
+		if strings.Contains(w, "audit-unmonitored-pod") && strings.Contains(w, `"umount"`) {
+			umountWarned = true
+		}
+	}
+	if !umountWarned {
+		t.Errorf("expected warning for unmonitored syscall %q, got: %v", "umount", warnings)
 	}
 	for _, w := range warnings {
 		if strings.Contains(w, "audit-monitored-only") {
