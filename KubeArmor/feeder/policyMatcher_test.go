@@ -4,6 +4,7 @@
 package feeder
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -205,5 +206,59 @@ func TestUpdateMatchedPolicyFromSourcePrecedence(t *testing.T) {
 					got.Type, got.PolicyName, got.Action, tt.wantType, tt.wantPolicyName, tt.wantAction)
 			}
 		})
+	}
+}
+
+func TestUpdateMatchedPolicyNetworkBlockSetsATags(t *testing.T) {
+	fd := &Feeder{
+		SecurityPolicies:     make(map[string]tp.MatchPolicies),
+		SecurityPoliciesLock: new(sync.RWMutex),
+		DefaultPostures:      make(map[string]tp.DefaultPosture),
+		DefaultPosturesLock:  new(sync.RWMutex),
+	}
+
+	tags := []string{"MITRE", "Network"}
+	policy := tp.SecurityPolicy{
+		Metadata: map[string]string{
+			"namespaceName": "default",
+			"policyName":    "block-tcp",
+		},
+		Spec: tp.SecuritySpec{
+			Tags:     tags,
+			Severity: 5,
+			Action:   "Block",
+			Network: tp.NetworkType{
+				MatchProtocols: []tp.NetworkProtocolType{
+					{Protocol: "tcp", Action: "Block"},
+				},
+			},
+		},
+	}
+
+	fd.UpdateSecurityPolicies("ADDED", tp.EndPoint{
+		NamespaceName:    "default",
+		EndPointName:     "test-pod",
+		SecurityPolicies: []tp.SecurityPolicy{policy},
+	})
+
+	log := tp.Log{
+		NamespaceName: "default",
+		PodName:       "test-pod",
+		Operation:     "Network",
+		Resource:      "domain=AF_INET type=SOCK_STREAM|SOCK_NONBLOCK protocol=6",
+		Result:        "Permission denied",
+		PolicyEnabled: tp.KubeArmorPolicyEnabled,
+	}
+
+	got := fd.UpdateMatchedPolicy(log)
+
+	if got.Type != "MatchedPolicy" || got.PolicyName != "block-tcp" || got.Action != "Block" {
+		t.Fatalf("unexpected match result: Type=%q PolicyName=%q Action=%q", got.Type, got.PolicyName, got.Action)
+	}
+	if got.Tags != "MITRE,Network" {
+		t.Errorf("got Tags=%q, want %q", got.Tags, "MITRE,Network")
+	}
+	if !slices.Equal(got.ATags, tags) {
+		t.Errorf("got ATags=%v, want %v", got.ATags, tags)
 	}
 }

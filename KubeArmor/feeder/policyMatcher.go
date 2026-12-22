@@ -1845,6 +1845,7 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 
 							if len(secPolicy.Tags) > 0 {
 								log.Tags = strings.Join(secPolicy.Tags[:], ",")
+								log.ATags = secPolicy.Tags
 							}
 
 							if len(secPolicy.Message) > 0 {
@@ -1973,6 +1974,7 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 
 						if len(secPolicy.Tags) > 0 {
 							log.Tags = strings.Join(secPolicy.Tags[:], ",")
+							log.ATags = secPolicy.Tags
 						}
 
 						if len(secPolicy.Message) > 0 {
@@ -2168,6 +2170,7 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 
 								if len(secPolicy.Tags) > 0 {
 									log.Tags = strings.Join(secPolicy.Tags[:], ",")
+									log.ATags = secPolicy.Tags
 								}
 
 								if len(secPolicy.Message) > 0 {
@@ -2294,6 +2297,7 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 						log.Severity = secPolicy.Severity
 						if len(secPolicy.Tags) > 0 {
 							log.Tags = strings.Join(secPolicy.Tags[:], ",")
+							log.ATags = secPolicy.Tags
 						}
 
 						if len(secPolicy.Message) > 0 {
