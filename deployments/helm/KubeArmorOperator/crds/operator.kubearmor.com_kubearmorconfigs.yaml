@@ -279,6 +279,10 @@ spec:
                 additionalProperties:
                   type: string
                 type: object
+              globalPriorityClassName:
+                description: GlobalPriorityClassName is used for components without
+                  their own priorityClassName
+                type: string
               globalTolerations:
                 items:
                   description: |-
@@ -514,6 +518,11 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName of the component's pods, overrides globalPriorityClassName.
+                      It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+                    type: string
                   resources:
                     description: ResourceRequirements describes the compute resource
                       requirements.
@@ -809,6 +818,11 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName of the component's pods, overrides globalPriorityClassName.
+                      It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+                    type: string
                   resources:
                     description: ResourceRequirements describes the compute resource
                       requirements.
@@ -1104,6 +1118,11 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName of the component's pods, overrides globalPriorityClassName.
+                      It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+                    type: string
                   resources:
                     description: ResourceRequirements describes the compute resource
                       requirements.
@@ -1399,6 +1418,11 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName of the component's pods, overrides globalPriorityClassName.
+                      It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+                    type: string
                   resources:
                     description: ResourceRequirements describes the compute resource
                       requirements.
@@ -1694,6 +1718,11 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName of the component's pods, overrides globalPriorityClassName.
+                      It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+                    type: string
                   resources:
                     description: ResourceRequirements describes the compute resource
                       requirements.

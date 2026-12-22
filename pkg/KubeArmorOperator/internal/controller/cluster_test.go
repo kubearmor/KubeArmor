@@ -303,3 +303,51 @@ func TestUpdateImagesWithImageAndResources(t *testing.T) {
 	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", common.KubeArmorImage)
 	assert.Equal(t, expectedRes, common.KubeArmorResources)
 }
+
+func TestPriorityClassName(t *testing.T) {
+	origGlobal := common.GlobalPriorityClassName
+	origKubeArmor := common.KubeArmorPriorityClassName
+	origRelay := common.KubeArmorRelayPriorityClassName
+	origController := common.KubeArmorControllerPriorityClassName
+	t.Cleanup(func() {
+		common.GlobalPriorityClassName = origGlobal
+		common.KubeArmorPriorityClassName = origKubeArmor
+		common.KubeArmorRelayPriorityClassName = origRelay
+		common.KubeArmorControllerPriorityClassName = origController
+	})
+
+	genDaemonsetPriority := func() string {
+		ds := generateDaemonset("kubearmor-test", "bpf", "containerd", "run_containerd_containerd.sock", "", "yes", "yes", "no", true, "no")
+		return ds.Spec.Template.Spec.PriorityClassName
+	}
+
+	// settle the other fields, so that only priority class changes are reported below
+	cfg := &opv1.KubeArmorConfigSpec{}
+	UpdateImages(cfg)
+	assert.Empty(t, UpdateImages(cfg))
+	assert.Empty(t, genDaemonsetPriority())
+
+	// global value applies to every component
+	cfg.GlobalPriorityClassName = "global"
+	assert.ElementsMatch(t, []string{"kubearmor", "init", "relay", "controller"}, UpdateImages(cfg))
+	assert.Equal(t, "global", genDaemonsetPriority())
+	assert.Equal(t, "global", resolvePriorityClassName(common.KubeArmorRelayPriorityClassName))
+	assert.Equal(t, "global", resolvePriorityClassName(common.KubeArmorControllerPriorityClassName))
+
+	// component value overrides the global one, for that component only
+	cfg.KubeArmorImage.PriorityClassName = "system-node-critical"
+	assert.Equal(t, []string{"kubearmor"}, UpdateImages(cfg))
+	assert.Equal(t, "system-node-critical", genDaemonsetPriority())
+	assert.Equal(t, "global", resolvePriorityClassName(common.KubeArmorRelayPriorityClassName))
+
+	cfg.KubeArmorRelayImage.PriorityClassName = "relay"
+	assert.Equal(t, []string{"relay"}, UpdateImages(cfg))
+	cfg.KubeArmorControllerImage.PriorityClassName = "controller"
+	assert.Equal(t, []string{"controller"}, UpdateImages(cfg))
+
+	// removing the values clears them
+	UpdateImages(&opv1.KubeArmorConfigSpec{})
+	assert.Empty(t, genDaemonsetPriority())
+	assert.Empty(t, resolvePriorityClassName(common.KubeArmorRelayPriorityClassName))
+	assert.Empty(t, resolvePriorityClassName(common.KubeArmorControllerPriorityClassName))
+}

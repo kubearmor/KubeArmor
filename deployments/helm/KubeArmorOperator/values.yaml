@@ -46,6 +46,9 @@ kubearmorOperator:
   args: []
   # https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
   tolerations: []
+  # priority class of the operator pod. For the components deployed by the operator,
+  # use kubearmorConfig.globalPriorityClassName
+  priorityClassName: ""
   resources: {} 
   podLabels: {}
   podAnnotations: {}

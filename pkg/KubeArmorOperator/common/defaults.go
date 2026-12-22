@@ -97,10 +97,11 @@ var (
 	ConfigDropResourceFromProcessLogs string = "dropResourceFromProcessLogs"
 	ConfigArgMatching                 string = "matchArgs"
 
-	GlobalImagePullSecrets []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
-	GlobalTolerations      []corev1.Toleration           = []corev1.Toleration{}
-	GlobalNodeSelectors                                  = map[string]string{}
-	GlobalEnv                                            = []corev1.EnvVar{}
+	GlobalImagePullSecrets  []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
+	GlobalTolerations       []corev1.Toleration           = []corev1.Toleration{}
+	GlobalPriorityClassName string                        = ""
+	GlobalNodeSelectors                                   = map[string]string{}
+	GlobalEnv                                             = []corev1.EnvVar{}
 	//KubearmorRelayEnvVariables
 
 	EnableStdOutAlerts string = "enableStdOutAlerts"
@@ -114,13 +115,14 @@ var (
 		"-procfsMount=/host/procfs",
 		"-tlsEnabled=false",
 	}
-	KubeArmorImage            string                        = "docker.io/kubearmor/kubearmor:stable"
-	KubeArmorImagePullPolicy  string                        = "Always"
-	KubeArmorImagePullSecrets []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
-	KubeArmorTolerations      []corev1.Toleration           = []corev1.Toleration{}
-	KubeArmorNodeSelector                                   = map[string]string{}
-	KubeArmorEnv                                            = []corev1.EnvVar{}
-	KubeArmorResources        corev1.ResourceRequirements   = corev1.ResourceRequirements{}
+	KubeArmorImage             string                        = "docker.io/kubearmor/kubearmor:stable"
+	KubeArmorImagePullPolicy   string                        = "Always"
+	KubeArmorImagePullSecrets  []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
+	KubeArmorTolerations       []corev1.Toleration           = []corev1.Toleration{}
+	KubeArmorPriorityClassName string                        = ""
+	KubeArmorNodeSelector                                    = map[string]string{}
+	KubeArmorEnv                                             = []corev1.EnvVar{}
+	KubeArmorResources         corev1.ResourceRequirements   = corev1.ResourceRequirements{}
 
 	KubeArmorInitName             string                        = "kubearmor-init"
 	KubeArmorInitArgs             []string                      = []string{}
@@ -135,13 +137,14 @@ var (
 	KubeArmorRelayArgs []string = []string{
 		"-tlsEnabled=false",
 	}
-	KubeArmorRelayImage            string                        = "docker.io/kubearmor/kubearmor-relay-server:latest"
-	KubeArmorRelayImagePullPolicy  string                        = "Always"
-	KubeArmorRelayImagePullSecrets []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
-	KubeArmorRelayTolerations      []corev1.Toleration           = []corev1.Toleration{}
-	KubeArmorRelayNodeSelector                                   = map[string]string{}
-	KubeArmorRelayEnv                                            = []corev1.EnvVar{}
-	KubeArmorRelayResources        corev1.ResourceRequirements   = corev1.ResourceRequirements{}
+	KubeArmorRelayImage             string                        = "docker.io/kubearmor/kubearmor-relay-server:latest"
+	KubeArmorRelayImagePullPolicy   string                        = "Always"
+	KubeArmorRelayImagePullSecrets  []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
+	KubeArmorRelayTolerations       []corev1.Toleration           = []corev1.Toleration{}
+	KubeArmorRelayPriorityClassName string                        = ""
+	KubeArmorRelayNodeSelector                                    = map[string]string{}
+	KubeArmorRelayEnv                                             = []corev1.EnvVar{}
+	KubeArmorRelayResources         corev1.ResourceRequirements   = corev1.ResourceRequirements{}
 
 	KubeArmorControllerName string   = "kubearmor-controller"
 	KubeArmorControllerArgs []string = []string{
@@ -153,6 +156,7 @@ var (
 	KubeArmorControllerImagePullPolicy    string                        = "Always"
 	KubeArmorControllerImagePullSecrets   []corev1.LocalObjectReference = []corev1.LocalObjectReference{}
 	KubeArmorControllerTolerations        []corev1.Toleration           = []corev1.Toleration{}
+	KubeArmorControllerPriorityClassName  string                        = ""
 	KubeArmorControllerWebhookServiceName                               = "kubearmor-controller-webhook-service"
 	KubeArmorControllerNodeSelector                                     = map[string]string{}
 	KubeArmorControllerEnv                                              = []corev1.EnvVar{}

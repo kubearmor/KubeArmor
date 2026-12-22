@@ -144,6 +144,15 @@ func resolveResources(custom, fallback corev1.ResourceRequirements) corev1.Resou
 	return fallback
 }
 
+// resolvePriorityClassName returns the component's priority class if set,
+// otherwise the global one.
+func resolvePriorityClassName(component string) string {
+	if component != "" {
+		return component
+	}
+	return common.GlobalPriorityClassName
+}
+
 func (clusterWatcher *ClusterWatcher) checkJobStatus(job, runtime, nodename string) {
 	defer func() {
 		clusterWatcher.Log.Infof("checkJobStatus completed for job: %s", job)
@@ -586,6 +595,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					if len(ds.Spec.Template.Spec.Tolerations) < 1 {
 						utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &ds.Spec.Template.Spec.Tolerations)
 					}
+					ds.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorPriorityClassName)
 
 					// update with globalNodeSelector
 					AddOrUpdateNodeSelector(ds.Spec.Template.Spec.NodeSelector, common.GlobalNodeSelectors)
@@ -664,6 +674,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 				if len(relay.Spec.Template.Spec.Tolerations) < 1 {
 					utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &relay.Spec.Template.Spec.Tolerations)
 				}
+				relay.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorRelayPriorityClassName)
 
 				// update with globalNodeSelector
 				AddOrUpdateNodeSelector(relay.Spec.Template.Spec.NodeSelector, common.GlobalNodeSelectors)
@@ -711,6 +722,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 				if len(controller.Spec.Template.Spec.Tolerations) < 1 {
 					utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &controller.Spec.Template.Spec.Tolerations)
 				}
+				controller.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorControllerPriorityClassName)
 				containers := &controller.Spec.Template.Spec.Containers
 				for i, container := range *containers {
 					if container.Name == "manager" {
@@ -1125,6 +1137,16 @@ func UpdateTolerationsIfDefinedAndUpdated(common *[]corev1.Toleration, in []core
 	return false
 }
 
+// UpdatePriorityClassNameIfUpdated also accepts an empty value, so that
+// removing the field from KubeArmorConfig clears the priority class.
+func UpdatePriorityClassNameIfUpdated(common *string, in string) bool {
+	if in != *common {
+		*common = in
+		return true
+	}
+	return false
+}
+
 func UpdateNRIAvailabilityIfDefinedAndUpdated(common *bool, in bool) bool {
 	if in != *common {
 		*common = in
@@ -1153,6 +1175,7 @@ func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 	changed = UpdateArgsIfDefinedAndUpdated(&common.KubeArmorArgs, config.KubeArmorImage.Args) || changed
 	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorImagePullSecrets, config.KubeArmorImage.ImagePullSecrets) || changed
 	changed = UpdateTolerationsIfDefinedAndUpdated(&common.KubeArmorTolerations, config.KubeArmorImage.Tolerations) || changed
+	changed = UpdatePriorityClassNameIfUpdated(&common.KubeArmorPriorityClassName, config.KubeArmorImage.PriorityClassName) || changed
 	changed = UpdateNRIAvailabilityIfDefinedAndUpdated(&common.NRIEnabled, config.EnableNRI) || changed
 	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.KubeArmorNodeSelector, config.KubeArmorImage.NodeSelector) || changed
 	changed = UpdateEnvIfDefinedAndUpdated(&common.KubeArmorEnv, config.KubeArmorImage.Env) || changed
@@ -1179,6 +1202,7 @@ func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 	changed = UpdateArgsIfDefinedAndUpdated(&common.KubeArmorRelayArgs, config.KubeArmorRelayImage.Args) || changed
 	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorRelayImagePullSecrets, config.KubeArmorRelayImage.ImagePullSecrets) || changed
 	changed = UpdateTolerationsIfDefinedAndUpdated(&common.KubeArmorRelayTolerations, config.KubeArmorRelayImage.Tolerations) || changed
+	changed = UpdatePriorityClassNameIfUpdated(&common.KubeArmorRelayPriorityClassName, config.KubeArmorRelayImage.PriorityClassName) || changed
 	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.KubeArmorRelayNodeSelector, config.KubeArmorRelayImage.NodeSelector) || changed
 	changed = UpdateEnvIfDefinedAndUpdated(&common.KubeArmorRelayEnv, config.KubeArmorRelayImage.Env) || changed
 	changed = UpdateResourceRequirementsIfDefinedAndUpdated(&common.KubeArmorRelayResources, config.KubeArmorRelayImage.Resources) || changed
@@ -1192,6 +1216,7 @@ func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 	changed = UpdateArgsIfDefinedAndUpdated(&common.KubeArmorControllerArgs, config.KubeArmorControllerImage.Args) || changed
 	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.KubeArmorControllerImagePullSecrets, config.KubeArmorControllerImage.ImagePullSecrets) || changed
 	changed = UpdateTolerationsIfDefinedAndUpdated(&common.KubeArmorControllerTolerations, config.KubeArmorControllerImage.Tolerations) || changed
+	changed = UpdatePriorityClassNameIfUpdated(&common.KubeArmorControllerPriorityClassName, config.KubeArmorControllerImage.PriorityClassName) || changed
 	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.KubeArmorControllerNodeSelector, config.KubeArmorControllerImage.NodeSelector) || changed
 	changed = UpdateEnvIfDefinedAndUpdated(&common.KubeArmorControllerEnv, config.KubeArmorControllerImage.Env) || changed
 	changed = UpdateResourceRequirementsIfDefinedAndUpdated(&common.KubeArmorControllerResources, config.KubeArmorControllerImage.Resources) || changed
@@ -1199,9 +1224,10 @@ func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 		updatedImages = append(updatedImages, "controller")
 	}
 
-	// global imagePullSecrets / tolerations / nodeSelector / env
+	// global imagePullSecrets / tolerations / priorityClassName / nodeSelector / env
 	changed = UpdateImagePullSecretsIfDefinedAndUpdated(&common.GlobalImagePullSecrets, config.GloabalImagePullSecrets)
 	changed = UpdateTolerationsIfDefinedAndUpdated(&common.GlobalTolerations, config.GlobalTolerations) || changed
+	changed = UpdatePriorityClassNameIfUpdated(&common.GlobalPriorityClassName, config.GlobalPriorityClassName) || changed
 	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.GlobalNodeSelectors, config.GlobalNodeSelector) || changed
 	changed = UpdateEnvIfDefinedAndUpdated(&common.GlobalEnv, config.GlobalEnv) || changed
 	if changed {
