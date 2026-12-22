@@ -211,6 +211,9 @@ func TestUpdateMatchedPolicyFromSourcePrecedence(t *testing.T) {
 
 func TestUpdateMatchedPolicyNetworkBlockSetsATags(t *testing.T) {
 	fd := &Feeder{
+		BaseFeeder: BaseFeeder{
+			EnforcerLock: new(sync.RWMutex),
+		},
 		SecurityPolicies:     make(map[string]tp.MatchPolicies),
 		SecurityPoliciesLock: new(sync.RWMutex),
 		DefaultPostures:      make(map[string]tp.DefaultPosture),
@@ -229,7 +232,7 @@ func TestUpdateMatchedPolicyNetworkBlockSetsATags(t *testing.T) {
 			Action:   "Block",
 			Network: tp.NetworkType{
 				MatchProtocols: []tp.NetworkProtocolType{
-					{Protocol: "tcp", Action: "Block"},
+					{Protocol: "tcp", Action: "Block", Tags: tags},
 				},
 			},
 		},
@@ -244,8 +247,9 @@ func TestUpdateMatchedPolicyNetworkBlockSetsATags(t *testing.T) {
 	log := tp.Log{
 		NamespaceName: "default",
 		PodName:       "test-pod",
+		ContainerID:   "test-container-id",
 		Operation:     "Network",
-		Resource:      "domain=AF_INET type=SOCK_STREAM|SOCK_NONBLOCK protocol=6",
+		Resource:      "domain=AF_INET type=SOCK_STREAM|SOCK_NONBLOCK protocol=TCP",
 		Result:        "Permission denied",
 		PolicyEnabled: tp.KubeArmorPolicyEnabled,
 	}
