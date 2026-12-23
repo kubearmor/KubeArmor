@@ -616,6 +616,7 @@ func appArmorOptionsForContainer(container corev1.Container) tp.AppArmorProfileO
 		opts.Privileged = true
 		opts.AllowMount = true
 		opts.AllowPtrace = true
+		opts.AllowBPF = true
 		return opts
 	}
 	if container.SecurityContext.Capabilities != nil {
@@ -625,10 +626,13 @@ func appArmorOptionsForContainer(container corev1.Container) tp.AppArmorProfileO
 			case "ALL":
 				opts.AllowMount = true
 				opts.AllowPtrace = true
+				opts.AllowBPF = true
 			case "SYS_ADMIN":
 				opts.AllowMount = true
 			case "SYS_PTRACE":
 				opts.AllowPtrace = true
+			case "BPF":
+				opts.AllowBPF = true
 			}
 		}
 	}
@@ -894,7 +898,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
 			}
-			if opts.Privileged || opts.AllowMount || opts.AllowPtrace {
+			if opts != (tp.AppArmorProfileOptions{}) {
 				pod.AppArmorProfileOptions[profileName] = opts
 			}
 		}

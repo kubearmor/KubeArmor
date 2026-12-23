@@ -5,7 +5,7 @@ package enforcer
 
 // ProfileHeader contain sAppArmor Profile/SubProfile header config
 type ProfileHeader struct {
-	File, Network, Capabilities, Privileged, AllowMount, AllowPtrace bool
+	File, Network, Capabilities, Privileged, AllowMount, AllowPtrace, AllowBPF bool
 }
 
 // Init sets the presence of Entity headers to true by default
@@ -16,6 +16,7 @@ func (h *ProfileHeader) Init() {
 	h.Privileged = false
 	h.AllowMount = false
 	h.AllowPtrace = false
+	h.AllowBPF = false
 }
 
 // RuleConfig contains details for individual apparmor rules
@@ -137,7 +138,13 @@ profile {{.Name}} flags=(attach_disconnected,mediate_deleted) {
 	
 	deny /sys/[^f]*/** wklx,
 	deny /sys/f[^s]*/** wklx,
+	{{ if .AllowBPF }}
+	deny /sys/fs/[^bc]*/** wklx,
+	deny /sys/fs/b[^p]*/** wklx,
+	deny /sys/fs/bp[^f]*/** wklx,
+	{{ else }}
 	deny /sys/fs/[^c]*/** wklx,
+	{{ end }}
 	deny /sys/fs/c[^g]*/** wklx,
 	deny /sys/fs/cg[^r]*/** wklx,
 	deny /sys/firmware/efi/efivars/** rwklx,

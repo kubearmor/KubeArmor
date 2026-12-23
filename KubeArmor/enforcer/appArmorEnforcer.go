@@ -27,6 +27,9 @@ type AppArmorEnforcer struct {
 	// logs
 	Logger *fd.Feeder
 
+	// default privileged profile
+	ApparmorDefaultPrivileged string
+
 	// host profile
 	HostProfile string
 
@@ -40,6 +43,10 @@ type AppArmorEnforcer struct {
 
 	// Regex used to get profile Names
 	rgx *regexp.Regexp
+
+	// optional overrides for unit testing without touching /etc/apparmor.d
+	profileDir    string
+	reloadProfile func(profilePath string) error
 }
 
 // NewAppArmorEnforcer Function
@@ -48,6 +55,9 @@ func NewAppArmorEnforcer(node tp.Node, logger *fd.Feeder) *AppArmorEnforcer {
 
 	// logs
 	ae.Logger = logger
+
+	// default privileged profile
+	ae.ApparmorDefaultPrivileged = defaultPrivilegedProfileTemplate
 
 	// host profile
 	ae.HostProfile = ""
@@ -164,6 +174,92 @@ func (ae *AppArmorEnforcer) profileOptionsFor(profileName string) tp.AppArmorPro
 	return ae.AppArmorProfileOptions[profileName]
 }
 
+func (ae *AppArmorEnforcer) setProfileOptions(profileName string, opts tp.AppArmorProfileOptions) {
+	ae.AppArmorProfileOptionsLock.Lock()
+	defer ae.AppArmorProfileOptionsLock.Unlock()
+
+	if opts != (tp.AppArmorProfileOptions{}) {
+		ae.AppArmorProfileOptions[profileName] = opts
+		return
+	}
+	delete(ae.AppArmorProfileOptions, profileName)
+}
+
+func (ae *AppArmorEnforcer) profileFilePath(profileName string) string {
+	dir := ae.profileDir
+	if dir == "" {
+		dir = "/etc/apparmor.d"
+	}
+	return filepath.Clean(filepath.Join(dir, profileName))
+}
+
+func (ae *AppArmorEnforcer) reloadAppArmorProfile(profilePath string) error {
+	if ae.reloadProfile != nil {
+		return ae.reloadProfile(profilePath)
+	}
+	return kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-r", "-W", profilePath})
+}
+
+const defaultPrivilegedProfileTemplate = `## == Managed by KubeArmor == ##
+#include <tunables/global>
+
+profile apparmor-default flags=(attach_disconnected,mediate_deleted) {
+## == PRE START == ##
+` + AppArmorPrivilegedPreStart + `
+## == PRE END == ##
+
+## == POLICY START == ##
+## == POLICY END == ##
+
+## == POST START == ##
+` + AppArmorPrivilegedPostStart + `
+## == POST END == ##
+}
+`
+
+func (ae *AppArmorEnforcer) writeAndLoadDefaultProfile(profileName string, opts tp.AppArmorProfileOptions) bool {
+	var newProfile string
+	if opts.Privileged {
+		tmpl := ae.ApparmorDefaultPrivileged
+		if tmpl == "" {
+			tmpl = defaultPrivilegedProfileTemplate
+		}
+		newProfile = strings.ReplaceAll(tmpl, "apparmor-default", profileName)
+	} else {
+		var err error
+		newProfile, err = ae.RenderDefaultAppArmorProfile(profileName, opts)
+		if err != nil {
+			ae.Logger.Warnf("Unable to render the AppArmor profile (%s, %s)", profileName, err.Error())
+			return false
+		}
+	}
+
+	profilePath := ae.profileFilePath(profileName)
+	newFile, err := os.Create(profilePath)
+	if err != nil {
+		ae.Logger.Warnf("Unable to create the AppArmor profile (%s, %s)", profileName, err.Error())
+		return false
+	}
+
+	if _, err := newFile.WriteString(newProfile); err != nil {
+		ae.Logger.Warnf("Unable to initialize the AppArmor profile (%s, %s)", profileName, err.Error())
+		_ = newFile.Close()
+		return false
+	}
+
+	if err := newFile.Close(); err != nil {
+		ae.Logger.Warnf("Unable to close the AppArmor profile (%s, %s)", profileName, err.Error())
+		return false
+	}
+
+	if err := ae.reloadAppArmorProfile(profilePath); err != nil {
+		ae.Logger.Warnf("Unable to register the AppArmor profile (%s, %s)", profileName, err.Error())
+		return false
+	}
+
+	return true
+}
+
 // RegisterAppArmorProfile registers an AppArmor profile with targeted relaxations.
 func (ae *AppArmorEnforcer) RegisterAppArmorProfile(podName, profileName string, opts tp.AppArmorProfileOptions) bool {
 	// skip if AppArmorEnforcer is not active
@@ -181,8 +277,9 @@ func (ae *AppArmorEnforcer) RegisterAppArmorProfile(podName, profileName string,
 		return false
 	}
 
-	if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + profileName)); err == nil {
-		if content, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	profilePath := ae.profileFilePath(profileName)
+	if _, err := os.Stat(profilePath); err == nil {
+		if content, err := os.ReadFile(profilePath); err != nil {
 			ae.Logger.Warnf("Unable to register the AppArmor profile (%s, %s))", profileName, err.Error())
 			return false
 		} else if !strings.Contains(string(content), "KubeArmor") {
@@ -195,47 +292,28 @@ func (ae *AppArmorEnforcer) RegisterAppArmorProfile(podName, profileName string,
 			ae.AppArmorProfiles[profileName] = append(ae.AppArmorProfiles[profileName], podName)
 			ae.Logger.Printf("Added %s into the pod list of the AppArmor profile (%s, %d)", podName, profileName, len(ae.AppArmorProfiles[profileName]))
 		}
+		if ae.profileOptionsFor(profileName) != opts {
+			if !ae.writeAndLoadDefaultProfile(profileName, opts) {
+				return false
+			}
+			ae.setProfileOptions(profileName, opts)
+			if opts.Privileged {
+				ae.Logger.Printf("Added an AppArmor profile for a privileged container (%s, %s)", podName, profileName)
+			}
+		}
 		return true
 	}
 
-	// generate a profile rendered from BaseTemplate with targeted options
-	newProfile, err := ae.RenderDefaultAppArmorProfile(profileName, opts)
-	if err != nil {
-		ae.Logger.Warnf("Unable to render the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
 	if opts.Privileged {
 		ae.Logger.Printf("Added an AppArmor profile for a privileged container (%s, %s)", podName, profileName)
 	}
 
-	newFile, err := os.Create(filepath.Clean("/etc/apparmor.d/" + profileName))
-	if err != nil {
-		ae.Logger.Warnf("Unable to create the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if _, err := newFile.WriteString(newProfile); err != nil {
-		ae.Logger.Warnf("Unable to initialize the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if err := newFile.Close(); err != nil {
-		ae.Logger.Warnf("Unable to close the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-r", "-W", "/etc/apparmor.d/" + profileName}); err != nil {
-		ae.Logger.Warnf("Unable to register the AppArmor profile (%s, %s)", profileName, err.Error())
+	if !ae.writeAndLoadDefaultProfile(profileName, opts) {
 		return false
 	}
 
 	ae.AppArmorProfiles[profileName] = []string{podName}
-
-	ae.AppArmorProfileOptionsLock.Lock()
-	if opts.Privileged || opts.AllowMount || opts.AllowPtrace {
-		ae.AppArmorProfileOptions[profileName] = opts
-	}
-	ae.AppArmorProfileOptionsLock.Unlock()
+	ae.setProfileOptions(profileName, opts)
 
 	ae.Logger.Printf("Registered the AppArmor profile (%s)", profileName)
 
@@ -261,7 +339,18 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 				}
 			}
 
-			ae.Logger.Printf("Removed %s from the pod list of the AppArmor profile (%s, %d)", podName, profileName, len(ae.AppArmorProfiles[profileName]))
+			remaining := len(ae.AppArmorProfiles[profileName])
+			ae.Logger.Printf("Removed %s from the pod list of the AppArmor profile (%s, %d)", podName, profileName, remaining)
+			if remaining == 0 {
+				delete(ae.AppArmorProfiles, profileName)
+				ae.setProfileOptions(profileName, tp.AppArmorProfileOptions{})
+				if !strings.Contains(profileName, "/") && !strings.Contains(profileName, "\\") && !strings.Contains(profileName, "..") {
+					profilePath := ae.profileFilePath(profileName)
+					if content, err := os.ReadFile(profilePath); err == nil && strings.Contains(string(content), "KubeArmor") {
+						ae.writeAndLoadDefaultProfile(profileName, tp.AppArmorProfileOptions{})
+					}
+				}
+			}
 			return true
 		}
 		ae.Logger.Warnf("Unable to find %s from the AppArmor profiles", profileName)
@@ -275,12 +364,13 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 		return false
 	}
 
-	if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	profilePath := ae.profileFilePath(profileName)
+	if _, err := os.Stat(profilePath); err != nil {
 		ae.Logger.Warnf("Unable to find the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	}
 
-	if content, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + profileName)); err != nil {
+	if content, err := os.ReadFile(profilePath); err != nil {
 		ae.Logger.Warnf("Unable to read the AppArmor profile (%s, %s)", profileName, err.Error())
 		return false
 	} else if !strings.Contains(string(content), "KubeArmor") {
@@ -288,37 +378,12 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 		return false
 	}
 
-	newProfile, err := ae.RenderDefaultAppArmorProfile(profileName, opts)
-	if err != nil {
-		ae.Logger.Warnf("Unable to render the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	newFile, err := os.Create(filepath.Clean("/etc/apparmor.d/" + profileName))
-	if err != nil {
-		ae.Logger.Warnf("Unable to open the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if _, err := newFile.WriteString(newProfile); err != nil {
-		ae.Logger.Warnf("Unable to reset the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if err := newFile.Close(); err != nil {
-		ae.Logger.Warnf("Unable to close the AppArmor profile (%s, %s)", profileName, err.Error())
-		return false
-	}
-
-	if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-r", "-W", "/etc/apparmor.d/" + profileName}); err != nil {
-		ae.Logger.Warnf("Unable to unregister the AppArmor profile (%s, %s)", profileName, err.Error())
+	if !ae.writeAndLoadDefaultProfile(profileName, opts) {
 		return false
 	}
 
 	delete(ae.AppArmorProfiles, profileName)
-	ae.AppArmorProfileOptionsLock.Lock()
-	delete(ae.AppArmorProfileOptions, profileName)
-	ae.AppArmorProfileOptionsLock.Unlock()
+	ae.setProfileOptions(profileName, tp.AppArmorProfileOptions{})
 
 	ae.Logger.Printf("Unregistered the AppArmor profile (%s)", profileName)
 
@@ -480,7 +545,8 @@ func (ae *AppArmorEnforcer) UpdateAppArmorProfile(endPoint tp.EndPoint, appArmor
 			ae.Logger.Warnf("Invalid AppArmor profile name (%s)", appArmorProfile)
 			return
 		}
-		newfile, err := os.Create(filepath.Clean("/etc/apparmor.d/" + appArmorProfile))
+		profilePath := ae.profileFilePath(appArmorProfile)
+		newfile, err := os.Create(profilePath)
 		if err != nil {
 			ae.Logger.Warnf("Unable to open an AppArmor profile (%s, %s)", appArmorProfile, err.Error())
 			return
@@ -511,17 +577,17 @@ func (ae *AppArmorEnforcer) UpdateAppArmorProfile(endPoint tp.EndPoint, appArmor
 			return
 		}
 
-		if err := kl.RunCommandAndWaitWithErr("apparmor_parser", []string{"-r", "-W", "/etc/apparmor.d/" + appArmorProfile}); err != nil {
+		if err := ae.reloadAppArmorProfile(profilePath); err != nil {
 			ae.Logger.Warnf("Unable to update %d security rule(s) to %s/%s/%s (%s)", policyCount, endPoint.NamespaceName, endPoint.EndPointName, appArmorProfile, err.Error())
 			return
 		}
 
 		if cfg.GlobalCfg.K8sEnv {
-			if err := kl.RunCommandAndWaitWithErr("aa-disable", []string{"/etc/apparmor.d/" + appArmorProfile}); err != nil {
+			if err := kl.RunCommandAndWaitWithErr("aa-disable", []string{profilePath}); err != nil {
 				ae.Logger.Warnf("Unable to disable for a weird issue %d security rule(s) to %s/%s/%s (%s)", policyCount, endPoint.NamespaceName, endPoint.EndPointName, appArmorProfile, err.Error())
 				return
 			}
-			if err := kl.RunCommandAndWaitWithErr("aa-enforce", []string{"/etc/apparmor.d/" + appArmorProfile}); err != nil {
+			if err := kl.RunCommandAndWaitWithErr("aa-enforce", []string{profilePath}); err != nil {
 				ae.Logger.Warnf("Unable to enforce back for a weird issue %d security rule(s) to %s/%s/%s (%s)", policyCount, endPoint.NamespaceName, endPoint.EndPointName, appArmorProfile, err.Error())
 				return
 			}
@@ -602,6 +668,7 @@ func (ae *AppArmorEnforcer) UpdateAppArmorHostProfile(secPolicies []tp.HostSecur
 		Privileged:  true,
 		AllowMount:  true,
 		AllowPtrace: true,
+		AllowBPF:    true,
 	}); ok {
 		newfile, err := os.Create(filepath.Clean(appArmorHostFile))
 		if err != nil {

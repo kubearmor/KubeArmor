@@ -156,6 +156,7 @@ type AppArmorProfileOptions struct {
 	Privileged  bool
 	AllowMount  bool
 	AllowPtrace bool
+	AllowBPF    bool
 }
 
 // K8sPod Structure

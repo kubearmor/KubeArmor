@@ -7,7 +7,6 @@ import (
 	"bufio"
 	"bytes"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"text/template"
@@ -318,6 +317,7 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 	profile.Privileged = opts.Privileged
 	profile.AllowMount = opts.AllowMount
 	profile.AllowPtrace = opts.AllowPtrace
+	profile.AllowBPF = opts.AllowBPF
 
 	for _, secPolicy := range securityPolicies {
 		if len(secPolicy.Spec.AppArmor) > 0 {
@@ -503,12 +503,13 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 	// check apparmor profile
 	var oldProfile string
 	if strings.Contains(appArmorProfile, "kubearmor.host") {
-		if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + "kubearmor.host")); os.IsNotExist(err) {
+		hostProfilePath := ae.profileFilePath("kubearmor.host")
+		if _, err := os.Stat(hostProfilePath); os.IsNotExist(err) {
 			return 0, err.Error(), false
 		}
 
 		// get the old profile
-		profile, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + "kubearmor.host"))
+		profile, err := os.ReadFile(hostProfilePath)
 		if err != nil {
 			return 0, err.Error(), false
 		}
@@ -521,13 +522,14 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 			return 0, "Invalid apparmor profile name: " + appArmorProfile, false
 		}
 
-		if _, err := os.Stat(filepath.Clean("/etc/apparmor.d/" + appArmorProfile)); os.IsNotExist(err) {
+		profilePath := ae.profileFilePath(appArmorProfile)
+		if _, err := os.Stat(profilePath); os.IsNotExist(err) {
 			return 0, err.Error(), false
 		}
 
 		// get the old profile
 
-		profile, err := os.ReadFile(filepath.Clean("/etc/apparmor.d/" + appArmorProfile))
+		profile, err := os.ReadFile(profilePath)
 		if err != nil {
 			return 0, err.Error(), false
 		}
