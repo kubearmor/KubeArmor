@@ -73,7 +73,7 @@ spec:
     enableNRI: [true|false] # DEFAULT - false
 
     # scanning tainted nodes with snitch
-    # When false, tainted nodes (NoSchedule/NoExecute) are skipped unless matched by globalTolerations or kubearmorImage.tolerations.
+    # When false, tainted nodes (NoSchedule/NoExecute) are skipped unless matched by DaemonSet tolerations; when true, Snitch and the KubeArmor DaemonSet tolerate all taints.
     scanTaintedNodes: [true|false]                             # DEFAULT - false
 
     # global scheduling and environment settings, applied to the kubearmor daemonset

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -167,7 +168,6 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		if len(daemonset.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
 			UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 		}
-		UpdateTolerationsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations)
 	}
 	// update images
 	if seccompPresent == "yes" && common.ConfigDefaultSeccompEnabled == "true" {
@@ -189,16 +189,13 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 	UpdateArgsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Containers[0].Args, common.KubeArmorArgs)
 	UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorImagePullSecrets)
 	daemonset.Spec.Template.Spec.Containers[0].Resources = resolveResources(common.KubeArmorResources, daemonset.Spec.Template.Spec.Containers[0].Resources)
-	UpdateTolerationsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations)
 	if len(daemonset.Spec.Template.Spec.ImagePullSecrets) < 1 {
 		utils.UpdateImagePullSecretFromGlobal(common.GlobalImagePullSecrets, &daemonset.Spec.Template.Spec.ImagePullSecrets)
 	}
 	if len(daemonset.Spec.Template.Spec.ImagePullSecrets) < 1 && len(ImagePullSecrets) > 0 {
 		UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 	}
-	if len(daemonset.Spec.Template.Spec.Tolerations) < 1 {
-		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &daemonset.Spec.Template.Spec.Tolerations)
-	}
+	daemonset.Spec.Template.Spec.Tolerations = daemonsetTolerations()
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, ociArgs...)
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
 	daemonset.Spec.Template.Spec.InitContainers[0].Image = common.GetApplicationImage(common.KubeArmorInitName)
@@ -357,20 +354,48 @@ func genSnitchServiceAccount() *corev1.ServiceAccount {
 	}
 }
 
-// snitchTolerations returns the tolerations applied to Snitch Jobs.
-// When ScanTaintedNodes is enabled, a wildcard toleration is used so Snitch can
-// schedule onto tainted nodes; otherwise configured global/KubeArmor tolerations apply.
-func snitchTolerations() []corev1.Toleration {
+var daemonsetAutoToleratedTaints = []corev1.Toleration{
+	{Key: corev1.TaintNodeUnschedulable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodeDiskPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodeMemoryPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodePIDPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodeNetworkUnavailable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+}
+
+// daemonsetTolerations returns the effective tolerations shared by the KubeArmor
+// DaemonSet and Snitch Jobs so both agree on which tainted nodes can be scheduled.
+// When ScanTaintedNodes is enabled, a wildcard toleration applies to both.
+func daemonsetTolerations() []corev1.Toleration {
 	if common.ScanTaintedNodes {
-		return []corev1.Toleration{
-			{
-				Operator: corev1.TolerationOpExists,
-			},
+		return []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
+	}
+	var tolerations []corev1.Toleration
+	if len(common.KubeArmorTolerations) > 0 {
+		tolerations = append(tolerations, common.KubeArmorTolerations...)
+	} else if len(common.GlobalTolerations) > 0 {
+		tolerations = append(tolerations, common.GlobalTolerations...)
+	}
+	for _, tol := range common.KubeArmorInitTolerations {
+		if !slices.Contains(tolerations, tol) {
+			tolerations = append(tolerations, tol)
 		}
 	}
-	tolerations := make([]corev1.Toleration, 0, len(common.GlobalTolerations)+len(common.KubeArmorTolerations))
-	tolerations = append(tolerations, common.GlobalTolerations...)
-	tolerations = append(tolerations, common.KubeArmorTolerations...)
+	return tolerations
+}
+
+// snitchTolerations returns the tolerations applied to Snitch Jobs: the DaemonSet's
+// effective tolerations plus the NoSchedule node-condition taints Kubernetes
+// automatically tolerates for DaemonSets (excluding not-ready/unreachable).
+func snitchTolerations() []corev1.Toleration {
+	tolerations := daemonsetTolerations()
+	if common.ScanTaintedNodes {
+		return tolerations
+	}
+	for _, tol := range daemonsetAutoToleratedTaints {
+		if !slices.Contains(tolerations, tol) {
+			tolerations = append(tolerations, tol)
+		}
+	}
 	return tolerations
 }
 
@@ -432,6 +457,7 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 	job := batchv1.Job{}
 	job = *addOwnership(&job).(*batchv1.Job)
 	ttls := int32(100)
+	activeDeadline := int64(snitchJobTimeout / time.Second)
 	resourceLimits := corev1.ResourceList{
 		"cpu":    resource.MustParse("200m"),
 		"memory": resource.MustParse("200Mi"),
@@ -448,6 +474,7 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 	job.Annotations = map[string]string{"kubearmor.io/node": nodename}
 	var rootUser int64 = 0
 	job.Spec = batchv1.JobSpec{
+		ActiveDeadlineSeconds:   &activeDeadline,
 		TTLSecondsAfterFinished: &ttls,
 		Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
@@ -673,6 +700,18 @@ func addOwnership(obj interface{}) interface{} {
 }
 
 func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
+	ready, _ := clusterWatcher.checkAllNodesProcessed()
+	return ready
+}
+
+func pendingStatusMessage(skipped []string) string {
+	if len(skipped) == 0 {
+		return common.PENDING_MSG
+	}
+	return fmt.Sprintf("%s (skipped nodes: %s)", common.PENDING_MSG, strings.Join(skipped, ", "))
+}
+
+func (clusterWatcher *ClusterWatcher) checkAllNodesProcessed() (bool, []string) {
 	clusterWatcher.DaemonsetsLock.Lock()
 	clusterWatcher.NodesLock.Lock()
 
@@ -693,15 +732,27 @@ func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
 	nodes, err := clusterWatcher.Client.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
 		clusterWatcher.Log.Warnf("Cannot list nodes, error=%s", err.Error())
-		return false
+		return false, nil
 	}
+	eligibleCount := 0
+	allEligibleProcessed := true
+	var skipped []string
 	for i := range nodes.Items {
 		if !isNodeEligibleForSnitch(&nodes.Items[i]) {
+			skipped = append(skipped, nodes.Items[i].Name)
 			continue
 		}
+		eligibleCount++
 		if _, ok := processedSet[nodes.Items[i].Name]; !ok {
-			return false
+			allEligibleProcessed = false
 		}
+	}
+	if !allEligibleProcessed {
+		return false, skipped
+	}
+	if eligibleCount == 0 && len(processedSet) == 0 {
+		clusterWatcher.Log.Warnf("No eligible nodes available for KubeArmor (skipped: %s)", strings.Join(skipped, ", "))
+		return false, skipped
 	}
 
 	// check if there's any node with securityfs/lsm exists
@@ -718,8 +769,7 @@ func (clusterWatcher *ClusterWatcher) AreAllNodesProcessed() bool {
 	kaPodsList, err := clusterWatcher.Client.CoreV1().Pods(common.Namespace).List(context.Background(), metav1.ListOptions{
 		LabelSelector: "kubearmor-app=kubearmor",
 	})
-	return len(kaPodsList.Items) == dsCount
-
+	return len(kaPodsList.Items) == dsCount, skipped
 }
 
 func (clusterWatcher *ClusterWatcher) deployControllerDeployment(deployment *appsv1.Deployment) error {
@@ -1336,7 +1386,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 			}
 		}
 
-		areAllNodeProcessed := clusterWatcher.AreAllNodesProcessed()
+		areAllNodeProcessed, skippedNodes := clusterWatcher.checkAllNodesProcessed()
 
 		// deploy controller
 		if err := clusterWatcher.deployControllerDeployment(controller); err != nil {
@@ -1374,7 +1424,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 			} else if areAllNodeProcessed {
 				go clusterWatcher.UpdateCrdStatus(common.OperatorConfigCrd.Name, common.RUNNING, common.RUNNING_MSG)
 			} else {
-				go clusterWatcher.UpdateCrdStatus(common.OperatorConfigCrd.Name, common.PENDING, common.PENDING_MSG)
+				go clusterWatcher.UpdateCrdStatus(common.OperatorConfigCrd.Name, common.PENDING, pendingStatusMessage(skippedNodes))
 			}
 		}
 
