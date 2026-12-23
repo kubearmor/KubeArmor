@@ -265,6 +265,7 @@ var ContainerRuntimeSocketMap = map[string][]string{
 }
 
 var NRIEnabled = false
+var ScanTaintedNodes = false
 
 var HostPathDirectory = corev1.HostPathDirectory
 var HostPathDirectoryOrCreate = corev1.HostPathDirectoryOrCreate

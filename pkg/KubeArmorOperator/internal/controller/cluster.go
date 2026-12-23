@@ -31,6 +31,7 @@ import (
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/recommend"
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/utils"
 	"go.uber.org/zap"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1errors "k8s.io/apimachinery/pkg/api/errors"
@@ -59,11 +60,15 @@ var (
 	LsmOrder                           string
 	LsmFlagString                      string
 	SocketFile                         string
+	snitchJobTimeout                   = 5 * time.Minute
+	snitchPollInterval                 = 2 * time.Second
 )
 
 type ClusterWatcher struct {
 	Nodes          []Node
 	NodesLock      *sync.Mutex
+	pendingRescan  map[string]bool
+	snitchInFlight map[string]bool
 	Log            *zap.SugaredLogger
 	Client         *kubernetes.Clientset
 	ExtClient      *apiextensionsclientset.Clientset
@@ -114,6 +119,8 @@ func NewClusterWatcher(o *cmd.OperatorOptions) *ClusterWatcher {
 	ImagePullSecrets = utils.SanitizePullSecrets(o.ImagePullSecrets)
 	return &ClusterWatcher{
 		Nodes:          []Node{},
+		pendingRescan:  make(map[string]bool),
+		snitchInFlight: make(map[string]bool),
 		Daemonsets:     make(map[string]int),
 		Log:            o.Logger,
 		NodesLock:      &sync.Mutex{},
@@ -149,12 +156,17 @@ func (clusterWatcher *ClusterWatcher) checkJobStatus(job, runtime, nodename stri
 		clusterWatcher.Log.Infof("checkJobStatus completed for job: %s", job)
 	}()
 
+	timeout := time.NewTimer(snitchJobTimeout)
+	defer timeout.Stop()
+	ticker := time.NewTicker(snitchPollInterval)
+	defer ticker.Stop()
+
 	for {
 		select {
-		case <-time.After(5 * time.Minute):
+		case <-timeout.C:
 			clusterWatcher.Log.Infof("watcher exit after timeout for job: %s", job)
 			return
-		default:
+		case <-ticker.C:
 			clusterWatcher.Log.Infof("watching status for job: %s", job)
 
 			j, err := clusterWatcher.Client.BatchV1().Jobs(common.Namespace).Get(context.TODO(), job, v1.GetOptions{})
@@ -258,111 +270,255 @@ func (clusterWatcher *ClusterWatcher) checkJobStatus(job, runtime, nodename stri
 	}
 }
 
+func (clusterWatcher *ClusterWatcher) isNodeProcessed(nodename string) bool {
+	clusterWatcher.NodesLock.Lock()
+	defer clusterWatcher.NodesLock.Unlock()
+	for _, n := range clusterWatcher.Nodes {
+		if n.Name == nodename {
+			return true
+		}
+	}
+	return false
+}
+
+func (clusterWatcher *ClusterWatcher) hasActiveSnitchJob(nodename string) bool {
+	jobs, err := clusterWatcher.Client.BatchV1().Jobs(common.Namespace).List(context.Background(), v1.ListOptions{})
+	if err != nil {
+		return false
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		jobFailed := slices.ContainsFunc(j.Status.Conditions, func(c batchv1.JobCondition) bool {
+			return c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue
+		})
+		if j.Status.Succeeded > 0 || j.DeletionTimestamp != nil || jobFailed {
+			continue
+		}
+		if strings.HasPrefix(j.Name, "kubearmor-snitch-") && j.Annotations["kubearmor.io/node"] == nodename {
+			return true
+		}
+	}
+	return false
+}
+
+func (clusterWatcher *ClusterWatcher) setPendingRescan(nodename string, pending bool) {
+	clusterWatcher.NodesLock.Lock()
+	defer clusterWatcher.NodesLock.Unlock()
+	if pending {
+		if clusterWatcher.pendingRescan == nil {
+			clusterWatcher.pendingRescan = make(map[string]bool)
+		}
+		clusterWatcher.pendingRescan[nodename] = true
+	} else {
+		delete(clusterWatcher.pendingRescan, nodename)
+	}
+}
+
+func (clusterWatcher *ClusterWatcher) isPendingRescan(nodename string) bool {
+	clusterWatcher.NodesLock.Lock()
+	defer clusterWatcher.NodesLock.Unlock()
+	return clusterWatcher.pendingRescan[nodename]
+}
+
+// tryStartSnitch prevents concurrent AddFunc/reconcile calls from creating
+// duplicate Snitch Jobs for the same node without holding NodesLock across API calls.
+func (clusterWatcher *ClusterWatcher) tryStartSnitch(nodename string) bool {
+	clusterWatcher.NodesLock.Lock()
+	defer clusterWatcher.NodesLock.Unlock()
+	if clusterWatcher.snitchInFlight == nil {
+		clusterWatcher.snitchInFlight = make(map[string]bool)
+	}
+	if clusterWatcher.snitchInFlight[nodename] {
+		return false
+	}
+	clusterWatcher.snitchInFlight[nodename] = true
+	return true
+}
+
+func (clusterWatcher *ClusterWatcher) finishSnitch(nodename string) {
+	clusterWatcher.NodesLock.Lock()
+	defer clusterWatcher.NodesLock.Unlock()
+	delete(clusterWatcher.snitchInFlight, nodename)
+}
+
+func (clusterWatcher *ClusterWatcher) hasRunningKubeArmorPod(nodename string) bool {
+	pods, err := clusterWatcher.Client.CoreV1().Pods(common.Namespace).List(context.Background(), v1.ListOptions{
+		LabelSelector: "kubearmor-app=kubearmor",
+		FieldSelector: "spec.nodeName=" + nodename,
+	})
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot list KubeArmor pods for node %s, error=%s", nodename, err.Error())
+		return false
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeFromLabels(node *corev1.Node) (Node, bool) {
+	if node == nil || node.Labels[common.OsLabel] != "linux" {
+		return Node{}, false
+	}
+	if node.Labels[common.EnforcerLabel] == "" || node.Labels[common.RuntimeLabel] == "" {
+		return Node{}, false
+	}
+	return Node{
+		Name:             node.Name,
+		Enforcer:         node.Labels[common.EnforcerLabel],
+		Arch:             node.Labels[common.ArchLabel],
+		Runtime:          node.Labels[common.RuntimeLabel],
+		RuntimeSocket:    node.Labels[common.SocketLabel],
+		NRIRuntimeSocket: node.Labels[common.NRISocketLabel],
+		BTF:              node.Labels[common.BTFLabel],
+		ApparmorFs:       node.Labels[common.ApparmorFsLabel],
+		Seccomp:          node.Labels[common.SeccompLabel],
+		OCIHooks:         node.Labels[common.OCIHooksLabel],
+	}, true
+}
+
+func (clusterWatcher *ClusterWatcher) registerNode(newNode Node) {
+	clusterWatcher.NodesLock.Lock()
+	nodeAdded := false
+	nodeModified := false
+	var oldNode Node
+	idx := -1
+	for i := range clusterWatcher.Nodes {
+		if clusterWatcher.Nodes[i].Name == newNode.Name {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		clusterWatcher.Nodes = append(clusterWatcher.Nodes, newNode)
+		nodeAdded = true
+		clusterWatcher.Log.Infof("Node %s has been added", newNode.Name)
+	} else {
+		cur := clusterWatcher.Nodes[idx]
+		if cur.Arch != newNode.Arch ||
+			cur.Enforcer != newNode.Enforcer ||
+			cur.Runtime != newNode.Runtime ||
+			cur.RuntimeSocket != newNode.RuntimeSocket ||
+			cur.NRIRuntimeSocket != newNode.NRIRuntimeSocket ||
+			cur.BTF != newNode.BTF ||
+			cur.ApparmorFs != newNode.ApparmorFs ||
+			cur.Seccomp != newNode.Seccomp ||
+			cur.OCIHooks != newNode.OCIHooks {
+			oldNode = cur
+			clusterWatcher.Nodes[idx] = newNode
+			nodeModified = true
+			clusterWatcher.Log.Infof("Node %s was updated", newNode.Name)
+		}
+	}
+	clusterWatcher.NodesLock.Unlock()
+
+	if nodeModified {
+		clusterWatcher.UpdateDaemonsets(common.DeleteAction, oldNode.Enforcer, oldNode.Runtime, oldNode.RuntimeSocket, oldNode.NRIRuntimeSocket, oldNode.BTF, oldNode.ApparmorFs, oldNode.Seccomp, oldNode.OCIHooks)
+	}
+	if nodeAdded || nodeModified {
+		clusterWatcher.UpdateDaemonsets(common.AddAction, newNode.Enforcer, newNode.Runtime, newNode.RuntimeSocket, newNode.NRIRuntimeSocket, newNode.BTF, newNode.ApparmorFs, newNode.Seccomp, newNode.OCIHooks)
+	}
+}
+
+func (clusterWatcher *ClusterWatcher) deploySnitchForNode(node *corev1.Node) bool {
+	log := clusterWatcher.Log
+	if val, ok := node.Labels[common.OsLabel]; !ok || val != "linux" {
+		return false
+	}
+	if hasUntoleratedTaint(node) {
+		if existing, ok := nodeFromLabels(node); ok && clusterWatcher.hasRunningKubeArmorPod(node.Name) {
+			clusterWatcher.registerNode(existing)
+			log.Infof("Registered already-running tainted node %s without redeploying snitch", node.Name)
+			return false
+		}
+		log.Infof("Skipping snitch on tainted node %s (no matching tolerations, no running KubeArmor pod, and scanTaintedNodes is false)", node.Name)
+		return false
+	}
+	if !clusterWatcher.tryStartSnitch(node.Name) {
+		return false
+	}
+	defer clusterWatcher.finishSnitch(node.Name)
+	if clusterWatcher.hasActiveSnitchJob(node.Name) {
+		return false
+	}
+	runtime := node.Status.NodeInfo.ContainerRuntimeVersion
+	runtime = strings.Split(runtime, ":")[0]
+	log.Infof("Installing snitch on node %s", node.Name)
+	snitchJob, err := clusterWatcher.Client.BatchV1().Jobs(common.Namespace).Create(context.Background(), deploySnitch(node.Name, runtime), v1.CreateOptions{})
+	if err != nil {
+		log.Errorf("Cannot run snitch on node %s, error=%s", node.Name, err.Error())
+		return false
+	}
+	log.Infof("Snitch was installed on node %s", node.Name)
+	go clusterWatcher.checkJobStatus(snitchJob.Name, runtime, node.Name)
+	return true
+}
+
+func (clusterWatcher *ClusterWatcher) reconcilePendingSnitchNodes() {
+	nodes, err := clusterWatcher.Client.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot list nodes for snitch reconciliation, error=%s", err.Error())
+		return
+	}
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if isNodeEligibleForSnitch(node) && (!clusterWatcher.isNodeProcessed(node.Name) || clusterWatcher.isPendingRescan(node.Name)) {
+			clusterWatcher.deploySnitchForNode(node)
+		}
+	}
+}
+
+func (clusterWatcher *ClusterWatcher) handleNodeUpdate(old, node *corev1.Node) {
+	oldRand := ""
+	if old != nil {
+		oldRand = old.Labels[common.RandLabel]
+
+		if utils.CheckNodeRestart(node, old) {
+			clusterWatcher.Log.Infof("Node might have been restarted, redeploying snitch ")
+			if node.Labels[common.OsLabel] == "linux" {
+				clusterWatcher.setPendingRescan(node.Name, true)
+			}
+			clusterWatcher.deploySnitchForNode(node)
+		} else if !reflect.DeepEqual(old.Spec.Taints, node.Spec.Taints) &&
+			isNodeEligibleForSnitch(node) &&
+			(!clusterWatcher.isNodeProcessed(node.Name) || clusterWatcher.isPendingRescan(node.Name)) {
+			clusterWatcher.deploySnitchForNode(node)
+		}
+	}
+	if val, ok := node.Labels[common.OsLabel]; ok && val == "linux" && oldRand != node.Labels[common.RandLabel] {
+		newNode := Node{
+			Name:             node.Name,
+			Enforcer:         node.Labels[common.EnforcerLabel],
+			Arch:             node.Labels[common.ArchLabel],
+			Runtime:          node.Labels[common.RuntimeLabel],
+			RuntimeSocket:    node.Labels[common.SocketLabel],
+			NRIRuntimeSocket: node.Labels[common.NRISocketLabel],
+			BTF:              node.Labels[common.BTFLabel],
+			ApparmorFs:       node.Labels[common.ApparmorFsLabel],
+			Seccomp:          node.Labels[common.SeccompLabel],
+			OCIHooks:         node.Labels[common.OCIHooksLabel],
+		}
+		clusterWatcher.registerNode(newNode)
+		clusterWatcher.setPendingRescan(node.Name, false)
+	}
+}
+
 func (clusterWatcher *ClusterWatcher) WatchNodes() {
 	log := clusterWatcher.Log
 	nodeInformer := informer.Core().V1().Nodes().Informer()
 	nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if node, ok := obj.(*corev1.Node); ok {
-				runtime := node.Status.NodeInfo.ContainerRuntimeVersion
-				runtime = strings.Split(runtime, ":")[0]
-				if val, ok := node.Labels[common.OsLabel]; ok && val == "linux" {
-					log.Infof("Installing snitch on node %s", node.Name)
-					snitchJob, err := clusterWatcher.Client.BatchV1().Jobs(common.Namespace).Create(context.Background(), deploySnitch(node.Name, runtime), v1.CreateOptions{})
-					if err != nil {
-						log.Errorf("Cannot run snitch on node %s, error=%s", node.Name, err.Error())
-						return
-					}
-					log.Infof("Snitch was installed on node %s", node.Name)
-					go clusterWatcher.checkJobStatus(snitchJob.Name, runtime, node.Name)
-				}
+				clusterWatcher.deploySnitchForNode(node)
 			}
 		},
 		UpdateFunc: func(oldObj, newObj any) {
-
 			if node, ok := newObj.(*corev1.Node); ok {
-				oldRand := ""
-				if old, ok := oldObj.(*corev1.Node); ok {
-					oldRand = old.Labels[common.RandLabel]
-
-					nodeRestart := utils.CheckNodeRestart(node, old)
-					if nodeRestart {
-						runtime := node.Status.NodeInfo.ContainerRuntimeVersion
-						runtime = strings.Split(runtime, ":")[0]
-						clusterWatcher.Log.Infof("Node might have been restarted, redeploying snitch ")
-						if val, ok := node.Labels[common.OsLabel]; ok && val == "linux" {
-							log.Infof("Installing snitch on node %s", node.Name)
-							snitchJob, err := clusterWatcher.Client.BatchV1().Jobs(common.Namespace).Create(context.Background(), deploySnitch(node.Name, runtime), v1.CreateOptions{})
-							if err != nil {
-								log.Errorf("Cannot run snitch on node %s, error=%s", node.Name, err.Error())
-								return
-							}
-							log.Infof("Snitch was installed on node %s", node.Name)
-							go clusterWatcher.checkJobStatus(snitchJob.Name, runtime, node.Name)
-						}
-					}
-				}
-				if val, ok := node.Labels[common.OsLabel]; ok && val == "linux" && oldRand != node.Labels[common.RandLabel] {
-					newNode := Node{}
-					newNode.Name = node.Name
-					if val, ok := node.Labels[common.EnforcerLabel]; ok {
-						newNode.Enforcer = val
-					}
-					if val, ok := node.Labels[common.ArchLabel]; ok {
-						newNode.Arch = val
-					}
-					if val, ok := node.Labels[common.RuntimeLabel]; ok {
-						newNode.Runtime = val
-					}
-					if val, ok := node.Labels[common.SocketLabel]; ok {
-						newNode.RuntimeSocket = val
-					}
-					if val, ok := node.Labels[common.NRISocketLabel]; ok {
-						newNode.NRIRuntimeSocket = val
-					}
-					if val, ok := node.Labels[common.BTFLabel]; ok {
-						newNode.BTF = val
-					}
-					if val, ok := node.Labels[common.ApparmorFsLabel]; ok {
-						newNode.ApparmorFs = val
-					}
-					if val, ok := node.Labels[common.SeccompLabel]; ok {
-						newNode.Seccomp = val
-					}
-					if val, ok := node.Labels[common.OCIHooksLabel]; ok {
-						newNode.OCIHooks = val
-					}
-					clusterWatcher.NodesLock.Lock()
-					nbNodes := len(clusterWatcher.Nodes)
-					i := 0
-					nodeModified := false
-					for i < nbNodes && newNode.Name != clusterWatcher.Nodes[i].Name {
-						i++
-					}
-					if i == len(clusterWatcher.Nodes) {
-						clusterWatcher.Nodes = append(clusterWatcher.Nodes, newNode)
-						clusterWatcher.Log.Infof("Node %s has been added", newNode.Name)
-					} else {
-						if clusterWatcher.Nodes[i].Arch != newNode.Arch ||
-							clusterWatcher.Nodes[i].Enforcer != newNode.Enforcer ||
-							clusterWatcher.Nodes[i].Name != newNode.Name ||
-							clusterWatcher.Nodes[i].Runtime != newNode.Runtime ||
-							clusterWatcher.Nodes[i].RuntimeSocket != newNode.RuntimeSocket ||
-							clusterWatcher.Nodes[i].NRIRuntimeSocket != newNode.NRIRuntimeSocket ||
-							clusterWatcher.Nodes[i].BTF != newNode.BTF ||
-							clusterWatcher.Nodes[i].Seccomp != newNode.Seccomp ||
-							clusterWatcher.Nodes[i].OCIHooks != newNode.OCIHooks {
-							clusterWatcher.Nodes[i] = newNode
-							nodeModified = true
-							clusterWatcher.Log.Infof("Node %s was updated", node.Name)
-						}
-					}
-					clusterWatcher.NodesLock.Unlock()
-					if nodeModified {
-						clusterWatcher.UpdateDaemonsets(common.DeleteAction, newNode.Enforcer, newNode.Runtime, newNode.RuntimeSocket, newNode.NRIRuntimeSocket, newNode.BTF, newNode.ApparmorFs, newNode.Seccomp, newNode.OCIHooks)
-					}
-					clusterWatcher.UpdateDaemonsets(common.AddAction, newNode.Enforcer, newNode.Runtime, newNode.RuntimeSocket, newNode.NRIRuntimeSocket, newNode.BTF, newNode.ApparmorFs, newNode.Seccomp, newNode.OCIHooks)
-				}
+				old, _ := oldObj.(*corev1.Node)
+				clusterWatcher.handleNodeUpdate(old, node)
 			} else {
 				log.Errorf("Cannot convert object to node struct")
 				log.Error(newObj)
@@ -372,6 +528,7 @@ func (clusterWatcher *ClusterWatcher) WatchNodes() {
 			if node, ok := obj.(*corev1.Node); ok {
 				deletedNode := Node{}
 				clusterWatcher.NodesLock.Lock()
+				delete(clusterWatcher.pendingRescan, node.Name)
 				for i, n := range clusterWatcher.Nodes {
 					if n.Name == node.Name {
 						clusterWatcher.Nodes = append(clusterWatcher.Nodes[:i], clusterWatcher.Nodes[i+1:]...)
@@ -479,10 +636,14 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 						UpdatedKubearmorRelayEnv(&cfg.Spec)
 						UpdatedSeccomp(&cfg.Spec)
 						UpdateRecommendedPolicyConfig(&cfg.Spec)
+						UpdateScanTaintedNodes(&cfg.Spec)
 						utils.UpdateControllerPort(&cfg.Spec)
 						// update status to (Installation) Created
 						go clusterWatcher.UpdateCrdStatus(cfg.Name, common.CREATED, common.CREATED_MSG)
 						go clusterWatcher.WatchRequiredResources()
+						if common.ScanTaintedNodes || len(common.GlobalTolerations) > 0 || len(common.KubeArmorTolerations) > 0 || len(common.KubeArmorInitTolerations) > 0 {
+							go clusterWatcher.reconcilePendingSnitchNodes()
+						}
 						firstRun = false
 					}
 					// if it's not the operating crd
@@ -498,17 +659,30 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 				if cfg, ok := newObj.(*opv1.KubeArmorConfig); ok {
 					// update configmap only if it's operating crd
 					if common.OperatorConfigCrd != nil && cfg.Name == common.OperatorConfigCrd.Name {
+						prevGlobalTolerations := slices.Clone(common.GlobalTolerations)
+						prevKubeArmorTolerations := slices.Clone(common.KubeArmorTolerations)
+						prevKubeArmorInitTolerations := slices.Clone(common.KubeArmorInitTolerations)
 						configChanged := UpdateConfigMapData(&cfg.Spec)
 						imageUpdated := UpdateImages(&cfg.Spec)
 						controllerPortUpdated := utils.UpdateControllerPort(&cfg.Spec)
 						relayEnvUpdated := UpdatedKubearmorRelayEnv(&cfg.Spec)
 						seccompEnabledUpdated := UpdatedSeccomp(&cfg.Spec)
 						tlsUpdated := UpdateTlsData(&cfg.Spec)
+						scanTaintedNodesUpdated := UpdateScanTaintedNodes(&cfg.Spec)
 						UpdateRecommendedPolicyConfig(&cfg.Spec)
 
 						// return if only status has been updated
-						if !tlsUpdated && !relayEnvUpdated && !configChanged && cfg.Status != oldObj.(*opv1.KubeArmorConfig).Status && len(imageUpdated) < 1 && !controllerPortUpdated {
+						if !tlsUpdated && !relayEnvUpdated && !configChanged && !scanTaintedNodesUpdated && cfg.Status != oldObj.(*opv1.KubeArmorConfig).Status && len(imageUpdated) < 1 && !controllerPortUpdated {
 							return
+						}
+						if scanTaintedNodesUpdated || !reflect.DeepEqual(prevGlobalTolerations, common.GlobalTolerations) || !reflect.DeepEqual(prevKubeArmorTolerations, common.KubeArmorTolerations) || !reflect.DeepEqual(prevKubeArmorInitTolerations, common.KubeArmorInitTolerations) {
+							if scanTaintedNodesUpdated && !slices.Contains(imageUpdated, "kubearmor") {
+								// Update only Tolerations so dynamic Args (-criSocket, -lsm, OCI hooks) stay intact.
+								if err := clusterWatcher.updateDaemonsetTolerations(); err != nil {
+									clusterWatcher.Log.Warnf("Failed to update daemonset tolerations: %v", err)
+								}
+							}
+							go clusterWatcher.reconcilePendingSnitchNodes()
 						}
 						if tlsUpdated {
 							// update tls configuration
@@ -555,6 +729,32 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 	}
 }
 
+func (clusterWatcher *ClusterWatcher) updateDaemonsetTolerations() error {
+	dsList, err := clusterWatcher.Client.AppsV1().DaemonSets(common.Namespace).List(context.Background(), v1.ListOptions{
+		LabelSelector: "kubearmor-app=kubearmor",
+	})
+	if err != nil {
+		clusterWatcher.Log.Warnf("Cannot list KubeArmor daemonset(s) error=%s", err.Error())
+		return err
+	}
+	want := daemonsetTolerations()
+	var res error
+	for i := range dsList.Items {
+		ds := dsList.Items[i]
+		if reflect.DeepEqual(ds.Spec.Template.Spec.Tolerations, want) {
+			continue
+		}
+		ds.Spec.Template.Spec.Tolerations = want
+		if _, err := clusterWatcher.Client.AppsV1().DaemonSets(common.Namespace).Update(context.Background(), &ds, v1.UpdateOptions{}); err != nil {
+			clusterWatcher.Log.Warnf("Cannot update daemonset=%s tolerations error=%s", ds.Name, err.Error())
+			res = err
+		} else {
+			clusterWatcher.Log.Infof("Updated daemonset=%s tolerations", ds.Name)
+		}
+	}
+	return res
+}
+
 func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) error {
 	var res error
 	for _, img := range images {
@@ -582,10 +782,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					if len(ds.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
 						UpdateImagePullSecretsIfDefinedAndUpdated(&ds.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 					}
-					ds.Spec.Template.Spec.Tolerations = common.KubeArmorTolerations
-					if len(ds.Spec.Template.Spec.Tolerations) < 1 {
-						utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &ds.Spec.Template.Spec.Tolerations)
-					}
+					ds.Spec.Template.Spec.Tolerations = daemonsetTolerations()
 
 					// update with globalNodeSelector
 					AddOrUpdateNodeSelector(ds.Spec.Template.Spec.NodeSelector, common.GlobalNodeSelectors)
@@ -608,7 +805,6 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 						ds.Spec.Template.Spec.InitContainers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorInitImagePullPolicy)
 						ds.Spec.Template.Spec.InitContainers[0].Args = common.KubeArmorInitArgs
 						ds.Spec.Template.Spec.ImagePullSecrets = append(ds.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorInitImagePullSecrets...)
-						ds.Spec.Template.Spec.Tolerations = append(ds.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations...)
 						ds.Spec.Template.Spec.InitContainers[0].Resources = *initResources.DeepCopy()
 					}
 
@@ -1719,4 +1915,12 @@ func UpdateTlsData(config *opv1.KubeArmorConfigSpec) bool {
 	}
 
 	return updated
+}
+
+func UpdateScanTaintedNodes(config *opv1.KubeArmorConfigSpec) bool {
+	if config.ScanTaintedNodes != common.ScanTaintedNodes {
+		common.ScanTaintedNodes = config.ScanTaintedNodes
+		return true
+	}
+	return false
 }

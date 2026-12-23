@@ -9,6 +9,8 @@ import (
 
 	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/common"
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestSetCriSocket(t *testing.T) {
@@ -80,4 +82,103 @@ func TestCriSocketIsUnderMountedDir(t *testing.T) {
 			assert.Equal(t, []string{"-criSocket=unix://" + socket}, args)
 		}
 	}
+}
+
+func TestSnitchTolerationsAndAffinity(t *testing.T) {
+	origScan, origGlobal, origKA, origInit := common.ScanTaintedNodes, common.GlobalTolerations, common.KubeArmorTolerations, common.KubeArmorInitTolerations
+	t.Cleanup(func() {
+		common.ScanTaintedNodes, common.GlobalTolerations, common.KubeArmorTolerations, common.KubeArmorInitTolerations = origScan, origGlobal, origKA, origInit
+	})
+
+	globalTol := corev1.Toleration{Key: "global", Operator: corev1.TolerationOpEqual, Value: "yes", Effect: corev1.TaintEffectNoSchedule}
+	kaTol := corev1.Toleration{Key: "ka", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}
+	initTol := corev1.Toleration{Key: "init", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+
+	common.GlobalTolerations = []corev1.Toleration{globalTol}
+	common.KubeArmorTolerations = []corev1.Toleration{kaTol}
+	common.KubeArmorInitTolerations = []corev1.Toleration{initTol}
+	common.ScanTaintedNodes = false
+
+	// KubeArmorTolerations overrides GlobalTolerations, plus KubeArmorInitTolerations.
+	assert.Equal(t, []corev1.Toleration{kaTol, initTol}, daemonsetTolerations())
+	ds := generateDaemonset("kubearmor-test", "none", "containerd", "run_containerd_containerd.sock", "", "no", "no", "no", false, "no")
+	assert.Equal(t, []corev1.Toleration{kaTol, initTol}, ds.Spec.Template.Spec.Tolerations)
+
+	job := deploySnitch("worker-1", "containerd")
+	assert.Empty(t, job.Spec.Template.Spec.NodeName)
+	assert.Equal(t, "worker-1", job.Annotations["kubearmor.io/node"])
+	if assert.NotNil(t, job.Spec.ActiveDeadlineSeconds) {
+		assert.Equal(t, int64(300), *job.Spec.ActiveDeadlineSeconds)
+	}
+	assert.Contains(t, job.Spec.Template.Spec.Tolerations, kaTol)
+	assert.Contains(t, job.Spec.Template.Spec.Tolerations, initTol)
+	assert.NotContains(t, job.Spec.Template.Spec.Tolerations, globalTol)
+	for _, autoTol := range daemonsetAutoToleratedTaints {
+		assert.Contains(t, job.Spec.Template.Spec.Tolerations, autoTol)
+	}
+	terms := job.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if assert.Len(t, terms, 1) && assert.Len(t, terms[0].MatchFields, 1) {
+		assert.Equal(t, "metadata.name", terms[0].MatchFields[0].Key)
+		assert.Equal(t, corev1.NodeSelectorOpIn, terms[0].MatchFields[0].Operator)
+		assert.Equal(t, []string{"worker-1"}, terms[0].MatchFields[0].Values)
+	}
+
+	common.KubeArmorTolerations = nil
+	common.KubeArmorInitTolerations = nil
+	assert.Equal(t, []corev1.Toleration{globalTol}, daemonsetTolerations())
+
+	common.ScanTaintedNodes = true
+	wantWildcard := []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
+	assert.Equal(t, wantWildcard, daemonsetTolerations())
+	assert.Equal(t, wantWildcard, snitchTolerations())
+	dsWildcard := generateDaemonset("kubearmor-test", "none", "containerd", "run_containerd_containerd.sock", "", "no", "no", "no", false, "no")
+	assert.Equal(t, wantWildcard, dsWildcard.Spec.Template.Spec.Tolerations)
+}
+
+func TestHasUntoleratedTaintAndEligibility(t *testing.T) {
+	origScan, origGlobal, origKA, origInit := common.ScanTaintedNodes, common.GlobalTolerations, common.KubeArmorTolerations, common.KubeArmorInitTolerations
+	t.Cleanup(func() {
+		common.ScanTaintedNodes, common.GlobalTolerations, common.KubeArmorTolerations, common.KubeArmorInitTolerations = origScan, origGlobal, origKA, origInit
+	})
+
+	linuxNode := func(taints ...corev1.Taint) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{common.OsLabel: "linux"}},
+			Spec:       corev1.NodeSpec{Taints: taints},
+		}
+	}
+
+	common.ScanTaintedNodes = false
+	common.GlobalTolerations = nil
+	common.KubeArmorTolerations = nil
+	common.KubeArmorInitTolerations = nil
+
+	assert.False(t, hasUntoleratedTaint(linuxNode()))
+	assert.True(t, isNodeEligibleForSnitch(linuxNode()))
+	assert.False(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "soft", Effect: corev1.TaintEffectPreferNoSchedule})))
+	assert.True(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "dedicated", Value: "test", Effect: corev1.TaintEffectNoSchedule})))
+	assert.True(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "evict", Effect: corev1.TaintEffectNoExecute})))
+	assert.True(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: corev1.TaintNodeNotReady, Effect: corev1.TaintEffectNoExecute})))
+	assert.False(t, isNodeEligibleForSnitch(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "win", Labels: map[string]string{common.OsLabel: "windows"}}}))
+
+	for _, key := range []string{
+		corev1.TaintNodeUnschedulable,
+		corev1.TaintNodeDiskPressure,
+		corev1.TaintNodeMemoryPressure,
+		corev1.TaintNodePIDPressure,
+		corev1.TaintNodeNetworkUnavailable,
+	} {
+		assert.False(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: key, Effect: corev1.TaintEffectNoSchedule})), key)
+	}
+
+	common.GlobalTolerations = []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "test", Effect: corev1.TaintEffectNoSchedule}}
+	assert.False(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "dedicated", Value: "test", Effect: corev1.TaintEffectNoSchedule})))
+
+	common.GlobalTolerations = nil
+	common.KubeArmorInitTolerations = []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "test", Effect: corev1.TaintEffectNoSchedule}}
+	assert.False(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "dedicated", Value: "test", Effect: corev1.TaintEffectNoSchedule})))
+
+	common.KubeArmorInitTolerations = nil
+	common.ScanTaintedNodes = true
+	assert.False(t, hasUntoleratedTaint(linuxNode(corev1.Taint{Key: "dedicated", Value: "test", Effect: corev1.TaintEffectNoSchedule})))
 }
