@@ -97,6 +97,30 @@ func TestAppArmorOptionsForContainer(t *testing.T) {
 			want: tp.AppArmorProfileOptions{AllowPtrace: true},
 		},
 		{
+			name: "add_bpf",
+			container: corev1.Container{
+				Name: "app",
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{
+						Add: []corev1.Capability{"BPF"},
+					},
+				},
+			},
+			want: tp.AppArmorProfileOptions{AllowBPF: true},
+		},
+		{
+			name: "add_cap_bpf_normalized",
+			container: corev1.Container{
+				Name: "app",
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{
+						Add: []corev1.Capability{"CAP_BPF"},
+					},
+				},
+			},
+			want: tp.AppArmorProfileOptions{AllowBPF: true},
+		},
+		{
 			name: "add_all_capabilities",
 			container: corev1.Container{
 				Name: "app",
@@ -106,7 +130,7 @@ func TestAppArmorOptionsForContainer(t *testing.T) {
 					},
 				},
 			},
-			want: tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true},
+			want: tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true, AllowBPF: true},
 		},
 		{
 			name: "privileged_true",
@@ -116,7 +140,7 @@ func TestAppArmorOptionsForContainer(t *testing.T) {
 					Privileged: &privTrue,
 				},
 			},
-			want: tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true},
+			want: tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true, AllowBPF: true},
 		},
 	}
 
@@ -171,6 +195,10 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 		"sysptrace-pod": makePod("sysptrace-pod", &corev1.SecurityContext{
 			Privileged:   &privFalse,
 			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_PTRACE"}},
+		}),
+		"bpf-pod": makePod("bpf-pod", &corev1.SecurityContext{
+			Privileged:   &privFalse,
+			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"BPF"}},
 		}),
 		"capsall-pod": makePod("capsall-pod", &corev1.SecurityContext{
 			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"ALL"}},
@@ -234,7 +262,7 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 		},
 	}
 
-	order := []string{"normal-pod", "netbind-pod", "sysadmin-pod", "sysptrace-pod", "capsall-pod", "privileged-pod"}
+	order := []string{"normal-pod", "netbind-pod", "sysadmin-pod", "sysptrace-pod", "bpf-pod", "capsall-pod", "privileged-pod"}
 	for _, name := range order {
 		dm.handlePodEvent(addEvent, pods[name])
 	}
@@ -247,8 +275,9 @@ func TestHandlePodEvent_AppArmorOptions(t *testing.T) {
 		"netbind-pod":    {false, tp.AppArmorProfileOptions{}},
 		"sysadmin-pod":   {false, tp.AppArmorProfileOptions{AllowMount: true}},
 		"sysptrace-pod":  {false, tp.AppArmorProfileOptions{AllowPtrace: true}},
-		"capsall-pod":    {false, tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true}},
-		"privileged-pod": {true, tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true}},
+		"bpf-pod":        {false, tp.AppArmorProfileOptions{AllowBPF: true}},
+		"capsall-pod":    {false, tp.AppArmorProfileOptions{AllowMount: true, AllowPtrace: true, AllowBPF: true}},
+		"privileged-pod": {true, tp.AppArmorProfileOptions{Privileged: true, AllowMount: true, AllowPtrace: true, AllowBPF: true}},
 	}
 
 	if len(dm.K8sPods) != len(order) {
