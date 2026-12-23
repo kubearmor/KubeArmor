@@ -27,7 +27,8 @@ RUN CGO_ENABLED=0 GO111MODULE=on GOPROXY=off go build -a -o manager cmd/main.go
 # Build controller with scratch as base image
 FROM scratch AS controller
 WORKDIR /
-COPY --from=builder /workspace/manager .
+COPY --from=builder --chown=1000:1000 /workspace/manager .
+USER 1000:1000
 ENTRYPOINT ["/manager"]
 
 # Build controller with ubi as base image
