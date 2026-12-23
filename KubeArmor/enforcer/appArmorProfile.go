@@ -503,13 +503,12 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 	// check apparmor profile
 	var oldProfile string
 	if strings.Contains(appArmorProfile, "kubearmor.host") {
-		hostProfilePath := ae.profileFilePath("kubearmor.host")
-		if _, err := os.Stat(hostProfilePath); os.IsNotExist(err) {
+		if _, err := ae.statProfileFile("kubearmor.host"); os.IsNotExist(err) {
 			return 0, err.Error(), false
 		}
 
 		// get the old profile
-		profile, err := os.ReadFile(hostProfilePath)
+		profile, err := ae.readProfileFile("kubearmor.host")
 		if err != nil {
 			return 0, err.Error(), false
 		}
@@ -522,14 +521,13 @@ func (ae *AppArmorEnforcer) GenerateAppArmorProfile(appArmorProfile string, secu
 			return 0, "Invalid apparmor profile name: " + appArmorProfile, false
 		}
 
-		profilePath := ae.profileFilePath(appArmorProfile)
-		if _, err := os.Stat(profilePath); os.IsNotExist(err) {
+		if _, err := ae.statProfileFile(appArmorProfile); os.IsNotExist(err) {
 			return 0, err.Error(), false
 		}
 
 		// get the old profile
 
-		profile, err := os.ReadFile(profilePath)
+		profile, err := ae.readProfileFile(appArmorProfile)
 		if err != nil {
 			return 0, err.Error(), false
 		}

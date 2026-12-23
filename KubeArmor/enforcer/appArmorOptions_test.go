@@ -321,12 +321,17 @@ func TestAppArmorBPFCarveOut(t *testing.T) {
 	// Verify parser acceptance if apparmor_parser and base includes exist on host.
 	if parserPath, err := exec.LookPath("apparmor_parser"); err == nil {
 		if _, err := os.Stat("/etc/apparmor.d/abstractions/base"); err == nil {
-			tmpFile := filepath.Join(t.TempDir(), profileName)
+			tmpDir := t.TempDir()
+			tmpFile := filepath.Join(tmpDir, profileName)
+			cacheDir := filepath.Join(tmpDir, "cache")
+			if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+				t.Fatalf("failed creating temp cache dir: %v", err)
+			}
 			if err := os.WriteFile(tmpFile, []byte(rendered), 0o600); err != nil {
 				t.Fatalf("failed writing temp profile: %v", err)
 			}
-			if out, err := exec.Command(parserPath, "-Q", tmpFile).CombinedOutput(); err != nil {
-				t.Fatalf("apparmor_parser -Q failed: %v\n%s", err, string(out))
+			if out, err := exec.Command(parserPath, "-Q", "-K", "-L", cacheDir, tmpFile).CombinedOutput(); err != nil {
+				t.Fatalf("apparmor_parser -Q -K failed: %v\n%s", err, string(out))
 			}
 		}
 	}
