@@ -53,6 +53,21 @@ func hasDirFromSource(spec tp.SecuritySpec) bool {
 	return false
 }
 
+// dirOnlyFromSource checks whether a rule's fromSource has only dir entries. AppArmor skips
+// them, so such a rule must leave the profile untouched: an Allow rule would otherwise drop
+// "file,"/"network,"/"capability," under a block posture without adding anything to allow.
+func dirOnlyFromSource(sources []tp.MatchSourceType) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	for _, src := range sources {
+		if len(src.Path) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // ResolvedProcessWhiteListConflicts Function
 func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 	for source, val := range prof.FromSource {
@@ -66,6 +81,9 @@ func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 
 // SetProcessMatchPaths Function
 func (ae *AppArmorEnforcer) SetProcessMatchPaths(path tp.ProcessPathType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(path.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -111,6 +129,9 @@ func (ae *AppArmorEnforcer) SetProcessMatchPaths(path tp.ProcessPathType, prof *
 
 // SetProcessMatchDirectories Function
 func (ae *AppArmorEnforcer) SetProcessMatchDirectories(dir tp.ProcessDirectoryType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(dir.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -166,6 +187,9 @@ func (ae *AppArmorEnforcer) SetProcessMatchPatterns(pat tp.ProcessPatternType, p
 
 // SetFileMatchPaths Function
 func (ae *AppArmorEnforcer) SetFileMatchPaths(path tp.FilePathType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(path.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -205,6 +229,9 @@ func (ae *AppArmorEnforcer) SetFileMatchPaths(path tp.FilePathType, prof *Profil
 
 // SetFileMatchDirectories Function
 func (ae *AppArmorEnforcer) SetFileMatchDirectories(dir tp.FileDirectoryType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(dir.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -262,6 +289,9 @@ func (ae *AppArmorEnforcer) SetFileMatchPatterns(pat tp.FilePatternType, prof *P
 
 // SetNetworkMatchProtocols Function
 func (ae *AppArmorEnforcer) SetNetworkMatchProtocols(proto tp.NetworkProtocolType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(proto.FromSource) {
+		return
+	}
 	//forcing the protocol to lowercase
 	proto.Protocol = strings.ToLower(proto.Protocol)
 
@@ -305,6 +335,9 @@ func (ae *AppArmorEnforcer) SetNetworkMatchProtocols(proto tp.NetworkProtocolTyp
 
 // SetCapabilitiesMatchCapabilities Function
 func (ae *AppArmorEnforcer) SetCapabilitiesMatchCapabilities(cap tp.CapabilitiesCapabilityType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(cap.FromSource) {
+		return
+	}
 	if !deny {
 		prof.Capabilities = head
 	}

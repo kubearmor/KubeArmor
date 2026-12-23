@@ -24,7 +24,7 @@ type MatchDirectoryType string
 // +kubebuilder:validation:Pattern=(^\/+.*[^\/]$)|(^\/$|^\/.*\/$)
 type MatchSyscallPathType string
 
-// +kubebuilder:validation:XValidation:rule="!(has(self.path) && has(self.dir))",message="fromSource: set either path or dir, not both"
+// +kubebuilder:validation:XValidation:rule="has(self.path) != has(self.dir)",message="fromSource: set exactly one of path or dir"
 // +kubebuilder:validation:XValidation:rule="!(has(self.recursive) && self.recursive) || has(self.dir)",message="fromSource: recursive can only be used with dir"
 type MatchSourceType struct {
 	// +kubebuilder:validation:Optional

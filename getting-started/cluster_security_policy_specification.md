@@ -283,7 +283,7 @@ Now, we will briefly explain how to define a cluster security policy.
           - path: /bin/bash
     ```
 
-    A directory can be specified with dir instead of path in fromSource, so that the rule applies to all the executables in that directory without listing each of them. If recursive is enabled, the executables in its subdirectories are covered as well. For example, the following policy covers /bin/sleep executed by any executable in /usr/local/bin/ or its subdirectories. dir in fromSource is supported for process, file, network and capabilities rules. Each fromSource entry takes either path or dir, not both, and recursive can only be used with dir; to cover an executable and a directory, list them as separate entries.
+    A directory can be specified with dir instead of path in fromSource, so that the rule applies to all the executables in that directory without listing each of them. If recursive is enabled, the executables in its subdirectories are covered as well. For example, the following policy covers /bin/sleep executed by any executable in /usr/local/bin/ or its subdirectories. dir in fromSource is supported for process, file, network and capabilities rules. Each fromSource entry takes exactly one of path or dir, and recursive can only be used with dir; to cover an executable and a directory, list them as separate entries.
 
     ```text
       process:

@@ -96,8 +96,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -161,8 +161,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -212,8 +212,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -317,8 +317,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -360,8 +360,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -443,8 +443,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'
@@ -500,8 +500,8 @@ spec:
                                 type: boolean
                             type: object
                             x-kubernetes-validations:
-                            - message: 'fromSource: set either path or dir, not both'
-                              rule: '!(has(self.path) && has(self.dir))'
+                            - message: 'fromSource: set exactly one of path or dir'
+                              rule: has(self.path) != has(self.dir)
                             - message: 'fromSource: recursive can only be used with
                                 dir'
                               rule: '!(has(self.recursive) && self.recursive) || has(self.dir)'

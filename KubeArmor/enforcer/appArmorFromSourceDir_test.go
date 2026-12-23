@@ -56,3 +56,45 @@ func TestHasDirFromSource(t *testing.T) {
 		t.Errorf("expected a dir fromSource in capabilities")
 	}
 }
+
+func TestAppArmorDirOnlyAllowKeepsPosture(t *testing.T) {
+	ae := &AppArmorEnforcer{}
+	dirOnly := []tp.MatchSourceType{{Dir: "/abc/dev/", Recursive: true}}
+	block := tp.DefaultPosture{FileAction: "block", NetworkAction: "block", CapabilitiesAction: "block"}
+
+	policies := []tp.SecurityPolicy{{
+		Spec: tp.SecuritySpec{
+			Process: tp.ProcessType{
+				MatchPaths:       []tp.ProcessPathType{{Path: "/bin/ls", Action: "Allow", FromSource: dirOnly}},
+				MatchDirectories: []tp.ProcessDirectoryType{{Directory: "/bin/", Action: "Allow", FromSource: dirOnly}},
+			},
+			File: tp.FileType{
+				MatchPaths:       []tp.FilePathType{{Path: "/etc/passwd", Action: "Allow", FromSource: dirOnly}},
+				MatchDirectories: []tp.FileDirectoryType{{Directory: "/etc/", Action: "Allow", FromSource: dirOnly}},
+			},
+			Network:      tp.NetworkType{MatchProtocols: []tp.NetworkProtocolType{{Protocol: "tcp", Action: "Allow", FromSource: dirOnly}}},
+			Capabilities: tp.CapabilitiesType{MatchCapabilities: []tp.CapabilitiesCapabilityType{{Capability: "net_raw", Action: "Allow", FromSource: dirOnly}}},
+		},
+	}}
+
+	// a rule with only dir sources is skipped, so it must not switch the profile to an
+	// allow list, which would block everything with nothing allowed
+	_, profile := ae.GenerateProfileBody(policies, block, false)
+	if !profile.File || !profile.Network || !profile.Capabilities {
+		t.Errorf("expected file, network and capability to stay allowed, got file=%v network=%v capability=%v",
+			profile.File, profile.Network, profile.Capabilities)
+	}
+	if len(profile.FromSource) != 0 {
+		t.Errorf("expected no subprofiles, got %v", profile.FromSource)
+	}
+
+	// a path source next to the dir source is still enforced as before
+	policies[0].Spec.File.MatchPaths[0].FromSource = append(dirOnly, tp.MatchSourceType{Path: "/usr/bin/cat"})
+	_, profile = ae.GenerateProfileBody(policies, block, false)
+	if profile.File {
+		t.Errorf("expected the /usr/bin/cat allow rule to apply the block posture")
+	}
+	if _, ok := profile.FromSource["/usr/bin/cat"].FilePaths["/etc/passwd"]; !ok {
+		t.Errorf("expected /etc/passwd in the /usr/bin/cat subprofile")
+	}
+}
