@@ -91,7 +91,7 @@ Items typically covered (see issue #2704 for the canonical template):
 - Marketplace updates: AWS/EKS, Red Hat Catalog, MicroK8s plugin, DigitalOcean 1-Click App.
 - Mark the release in `STABLE-RELEASE`.
 - Refresh the helm getting-started guide.
-- Confirm whether the [Operator bundle](./pkg/KubeArmorOperator/bundle) needs a manual update.
+- Review the [Operator configuration](./pkg/KubeArmorOperator/config) to determine whether the bundle needs an update. To regenerate it, run `make -C pkg/KubeArmorOperator bundle` from the repository root.
 - Confirm helm charts have been released from the [charts](https://github.com/kubearmor/charts) repository.
 
 The manual elements exist because some platforms cannot be exercised in CI for cost or licensing reasons.
@@ -116,7 +116,7 @@ The following repositories under [github.com/kubearmor](https://github.com/kubea
 
 - [`charts`](https://github.com/kubearmor/charts) — Helm charts, tagged in sync with each KubeArmor release.
 - [`kubearmor-client`](https://github.com/kubearmor/kubearmor-client) — the `karmor` CLI, released independently but compatible with the latest two KubeArmor MINOR releases.
-- The Operator bundle (lives in this repo under [`pkg/KubeArmorOperator`](./pkg/KubeArmorOperator)) — updated per the release checklist when the bundle changes.
+- The Operator bundle (generated under `pkg/KubeArmorOperator/bundle` by the [Operator Makefile](./pkg/KubeArmorOperator/Makefile)) — updated per the release checklist when the bundle changes.
 
 See the [Related Repositories](./README.md#related-repositories) section of the README for the full inventory.
 
