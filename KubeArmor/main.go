@@ -6,7 +6,7 @@ package main
 
 import (
 	"net/http"
-	"net/http/pprof"
+	"net/http/pprof" // #nosec G108 -- served on a dedicated mux only when EnablePprof is true
 	"os"
 	"path/filepath"
 	"strings"
