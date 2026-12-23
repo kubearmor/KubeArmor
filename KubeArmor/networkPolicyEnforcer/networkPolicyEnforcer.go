@@ -1427,7 +1427,12 @@ func nftRuleExprs(t *nftables.Table, rule string, setID *uint32) ([]expr.Any, []
 			if tok == "oifname" {
 				key = expr.MetaKeyOIFNAME
 			}
-			err = match([]expr.Any{&expr.Meta{Key: key, Register: 1}}, nftables.TypeIFName, values(), parseIfname)
+			vals := values()
+			if slices.Contains(vals, `"*"`) {
+				// "*" matches every interface, so skip the match (an empty prefix is rejected by the kernel)
+				break
+			}
+			err = match([]expr.Any{&expr.Meta{Key: key, Register: 1}}, nftables.TypeIFName, vals, parseIfname)
 
 		case "ip", "ip6":
 			// saddr offset/len within the IPv4/IPv6 header; daddr follows saddr
