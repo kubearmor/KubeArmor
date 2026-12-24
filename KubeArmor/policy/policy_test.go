@@ -218,6 +218,12 @@ func TestContainerPolicy(t *testing.T) {
 			}(),
 			wantStatus: pb.PolicyStatus_Applied,
 		},
+		{
+			name:       "Unknown field",
+			enabled:    true,
+			input:      []byte(`{"object":{"metadata":{"name":"test-policy"}},"unknownField":"value"}`),
+			wantStatus: pb.PolicyStatus_Invalid,
+		},
 	}
 
 	for _, tt := range tests {
@@ -293,6 +299,12 @@ func TestHostPolicy(t *testing.T) {
 				return b
 			}(),
 			wantStatus: pb.PolicyStatus_Applied,
+		},
+		{
+			name:       "Unknown field",
+			enabled:    true,
+			input:      []byte(`{"object":{"metadata":{"name":"host-policy"}},"unknownField":"value"}`),
+			wantStatus: pb.PolicyStatus_Invalid,
 		},
 	}
 
