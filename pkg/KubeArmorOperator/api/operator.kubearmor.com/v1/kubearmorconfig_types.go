@@ -32,6 +32,10 @@ type ImageSpec struct {
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// PriorityClassName of the component's pods, overrides globalPriorityClassName.
+	// It has no effect on kubearmorInitImage, which runs in the kubearmor pod.
+	PriorityClassName string `json:"priorityClassName,omitempty"`
 }
 
 type Tls struct {
@@ -90,6 +94,9 @@ type KubeArmorConfigSpec struct {
 	GloabalImagePullSecrets []corev1.LocalObjectReference `json:"globalImagePullSecrets,omitempty"`
 
 	GlobalTolerations []corev1.Toleration `json:"globalTolerations,omitempty"`
+
+	// GlobalPriorityClassName is used for components without their own priorityClassName
+	GlobalPriorityClassName string `json:"globalPriorityClassName,omitempty"`
 
 	GlobalNodeSelector map[string]string `json:"globalNodeSelector,omitempty"`
 

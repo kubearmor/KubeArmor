@@ -198,6 +198,7 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 	if len(daemonset.Spec.Template.Spec.Tolerations) < 1 {
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &daemonset.Spec.Template.Spec.Tolerations)
 	}
+	daemonset.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorPriorityClassName)
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, ociArgs...)
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
 	daemonset.Spec.Template.Spec.InitContainers[0].Image = common.GetApplicationImage(common.KubeArmorInitName)
@@ -680,11 +681,13 @@ func (clusterWatcher *ClusterWatcher) deployControllerDeployment(deployment *app
 		if (common.IfNodeWithSecurtiyFs && controller.Spec.Template.Spec.NodeSelector == nil) ||
 			(!common.IfNodeWithSecurtiyFs && controller.Spec.Template.Spec.NodeSelector != nil) ||
 			!reflect.DeepEqual(controller.Spec.Template.Spec.Containers[0].Args, deployment.Spec.Template.Spec.Containers[0].Args) ||
-			!reflect.DeepEqual(controller.Spec.Template.Spec.Tolerations, controller.Spec.Template.Spec.Tolerations) {
+			!reflect.DeepEqual(controller.Spec.Template.Spec.Tolerations, controller.Spec.Template.Spec.Tolerations) ||
+			controller.Spec.Template.Spec.PriorityClassName != deployment.Spec.Template.Spec.PriorityClassName {
 			clusterWatcher.Log.Infof("Updating deployment %s", controller.Name)
 			controller.Spec.Template.Spec.NodeSelector = deployment.Spec.Template.Spec.NodeSelector
 			controller.Spec.Template.Spec.Containers = deployment.Spec.Template.Spec.Containers
 			controller.Spec.Template.Spec.Tolerations = deployment.Spec.Template.Spec.Tolerations
+			controller.Spec.Template.Spec.PriorityClassName = deployment.Spec.Template.Spec.PriorityClassName
 			clusterWatcher.Log.Infoln("updated deployment", controller)
 			_, err = clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Update(context.Background(), controller, metav1.UpdateOptions{})
 			if err != nil {
@@ -970,6 +973,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 	if len(controller.Spec.Template.Spec.Tolerations) < 1 {
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &controller.Spec.Template.Spec.Tolerations)
 	}
+	controller.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorControllerPriorityClassName)
 	UpdateArgsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.Containers[0].Args, common.KubeArmorRelayArgs)
 	UpdateImagePullSecretsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorControllerImagePullSecrets)
 	if len(relayServer.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
@@ -983,6 +987,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 	if len(relayServer.Spec.Template.Spec.Tolerations) < 1 {
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &relayServer.Spec.Template.Spec.Tolerations)
 	}
+	relayServer.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorRelayPriorityClassName)
 	// update relay env vars
 	relayServer.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{
 		{
@@ -1326,6 +1331,7 @@ func (clusterWatcher *ClusterWatcher) RotateTlsCerts() {
 	// scale down controller deployment to 0
 	controllerDeployment := deployments.GetKubeArmorControllerDeployment(common.Namespace)
 	controllerDeployment = addOwnership(controllerDeployment).(*appsv1.Deployment)
+	controllerDeployment.Spec.Template.Spec.PriorityClassName = resolvePriorityClassName(common.KubeArmorControllerPriorityClassName)
 	zeroReplicas := int32(0)
 	controllerDeployment.Spec.Replicas = &zeroReplicas
 	if _, err := clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Update(context.Background(), controllerDeployment, metav1.UpdateOptions{}); err != nil {

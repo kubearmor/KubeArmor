@@ -80,6 +80,7 @@ spec:
         - key: [taint key]
           operator: Exists|Equal
           effect: NoSchedule|PreferNoSchedule|NoExecute
+    globalPriorityClassName: [priority class name]             # DEFAULT - ""
     globalNodeSelector:                                        # DEFAULT - {}
         [label key]: [label value]
     globalEnv:                                                 # DEFAULT - []
@@ -120,12 +121,14 @@ These fields let you set scheduling and environment options once for all KubeArm
 |-------|------|------------|------------|
 | `globalImagePullSecrets` | list of `LocalObjectReference` (`- name: <secret>`) | Pod spec of every component | Fallback only: used for a component whose own `imagePullSecrets` (for example `kubearmorImage.imagePullSecrets`) is empty. A component-level list replaces the global list instead of being merged with it. |
 | `globalTolerations` | list of `Toleration` | Pod spec of every component | Fallback only: used for a component whose own `tolerations` is empty. A component-level list replaces the global list. |
+| `globalPriorityClassName` | string | Pod spec of every component | Fallback only: used for a component whose own `priorityClassName` (for example `kubearmorImage.priorityClassName`) is empty. The init container shares the `kubearmor` pod, so `kubearmorInitImage.priorityClassName` has no effect. |
 | `globalNodeSelector` | map of label key to value | Pod `nodeSelector` of every component | Merged: global labels are added first, then the component-level `nodeSelector` is applied on top, so a component value wins for the same key. |
 | `globalEnv` | list of `EnvVar` (`name`/`value`) | `kubearmor`, `kubearmor-init`, relay and controller containers | Merged: global variables are added first, then the component-level `env` is applied on top, so a component value wins for the same name. |
 
 Notes:
 
 - The operator watches the `KubeArmorConfig`, so changing any of these fields updates the existing daemonset and deployments in place.
+- The priority class must already exist in the cluster. To set it for the operator pod itself, use the Helm value `kubearmorOperator.priorityClassName`.
 - Removing a key from `globalNodeSelector` or a variable from `globalEnv` also removes it from the components on the next update.
 - For the `kubearmor` daemonset, `globalNodeSelector` is combined with the node labels the operator uses to match each node's enforcer, runtime and socket, so set only labels that the target nodes actually carry.
 
@@ -140,6 +143,7 @@ spec:
           operator: Equal
           value: security
           effect: NoSchedule
+    globalPriorityClassName: system-node-critical
     globalNodeSelector:
         example.com/pool: security
     globalEnv:
