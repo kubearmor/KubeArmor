@@ -4,6 +4,7 @@
 package feeder
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -205,5 +206,61 @@ func TestUpdateMatchedPolicyFromSourcePrecedence(t *testing.T) {
 					got.Type, got.PolicyName, got.Action, tt.wantType, tt.wantPolicyName, tt.wantAction)
 			}
 		})
+	}
+}
+
+// atags is written to the file and stdout log output as is, so it has to agree with tags
+func TestUpdateMatchedPolicyATags(t *testing.T) {
+	tags := []string{"MITRE", "T1046"}
+	policy := tp.HostSecurityPolicy{
+		Metadata: map[string]string{"policyName": "tagged"},
+		Spec: tp.HostSecuritySpec{
+			Network:      tp.NetworkType{MatchProtocols: []tp.NetworkProtocolType{{Protocol: "tcp", Action: "Block", Tags: tags}}},
+			Capabilities: tp.CapabilitiesType{MatchCapabilities: []tp.CapabilitiesCapabilityType{{Capability: "net_raw", Action: "Block", Tags: tags}}},
+			Syscalls:     tp.SyscallsType{MatchSyscalls: []tp.SyscallMatchType{{Syscalls: []string{"unlink"}, Tags: tags}}},
+			Device:       tp.DeviceType{MatchDevice: []tp.DeviceMatchType{{Class: "HID", Action: "Block", Tags: tags}}},
+		},
+	}
+	hostLog := func(operation, resource, data, result string) tp.Log {
+		return tp.Log{Operation: operation, ProcessName: "/usr/bin/x", Source: "/usr/bin/x", Resource: resource, Data: data, Result: result}
+	}
+
+	tests := []struct {
+		name string
+		log  tp.Log
+	}{
+		{"network", networkLog("/usr/bin/curl", "Permission denied")},
+		{"capabilities", hostLog("Capabilities", "CAP_NET_RAW", "", "Operation not permitted")},
+		{"syscall", hostLog("Syscall", "/tmp/x", "syscall=SYS_UNLINK", "Passed")},
+		{"device", hostLog("Device", "USB HID_1_1 1", "", "Permission denied")},
+	}
+
+	fd := newHostPolicyFeeder(t, []tp.HostSecurityPolicy{policy}, tp.DefaultPosture{})
+	// capability rules are only matched as Capabilities events with BPFLSM
+	fd.Enforcer = "BPFLSM"
+	fd.UpdateHostSecurityPolicies("MODIFIED", []tp.HostSecurityPolicy{policy})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := fd.UpdateMatchedPolicy(tt.log)
+			if got.PolicyName != "tagged" || got.Tags != "MITRE,T1046" || !slices.Equal(got.ATags, tags) {
+				t.Errorf("policy=%q tags=%q atags=%v, want policy=\"tagged\" tags=\"MITRE,T1046\" atags=%v", got.PolicyName, got.Tags, got.ATags, tags)
+			}
+		})
+	}
+}
+
+// a default posture alert drops the tags of an earlier matched rule, atags included
+func TestUpdateMatchedPolicyDefaultPostureClearsATags(t *testing.T) {
+	policy := hostPolicy("tcp-allow", nil, []tp.NetworkProtocolType{{Protocol: "tcp", Action: "Allow"}})
+	fd := newHostPolicyFeeder(t, []tp.HostSecurityPolicy{policy}, tp.DefaultPosture{})
+
+	log := networkLog("/usr/bin/curl", "Permission denied")
+	log.Resource = "domain=AF_INET type=SOCK_DGRAM protocol=UDP"
+	log.Tags, log.ATags = "OLD", []string{"OLD"}
+
+	got := fd.UpdateMatchedPolicy(log)
+	if got.PolicyName != "DefaultPosture" || got.Tags != "" || len(got.ATags) != 0 {
+		t.Errorf("policy=%q tags=%q atags=%v, want policy=\"DefaultPosture\" with no tags", got.PolicyName, got.Tags, got.ATags)
 	}
 }
