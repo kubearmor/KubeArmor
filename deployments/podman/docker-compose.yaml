@@ -1,7 +1,7 @@
 services:
   kubearmor-init:
     container_name: kubearmor-init
-    image: docker.io/kubearmor/kubearmor-init@sha256:f1704820c0ff4469abc74927e3c4da5dfed28a57cb49effa0deaf936921fca6a
+    image: docker.io/kubearmor/kubearmor-init@sha256:6bea630a64e163803dd5f2354751b0cc3ea7f26f170125154ccab86e77fb7f7e
     pull_policy: "always"
     user: root
     labels:
