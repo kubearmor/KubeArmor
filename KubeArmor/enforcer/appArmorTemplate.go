@@ -5,7 +5,7 @@ package enforcer
 
 // ProfileHeader contain sAppArmor Profile/SubProfile header config
 type ProfileHeader struct {
-	File, Network, Capabilities, Privileged bool
+	File, Network, Capabilities, Privileged, AllowMount, AllowPtrace, AllowBPF bool
 }
 
 // Init sets the presence of Entity headers to true by default
@@ -14,6 +14,9 @@ func (h *ProfileHeader) Init() {
 	h.Network = true
 	h.Capabilities = true
 	h.Privileged = false
+	h.AllowMount = false
+	h.AllowPtrace = false
+	h.AllowBPF = false
 }
 
 // RuleConfig contains details for individual apparmor rules
@@ -129,11 +132,19 @@ profile {{.Name}} flags=(attach_disconnected,mediate_deleted) {
 	deny @{PROC}/kmem rwklx,
 	deny @{PROC}/kcore rwklx,
 
+	{{ if not .AllowMount }}
 	deny mount,
+	{{end}}
 	
 	deny /sys/[^f]*/** wklx,
 	deny /sys/f[^s]*/** wklx,
+	{{ if .AllowBPF }}
+	deny /sys/fs/[^bc]*/** wklx,
+	deny /sys/fs/b[^p]*/** wklx,
+	deny /sys/fs/bp[^f]*/** wklx,
+	{{ else }}
 	deny /sys/fs/[^c]*/** wklx,
+	{{ end }}
 	deny /sys/fs/c[^g]*/** wklx,
 	deny /sys/fs/cg[^r]*/** wklx,
 	deny /sys/firmware/efi/efivars/** rwklx,
@@ -208,12 +219,16 @@ profile {{$v := $.Name | split "."}}{{$v._0}}_{{ regexReplaceAllLiteral "[^a-z A
 	#include <abstractions/base>
 	{{ if .Privileged }}
 	## == For privileged workloads == ##
-	umount,
-	mount,
 	signal,
 	unix,
-	ptrace,
 	dbus,
+	{{end}}
+	{{ if or .Privileged .AllowMount }}
+	umount,
+	mount,
+	{{end}}
+	{{ if or .Privileged .AllowPtrace }}
+	ptrace,
 	{{end}}
 	{{ if .File}}file,{{end}}
 	{{ if .Network}}network,{{end}}
