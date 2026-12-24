@@ -453,10 +453,22 @@ func sortFromSourceFirst(policies []tp.MatchPolicy) {
 
 // UpdateSecurityPolicies Function
 func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
+	// One endpoint per container: keep one entry per container, so a policy scoped to one
+	// container (kubearmor.io/container.name) is not overwritten by a sibling container's
+	// endpoint. The pod-level key is still written for logs without a container name.
 	name := endPoint.NamespaceName + "_" + endPoint.EndPointName
+	ctrName := ""
+	if endPoint.ContainerName != "" {
+		ctrName = name + "_" + endPoint.ContainerName
+	}
 
 	if action == "DELETED" {
+		fd.SecurityPoliciesLock.Lock()
 		delete(fd.SecurityPolicies, name)
+		if ctrName != "" {
+			delete(fd.SecurityPolicies, ctrName)
+		}
+		fd.SecurityPoliciesLock.Unlock()
 	}
 
 	// ADDED | MODIFIED
@@ -803,6 +815,9 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 
 	fd.SecurityPoliciesLock.Lock()
 	fd.SecurityPolicies[name] = matches
+	if ctrName != "" {
+		fd.SecurityPolicies[ctrName] = matches
+	}
 	fd.SecurityPoliciesLock.Unlock()
 }
 
@@ -1440,6 +1455,12 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 
 		if log.NamespaceName != "" && log.PodName != "" {
 			key = log.NamespaceName + "_" + log.PodName
+			// prefer the container's own entry (policies can be scoped to one container)
+			if log.ContainerName != "" {
+				if _, ok := fd.SecurityPolicies[key+"_"+log.ContainerName]; ok {
+					key = key + "_" + log.ContainerName
+				}
+			}
 		}
 
 		secPolicies := fd.SecurityPolicies[key].Policies
