@@ -31,6 +31,14 @@ type KubeArmorNetworkPolicySpec struct {
 	Message string `json:"message,omitempty"`
 	// +kubebuilder:validation:optional
 	Action ActionType `json:"action,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// ApplyOnForward also applies the Block and Audit rules of a host policy (nodeSelector)
+	// to the forwarded traffic of the pods on the node: egress rules to traffic from them,
+	// ingress rules to traffic to them. Rules need a CIDR or a port; port-only rules also
+	// match traffic inside the cluster (e.g. blocking port 53 breaks pod DNS).
+	// Allow and quota rules are not applied to forwarded traffic.
+	ApplyOnForward bool `json:"applyOnForward,omitempty"`
 }
 
 // KubeArmorNetworkPolicyStatus defines the observed state of KubeArmorNetworkPolicy

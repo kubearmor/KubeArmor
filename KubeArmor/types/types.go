@@ -780,6 +780,9 @@ type NetworkSecuritySpec struct {
 	Tags     []string `json:"tags,omitempty"`
 	Message  string   `json:"message,omitempty"`
 	Action   string   `json:"action"`
+
+	// ApplyOnForward also applies the host policy's Block/Audit rules to forwarded traffic (e.g. pods)
+	ApplyOnForward bool `json:"applyOnForward,omitempty"`
 }
 
 // NetworkSecurityPolicy Structure

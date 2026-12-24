@@ -6,6 +6,8 @@ package networkpolicyenforcer
 import (
 	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/nftables"
@@ -133,6 +135,66 @@ func TestGenerateRules(t *testing.T) {
 			policyLevel: "pod",
 			expected: []NetworkRule{
 				{TableFamily: "ip6", Chain: "INPUT", RuleContent: "iifname \"eth0\" ip6 saddr fe80::/10 tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
+			},
+		},
+		{
+			name:        "Forwarded traffic: host egress rule at node level",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "1.1.1.0/24"}}},
+			ports:       []tp.PortType{{Port: "443", Protocol: "TCP"}},
+			action:      "Block",
+			policyName:  "fwd-out",
+			policyLevel: "node",
+			podIPs:      []string{"10.42.0.5", "10.42.0.6"},
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "FORWARD", RuleContent: "ip saddr { 10.42.0.5, 10.42.0.6 } ip daddr 1.1.1.0/24 tcp dport 443 log prefix \"fwd-out Egress Block node\" group 0 drop"},
+			},
+		},
+		{
+			name:        "Forwarded traffic: port-only host rule at node level (both families)",
+			direction:   "Egress",
+			ports:       []tp.PortType{{Port: "25", Protocol: "TCP"}},
+			action:      "Block",
+			policyName:  "no-smtp",
+			policyLevel: "node",
+			podIPs:      []string{"10.42.0.5", "fd00::5"},
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "FORWARD", RuleContent: "ip saddr 10.42.0.5 tcp dport 25 log prefix \"no-smtp Egress Block node\" group 0 drop"},
+				{TableFamily: "ip6", Chain: "FORWARD", RuleContent: "ip6 saddr fd00::5 tcp dport 25 log prefix \"no-smtp Egress Block node\" group 0 drop"},
+			},
+		},
+		{
+			name:        "Forwarded traffic: port-only ingress at node level, only families with pods",
+			direction:   "Ingress",
+			ports:       []tp.PortType{{Port: "8080", Protocol: "TCP"}},
+			action:      "Block",
+			policyName:  "no-8080",
+			policyLevel: "node",
+			podIPs:      []string{"10.42.0.5"},
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "FORWARD", RuleContent: "ip daddr 10.42.0.5 tcp dport 8080 log prefix \"no-8080 Ingress Block node\" group 0 drop"},
+			},
+		},
+		{
+			name:        "Forwarded traffic: no pods on the node, no rules",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "1.1.1.0/24"}}},
+			action:      "Block",
+			policyName:  "fwd-out",
+			policyLevel: "node",
+			expected:    nil,
+		},
+		{
+			name:        "Forwarded traffic: host ingress rule at node level",
+			direction:   "Ingress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}}},
+			ifaces:      []string{"eth0"},
+			action:      "Audit",
+			policyName:  "fwd-in",
+			policyLevel: "node",
+			podIPs:      []string{"10.42.0.5", "fd00::5"},
+			expected: []NetworkRule{
+				{TableFamily: "ip6", Chain: "FORWARD", RuleContent: "iifname \"eth0\" ip6 daddr fd00::5 ip6 saddr 2001:db8::/32 log prefix \"fwd-in Ingress Audit node\" group 0 accept"},
 			},
 		},
 		{
@@ -632,5 +694,24 @@ func TestNextKey(t *testing.T) {
 		if !reflect.DeepEqual(got, tt.want) || overflow != tt.overflow || !reflect.DeepEqual(in, tt.in) {
 			t.Errorf("nextKey(%v) = %v, %v (input mutated: %v)", tt.in, got, overflow, !reflect.DeepEqual(in, tt.in))
 		}
+	}
+}
+
+func TestBuildKubeArmorLogNodeLevel(t *testing.T) {
+	ne := &NetworkPolicyEnforcer{EndPointsLock: &sync.RWMutex{}, EndPoints: map[string]tp.EndPoint{
+		"10.42.0.217": {NamespaceName: "default", EndPointName: "client", Labels: map[string]string{"app": "client"}},
+	}}
+	info := packetInfo{srcIP: "10.42.0.217", dstIP: "1.1.1.1", srcPort: 40000, dstPort: 443, protocol: 6}
+
+	// a host rule applied to forwarded traffic reports the pod that sent the packet
+	log := ne.buildKubeArmorLog(info, "fwd Egress Block node", strings.Fields("fwd Egress Block node"))
+	if log.PodName != "client" || log.NamespaceName != "default" || log.Labels != "app=client" ||
+		log.Type != "MatchedPolicy" || log.PolicyName != "fwd" || log.Action != "Block" || strings.Contains(log.Data, "QuotaLevel") {
+		t.Fatalf("unexpected node-level log: %+v", log)
+	}
+
+	// host-level rules still don't map pod metadata
+	if log := ne.buildKubeArmorLog(info, "fwd Egress Block host", strings.Fields("fwd Egress Block host")); log.PodName != "" {
+		t.Fatalf("host-level log should not have pod metadata: %+v", log)
 	}
 }

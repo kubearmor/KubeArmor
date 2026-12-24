@@ -312,9 +312,10 @@ func (ne *NetworkPolicyEnforcer) buildKubeArmorLog(info packetInfo, prefix strin
 		targetIP = info.dstIP
 	}
 
-	// KubeArmor appends 'pod', 'policy', or 'host' at parts[3].
+	// KubeArmor appends 'pod', 'policy', 'host' or 'node' at parts[3].
+	// 'node' (host rule on forwarded traffic) also maps the pod, so the alert shows which pod it was.
 	isPodPolicy := false
-	if len(parts) > 3 && (parts[3] == "pod" || parts[3] == "policy") {
+	if len(parts) > 3 && (parts[3] == "pod" || parts[3] == "policy" || parts[3] == "node") {
 		isPodPolicy = true
 	}
 
@@ -525,6 +526,17 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 	neededTimers := map[string]uint32{}
 	matchedPods := make(map[string]bool)
 
+	// IPs of the pods on this node: host rules applied to forwarded traffic match only
+	// traffic from (egress) or to (ingress) these pods. Sorted so the rules are stable.
+	var localPodIPs []string
+	for _, ep := range endpoints {
+		if ep.PodIP != "" {
+			localPodIPs = append(localPodIPs, ep.PodIP)
+		}
+	}
+	slices.Sort(localPodIPs)
+	localPodIPs = slices.Compact(localPodIPs)
+
 	// generate Rules
 	for _, policy := range secPolicies {
 
@@ -540,6 +552,31 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 		policyLevel := "pod"
 		if strings.EqualFold(policy.Spec.Level, "policy") {
 			policyLevel = "policy"
+		}
+
+		if isPodPolicy && policy.Spec.ApplyOnForward {
+			ne.Logger.Warnf("Policy %s uses 'applyOnForward' but targets pods — it is only applicable to host policies (nodeSelector) and will be ignored.", policyName)
+		}
+
+		// forwardRules copies a host rule to the FORWARD chains (traffic routed through the node,
+		// e.g. pods) when the policy sets applyOnForward. Only Block/Audit rules with a CIDR or a port:
+		// a rule with neither would match all forwarded traffic.
+		forwardRules := func(direction string, peers []tp.NetworkPeer, ports []tp.PortType, ifaces []string, action, limit, duration string, idx int) {
+			if isPodPolicy || !policy.Spec.ApplyOnForward || len(localPodIPs) == 0 {
+				return
+			}
+			hasCIDR := slices.ContainsFunc(peers, func(p tp.NetworkPeer) bool { return p.IPBlock != nil && p.IPBlock.CIDR != "" })
+			hasPort := slices.ContainsFunc(ports, func(p tp.PortType) bool { return p.Port != "" })
+			switch {
+			case limit != "" && duration != "":
+				ne.Logger.Warnf("Policy %s %s[%d]: quota rules are not applied to forwarded traffic.", policyName, strings.ToLower(direction), idx)
+			case !strings.EqualFold(action, "Block") && !strings.EqualFold(action, "Audit"):
+				ne.Logger.Warnf("Policy %s %s[%d]: only Block and Audit rules are applied to forwarded traffic.", policyName, strings.ToLower(direction), idx)
+			case !hasCIDR && !hasPort:
+				ne.Logger.Warnf("Policy %s %s[%d]: rules applied to forwarded traffic need a CIDR or a port.", policyName, strings.ToLower(direction), idx)
+			default:
+				newRules = append(newRules, generateRules(direction, peers, ports, ifaces, action, policyName, "", "", idx, &allQuotas, localPodIPs, false, "node")...)
+			}
 		}
 
 		// Edge case: level:Policy is meaningless on host policies (nodeSelector)
@@ -579,6 +616,7 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 
 			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
 			newRules = append(newRules, rules...)
+			forwardRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, ingress.Limit, ingress.Duration, idx)
 
 			if ingress.Limit != "" && ingress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(ingress.Limit)
@@ -620,6 +658,7 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 
 			rules := generateRules("Egress", egress.To, egress.Ports, egress.Interface, action, policyName, egress.Limit, egress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
 			newRules = append(newRules, rules...)
+			forwardRules("Egress", egress.To, egress.Ports, egress.Interface, action, egress.Limit, egress.Duration, idx)
 
 			if egress.Limit != "" && egress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(egress.Limit)
@@ -799,7 +838,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 	}
 
 	logLevelStr := " host"
-	if isPodPolicy {
+	if isPodPolicy || policyLevel == "node" { // "node": host rule applied to forwarded traffic
 		logLevelStr = " " + policyLevel
 	}
 	logPrefix := policyName + " " + direction + " " + action + logLevelStr
@@ -863,9 +902,25 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		protoPorts[proto] = append(protoPorts[proto], finalPort)
 	}
 
+	// nodePodMatch gives a "node" rule (host rule on forwarded traffic) its direction:
+	// egress = from this node's pods, ingress = to them. The FORWARD hook has no direction itself.
+	nodePodMatch := func(addrFamily string, pods []string) []string {
+		if policyLevel != "node" || isPodPolicy || len(pods) == 0 {
+			return nil
+		}
+		dir := "daddr"
+		if direction == "Egress" {
+			dir = "saddr"
+		}
+		if len(pods) == 1 {
+			return []string{fmt.Sprintf("%s %s %s", addrFamily, dir, pods[0])}
+		}
+		return []string{fmt.Sprintf("%s %s { %s }", addrFamily, dir, strings.Join(pods, ", "))}
+	}
+
 	buildRule := func(tableFamily, addrFamily string, cidrs []string, pods []string) {
 		var chains []string
-		if isPodPolicy {
+		if isPodPolicy || policyLevel == "node" {
 			chains = []string{"FORWARD"}
 		} else {
 			if direction == "Ingress" {
@@ -972,6 +1027,8 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 				}
 			}
 
+			parts = append(parts, nodePodMatch(addrFamily, pods)...)
+
 			// CIDR (Peers) — use addrFamily prefix so it works in both ip and inet tables
 			if len(cidrs) > 0 {
 				dir := "saddr"
@@ -1020,6 +1077,8 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 				}
 			}
 
+			parts = append(parts, nodePodMatch(addrFamily, pods)...)
+
 			// CIDR (Peers) — use addrFamily prefix so it works in both ip and inet tables
 			if len(cidrs) > 0 {
 				dir := "saddr"
@@ -1061,7 +1120,10 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 	skipV4 := !hasQuota && hasCIDRs && len(ipv4CIDRs) == 0
 	skipV6 := !hasQuota && hasCIDRs && len(ipv6CIDRs) == 0
 
-	if !skipV4 && (!isPodPolicy || len(podIPv4s) > 0) {
+	// pod rules and "node" rules need pods of the family
+	needsPods := isPodPolicy || policyLevel == "node"
+
+	if !skipV4 && (!needsPods || len(podIPv4s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table
 			buildRule("inet", "ip", ipv4CIDRs, podIPv4s)
@@ -1071,7 +1133,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		}
 	}
 
-	if !skipV6 && (!isPodPolicy || len(podIPv6s) > 0) {
+	if !skipV6 && (!needsPods || len(podIPv6s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table.
 			// For Host policies with quotas, we only compile the global quota once in the IPv4/inet block above,
@@ -1178,6 +1240,18 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 		newChain(ip6T, "ip6", "INPUT", nftables.ChainHookInput, 0, &hostPolicy),
 		newChain(ip6T, "ip6", "OUTPUT", nftables.ChainHookOutput, 0, &hostPolicy),
 	}
+	// FORWARD chains for host rules applied to forwarded traffic, created only when needed.
+	// Always policy accept: the host default posture must never apply to forwarded traffic.
+	nodePolicy := nftables.ChainPolicyAccept
+	for _, t := range []*nftables.Table{ipT, ip6T} {
+		family := "ip"
+		if t == ip6T {
+			family = "ip6"
+		}
+		if slices.ContainsFunc(ne.Rules, func(r NetworkRule) bool { return r.TableFamily == family && r.Chain == "FORWARD" }) {
+			hostChains = append(hostChains, newChain(t, family, "FORWARD", nftables.ChainHookForward, 0, &nodePolicy))
+		}
+	}
 	podChains := []*nftables.Chain{
 		newChain(inetT, "inet", "FORWARD", nftables.ChainHookForward, 1, &podPolicy),
 		newChain(inetT, "inet", "INPUT", nftables.ChainHookInput, 1, &podPolicy),
@@ -1200,6 +1274,9 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 			chainRule{chains[family+" OUTPUT"], `oifname "lo" accept`},
 			chainRule{chains[family+" OUTPUT"], `ct state { established, related } accept`},
 		)
+		if ch, ok := chains[family+" FORWARD"]; ok {
+			ruleList = append(ruleList, chainRule{ch, `ct state { established, related } accept`})
+		}
 	}
 	for _, r := range ne.Rules {
 		ch, ok := chains[r.TableFamily+" "+r.Chain]
