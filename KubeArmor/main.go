@@ -6,7 +6,7 @@ package main
 
 import (
 	"net/http"
-	"net/http/pprof" // #nosec G108 -- served on a dedicated mux only when EnablePprof is true
+	"net/http/pprof" // #nosec G108 -- registers on http.DefaultServeMux, which KubeArmor never serves; handlers are mounted on a dedicated mux only when EnablePprof is set
 	"os"
 	"path/filepath"
 	"strings"

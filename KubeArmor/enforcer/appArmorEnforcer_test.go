@@ -284,10 +284,18 @@ func TestUnregisterAppArmorProfileCleanup(t *testing.T) {
 	binDir := t.TempDir()
 	profileName := "kubearmor-test-profile"
 	profilePath := filepath.Join(tmpDir, profileName)
+	profilesFile := filepath.Join(tmpDir, "kernel-profiles")
+	argsLog := filepath.Join(binDir, "parser.args")
+	failFlag := filepath.Join(binDir, "fail")
 
 	origDir := appArmorDir
+	origProfilesFile := appArmorProfilesFile
 	appArmorDir = tmpDir + string(os.PathSeparator)
-	t.Cleanup(func() { appArmorDir = origDir })
+	appArmorProfilesFile = profilesFile
+	t.Cleanup(func() {
+		appArmorDir = origDir
+		appArmorProfilesFile = origProfilesFile
+	})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -312,9 +320,16 @@ func TestUnregisterAppArmorProfileCleanup(t *testing.T) {
 	if err := os.WriteFile(profilePath, []byte("## == Managed by KubeArmor == ##\n"), 0600); err != nil {
 		t.Fatalf("Failed to create temp profile: %v", err)
 	}
+	if err := os.WriteFile(profilesFile, []byte(profileName+" (enforce)\n"), 0600); err != nil {
+		t.Fatalf("Failed to create temp kernel profiles file: %v", err)
+	}
 
+	parserScript := "#!/bin/sh\n" +
+		"echo \"$*\" >> \"" + argsLog + "\"\n" +
+		"if [ -f \"" + failFlag + "\" ]; then exit 1; fi\n" +
+		"exit 0\n"
 	parserPath := filepath.Join(binDir, "apparmor_parser")
-	if err := os.WriteFile(parserPath, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+	if err := os.WriteFile(parserPath, []byte(parserScript), 0700); err != nil {
 		t.Fatalf("Failed to create mock apparmor_parser: %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -333,42 +348,83 @@ func TestUnregisterAppArmorProfileCleanup(t *testing.T) {
 
 	ae := &AppArmorEnforcer{
 		Logger:                         logger,
-		AppArmorProfiles:               map[string][]string{profileName: {"pod-1", "pod-2"}},
+		ApparmorDefault:                "## == Managed by KubeArmor == ##\nprofile apparmor-default {}\n",
+		ApparmorDefaultPrivileged:      "## == Managed by KubeArmor == ##\nprofile apparmor-default {}\n",
+		AppArmorProfiles:               map[string][]string{},
 		AppArmorProfilesLock:           new(sync.RWMutex),
 		AppArmorPrivilegedProfiles:     map[string]struct{}{profileName: {}},
 		AppArmorPrivilegedProfilesLock: new(sync.RWMutex),
 	}
 
 	// Missing profile returns false
-	if ok := ae.UnregisterAppArmorProfile("pod-1", "missing-profile", false); ok {
+	if ok := ae.UnregisterAppArmorProfile("ns1/web", "missing-profile", false); ok {
 		t.Fatalf("Expected false for missing profile")
 	}
 
-	// Removing one of two pods keeps the profile file
-	if ok := ae.UnregisterAppArmorProfile("pod-1", profileName, true); !ok {
-		t.Fatalf("Expected true when unregistering one of two pods")
+	// Two pods with the same name in different namespaces share the profile
+	ae.AppArmorProfiles[profileName] = []string{"ns1/web"}
+	if ok := ae.RegisterAppArmorProfile("ns2/web", profileName, true); !ok {
+		t.Fatalf("Expected RegisterAppArmorProfile to succeed for ns2/web")
 	}
-	if _, err := os.Stat(profilePath); err != nil {
-		t.Fatalf("Expected profile file to stay while pod-2 remains: %v", err)
+	if len(ae.AppArmorProfiles[profileName]) != 2 {
+		t.Fatalf("Expected 2 namespaced pods tracked, got %v", ae.AppArmorProfiles[profileName])
 	}
 
-	// Last pod with failing apparmor_parser -R returns false and keeps the file
-	if ok := ae.UnregisterAppArmorProfile("pod-2", profileName, true); ok {
+	// Deleting ns1/web keeps the profile file active for ns2/web
+	if ok := ae.UnregisterAppArmorProfile("ns1/web", profileName, true); !ok {
+		t.Fatalf("Expected true when unregistering ns1/web while ns2/web remains")
+	}
+	if _, err := os.Stat(profilePath); err != nil {
+		t.Fatalf("Expected profile file to stay while ns2/web remains: %v", err)
+	}
+
+	// Last pod with failing apparmor_parser -R returns false, keeps file, and clears map entries
+	if err := os.WriteFile(failFlag, []byte("1"), 0600); err != nil {
+		t.Fatalf("Failed to create fail flag: %v", err)
+	}
+	if ok := ae.UnregisterAppArmorProfile("ns2/web", profileName, true); ok {
 		t.Fatalf("Expected false when apparmor_parser -R fails")
 	}
 	if _, err := os.Stat(profilePath); err != nil {
 		t.Fatalf("Expected profile file to remain after detach failure: %v", err)
 	}
-
-	// Last pod with succeeding apparmor_parser -R removes file and map entries
-	if err := os.WriteFile(parserPath, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
-		t.Fatalf("Failed to update mock apparmor_parser: %v", err)
+	if _, exists := ae.AppArmorProfiles[profileName]; exists {
+		t.Fatalf("Expected profile to be cleared from AppArmorProfiles after detach failure")
 	}
-	if ok := ae.UnregisterAppArmorProfile("pod-2", profileName, true); !ok {
-		t.Fatalf("Expected true when removing last pod")
+	if _, exists := ae.AppArmorPrivilegedProfiles[profileName]; exists {
+		t.Fatalf("Expected profile to be cleared from AppArmorPrivilegedProfiles after detach failure")
+	}
+
+	// Re-registering after a failed cleanup must reload via apparmor_parser -r -W
+	if err := os.Remove(failFlag); err != nil {
+		t.Fatalf("Failed to remove fail flag: %v", err)
+	}
+	if ok := ae.RegisterAppArmorProfile("ns3/web", profileName, true); !ok {
+		t.Fatalf("Expected RegisterAppArmorProfile to succeed for ns3/web after failed cleanup")
+	}
+	argsBytes, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("Failed to read parser args log: %v", err)
+	}
+	if !strings.Contains(string(argsBytes), "-r -W "+profilePath) {
+		t.Fatalf("Expected apparmor_parser -r -W %s to run on re-register, got:\n%s", profilePath, string(argsBytes))
+	}
+
+	// Already-unloaded profile skips -R and still deletes the orphaned file and map entries
+	if err := os.WriteFile(profilesFile, []byte("other-profile (enforce)\n"), 0600); err != nil {
+		t.Fatalf("Failed to update temp kernel profiles file: %v", err)
+	}
+	if err := os.WriteFile(argsLog, []byte(""), 0600); err != nil {
+		t.Fatalf("Failed to clear parser args log: %v", err)
+	}
+	if err := os.WriteFile(failFlag, []byte("1"), 0600); err != nil {
+		t.Fatalf("Failed to create fail flag: %v", err)
+	}
+	if ok := ae.UnregisterAppArmorProfile("ns3/web", profileName, true); !ok {
+		t.Fatalf("Expected true when cleaning up an already-unloaded profile")
 	}
 	if _, err := os.Stat(profilePath); !os.IsNotExist(err) {
-		t.Fatalf("Expected profile file to be deleted, got err=%v", err)
+		t.Fatalf("Expected orphaned profile file to be deleted, got err=%v", err)
 	}
 	if _, exists := ae.AppArmorProfiles[profileName]; exists {
 		t.Fatalf("Expected profile to be removed from AppArmorProfiles")
@@ -376,10 +432,44 @@ func TestUnregisterAppArmorProfileCleanup(t *testing.T) {
 	if _, exists := ae.AppArmorPrivilegedProfiles[profileName]; exists {
 		t.Fatalf("Expected profile to be removed from AppArmorPrivilegedProfiles")
 	}
+	argsBytes, err = os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("Failed to read parser args log: %v", err)
+	}
+	if strings.Contains(string(argsBytes), "-R ") {
+		t.Fatalf("Expected apparmor_parser -R to be skipped for unloaded profile, got:\n%s", string(argsBytes))
+	}
+
+	// RemoveSafe failure still clears map entries so next register reloads the profile
+	if os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		roProfile := filepath.Join(roDir, profileName)
+		if err := os.WriteFile(roProfile, []byte("## == Managed by KubeArmor == ##\n"), 0600); err != nil {
+			t.Fatalf("Failed to create ro profile: %v", err)
+		}
+		if err := os.Chmod(roDir, 0500); err != nil {
+			t.Fatalf("Failed to chmod temp dir read-only: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+
+		appArmorDir = roDir + string(os.PathSeparator)
+		ae.AppArmorProfiles[profileName] = []string{"ns4/web"}
+		ae.AppArmorPrivilegedProfiles[profileName] = struct{}{}
+		if ok := ae.UnregisterAppArmorProfile("ns4/web", profileName, true); ok {
+			t.Fatalf("Expected false when RemoveSafe fails on read-only directory")
+		}
+		if _, exists := ae.AppArmorProfiles[profileName]; exists {
+			t.Fatalf("Expected profile to be cleared from AppArmorProfiles after RemoveSafe failure")
+		}
+		if _, exists := ae.AppArmorPrivilegedProfiles[profileName]; exists {
+			t.Fatalf("Expected profile to be cleared from AppArmorPrivilegedProfiles after RemoveSafe failure")
+		}
+		appArmorDir = tmpDir + string(os.PathSeparator)
+	}
 
 	// UpdateAppArmorProfile guard skips recreating deleted profile in K8s mode
 	cfg.GlobalCfg.K8sEnv = true
-	ae.UpdateAppArmorProfile(tp.EndPoint{NamespaceName: "default", EndPointName: "pod-2"}, profileName, nil)
+	ae.UpdateAppArmorProfile(tp.EndPoint{NamespaceName: "default", EndPointName: "ns3/web"}, profileName, nil)
 	if _, err := os.Stat(profilePath); !os.IsNotExist(err) {
 		t.Fatalf("Expected profile file not to be recreated by UpdateAppArmorProfile, got err=%v", err)
 	}

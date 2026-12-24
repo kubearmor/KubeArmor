@@ -876,7 +876,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 
 		if event == addEvent {
 			// update apparmor profiles
-			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], addEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
+			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["namespaceName"]+"/"+pod.Metadata["podName"], addEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
 			dm.OwnerInfoLock.RLock()
 			if updateAppArmor && pod.Annotations["kubearmor-policy"] == "enabled" && dm.OwnerInfo[pod.Metadata["podName"]].Ref != "Pod" {
 
@@ -925,7 +925,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 			dm.OwnerInfoLock.RUnlock()
 		} else if event == deleteEvent {
 			// update apparmor profiles
-			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], deleteEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
+			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["namespaceName"]+"/"+pod.Metadata["podName"], deleteEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
 		}
 	}
 
