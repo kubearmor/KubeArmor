@@ -166,7 +166,6 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		if len(daemonset.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
 			UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 		}
-		UpdateTolerationsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations)
 	}
 	// update images
 	if seccompPresent == "yes" && common.ConfigDefaultSeccompEnabled == "true" {
@@ -188,16 +187,13 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 	UpdateArgsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Containers[0].Args, common.KubeArmorArgs)
 	UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorImagePullSecrets)
 	daemonset.Spec.Template.Spec.Containers[0].Resources = resolveResources(common.KubeArmorResources, daemonset.Spec.Template.Spec.Containers[0].Resources)
-	UpdateTolerationsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations)
 	if len(daemonset.Spec.Template.Spec.ImagePullSecrets) < 1 {
 		utils.UpdateImagePullSecretFromGlobal(common.GlobalImagePullSecrets, &daemonset.Spec.Template.Spec.ImagePullSecrets)
 	}
 	if len(daemonset.Spec.Template.Spec.ImagePullSecrets) < 1 && len(ImagePullSecrets) > 0 {
 		UpdateImagePullSecretsIfDefinedAndUpdated(&daemonset.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 	}
-	if len(daemonset.Spec.Template.Spec.Tolerations) < 1 {
-		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &daemonset.Spec.Template.Spec.Tolerations)
-	}
+	daemonset.Spec.Template.Spec.Tolerations = daemonsetTolerations(len(daemonset.Spec.Template.Spec.InitContainers) != 0)
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, ociArgs...)
 	daemonset.Spec.Template.Spec.Containers[0].Args = append(daemonset.Spec.Template.Spec.Containers[0].Args, LsmFlagString)
 	daemonset.Spec.Template.Spec.InitContainers[0].Image = common.GetApplicationImage(common.KubeArmorInitName)
@@ -971,12 +967,12 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 		utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &controller.Spec.Template.Spec.Tolerations)
 	}
 	UpdateArgsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.Containers[0].Args, common.KubeArmorRelayArgs)
-	UpdateImagePullSecretsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorControllerImagePullSecrets)
+	UpdateImagePullSecretsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorRelayImagePullSecrets)
 	if len(relayServer.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
 		UpdateImagePullSecretsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 	}
 
-	UpdateTolerationsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.Tolerations, common.KubeArmorControllerTolerations)
+	UpdateTolerationsIfDefinedAndUpdated(&relayServer.Spec.Template.Spec.Tolerations, common.KubeArmorRelayTolerations)
 	if len(relayServer.Spec.Template.Spec.ImagePullSecrets) < 1 {
 		utils.UpdateImagePullSecretFromGlobal(common.GlobalImagePullSecrets, &relayServer.Spec.Template.Spec.ImagePullSecrets)
 	}
@@ -1326,6 +1322,7 @@ func (clusterWatcher *ClusterWatcher) RotateTlsCerts() {
 	// scale down controller deployment to 0
 	controllerDeployment := deployments.GetKubeArmorControllerDeployment(common.Namespace)
 	controllerDeployment = addOwnership(controllerDeployment).(*appsv1.Deployment)
+	controllerDeployment.Spec.Template.Spec.Tolerations = resolveTolerations(common.KubeArmorControllerTolerations)
 	zeroReplicas := int32(0)
 	controllerDeployment.Spec.Replicas = &zeroReplicas
 	if _, err := clusterWatcher.Client.AppsV1().Deployments(common.Namespace).Update(context.Background(), controllerDeployment, metav1.UpdateOptions{}); err != nil {

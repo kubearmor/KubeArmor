@@ -303,3 +303,63 @@ func TestUpdateImagesWithImageAndResources(t *testing.T) {
 	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", common.KubeArmorImage)
 	assert.Equal(t, expectedRes, common.KubeArmorResources)
 }
+
+func TestDaemonsetTolerationsOnCreate(t *testing.T) {
+	origGlobal := common.GlobalTolerations
+	origKubeArmor := common.KubeArmorTolerations
+	origInit := common.KubeArmorInitTolerations
+	t.Cleanup(func() {
+		common.GlobalTolerations = origGlobal
+		common.KubeArmorTolerations = origKubeArmor
+		common.KubeArmorInitTolerations = origInit
+	})
+
+	tol := func(key string) corev1.Toleration {
+		return corev1.Toleration{Key: key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+	}
+	global, agent, initTol := tol("global"), tol("agent"), tol("init")
+
+	tests := []struct {
+		name                          string
+		global, agent, init, expected []corev1.Toleration
+	}{
+		{name: "none set"},
+		{name: "global only", global: []corev1.Toleration{global}, expected: []corev1.Toleration{global}},
+		{name: "agent only", agent: []corev1.Toleration{agent}, expected: []corev1.Toleration{agent}},
+		{name: "agent replaces global", global: []corev1.Toleration{global}, agent: []corev1.Toleration{agent}, expected: []corev1.Toleration{agent}},
+		{name: "init is added to agent", agent: []corev1.Toleration{agent}, init: []corev1.Toleration{initTol}, expected: []corev1.Toleration{agent, initTol}},
+		{name: "init is added to global", global: []corev1.Toleration{global}, init: []corev1.Toleration{initTol}, expected: []corev1.Toleration{global, initTol}},
+		{name: "no duplicates", agent: []corev1.Toleration{agent}, init: []corev1.Toleration{agent}, expected: []corev1.Toleration{agent}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			common.GlobalTolerations, common.KubeArmorTolerations, common.KubeArmorInitTolerations = tt.global, tt.agent, tt.init
+			ds := generateDaemonset("kubearmor-test", "bpf", "containerd", "run_containerd_containerd.sock", "", "yes", "yes", "no", true, "no")
+			assert.ElementsMatch(t, tt.expected, ds.Spec.Template.Spec.Tolerations)
+		})
+	}
+}
+
+func TestLoadImagesOnRestart(t *testing.T) {
+	origTolerations := common.KubeArmorTolerations
+	t.Cleanup(func() {
+		common.KubeArmorTolerations = origTolerations
+		pendingImages = nil
+	})
+
+	// settle the other fields, so that only the tolerations are reported below
+	cfg := &opv1.KubeArmorConfigSpec{}
+	UpdateImages(cfg)
+
+	expected := []corev1.Toleration{{Key: "agent", Operator: corev1.TolerationOpExists}}
+	cfg.KubeArmorImage.Tolerations = expected
+	loadImagesOnRestart(cfg)
+
+	// a daemonset created before the first resync has the tolerations
+	ds := generateDaemonset("kubearmor-test", "bpf", "containerd", "run_containerd_containerd.sock", "", "yes", "yes", "no", true, "no")
+	assert.Equal(t, expected, ds.Spec.Template.Spec.Tolerations)
+
+	// existing resources are still updated on the first resync, and only then
+	assert.Equal(t, []string{"kubearmor"}, takeUpdatedImages(cfg))
+	assert.Empty(t, takeUpdatedImages(cfg))
+}

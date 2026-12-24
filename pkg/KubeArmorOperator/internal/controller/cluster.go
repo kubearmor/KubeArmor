@@ -144,6 +144,25 @@ func resolveResources(custom, fallback corev1.ResourceRequirements) corev1.Resou
 	return fallback
 }
 
+// resolveTolerations returns a copy of the component's tolerations if set,
+// otherwise of the global ones.
+func resolveTolerations(component []corev1.Toleration) []corev1.Toleration {
+	if len(component) > 0 {
+		return slices.Clone(component)
+	}
+	return slices.Clone(common.GlobalTolerations)
+}
+
+// daemonsetTolerations returns the tolerations of the kubearmor pod. It is used
+// both to create and to update the daemonset, so that they can't diverge.
+func daemonsetTolerations(hasInitContainer bool) []corev1.Toleration {
+	tolerations := resolveTolerations(common.KubeArmorTolerations)
+	if hasInitContainer {
+		utils.UpdateTolerationFromGlobal(common.KubeArmorInitTolerations, &tolerations)
+	}
+	return tolerations
+}
+
 func (clusterWatcher *ClusterWatcher) checkJobStatus(job, runtime, nodename string) {
 	defer func() {
 		clusterWatcher.Log.Infof("checkJobStatus completed for job: %s", job)
@@ -462,6 +481,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					if cfg.Status.Phase == common.RUNNING {
 						common.OperatorConfigCrd = &cfg
 						if firstRun {
+							loadImagesOnRestart(&cfg.Spec)
 							go clusterWatcher.WatchRequiredResources()
 							firstRun = false
 						}
@@ -499,7 +519,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 					// update configmap only if it's operating crd
 					if common.OperatorConfigCrd != nil && cfg.Name == common.OperatorConfigCrd.Name {
 						configChanged := UpdateConfigMapData(&cfg.Spec)
-						imageUpdated := UpdateImages(&cfg.Spec)
+						imageUpdated := takeUpdatedImages(&cfg.Spec)
 						controllerPortUpdated := utils.UpdateControllerPort(&cfg.Spec)
 						relayEnvUpdated := UpdatedKubearmorRelayEnv(&cfg.Spec)
 						seccompEnabledUpdated := UpdatedSeccomp(&cfg.Spec)
@@ -582,10 +602,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					if len(ds.Spec.Template.Spec.ImagePullSecrets) == 0 && len(ImagePullSecrets) > 0 {
 						UpdateImagePullSecretsIfDefinedAndUpdated(&ds.Spec.Template.Spec.ImagePullSecrets, ImagePullSecrets)
 					}
-					ds.Spec.Template.Spec.Tolerations = common.KubeArmorTolerations
-					if len(ds.Spec.Template.Spec.Tolerations) < 1 {
-						utils.UpdateTolerationFromGlobal(common.GlobalTolerations, &ds.Spec.Template.Spec.Tolerations)
-					}
+					ds.Spec.Template.Spec.Tolerations = daemonsetTolerations(len(ds.Spec.Template.Spec.InitContainers) != 0)
 
 					// update with globalNodeSelector
 					AddOrUpdateNodeSelector(ds.Spec.Template.Spec.NodeSelector, common.GlobalNodeSelectors)
@@ -608,7 +625,6 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 						ds.Spec.Template.Spec.InitContainers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorInitImagePullPolicy)
 						ds.Spec.Template.Spec.InitContainers[0].Args = common.KubeArmorInitArgs
 						ds.Spec.Template.Spec.ImagePullSecrets = append(ds.Spec.Template.Spec.ImagePullSecrets, common.KubeArmorInitImagePullSecrets...)
-						ds.Spec.Template.Spec.Tolerations = append(ds.Spec.Template.Spec.Tolerations, common.KubeArmorInitTolerations...)
 						ds.Spec.Template.Spec.InitContainers[0].Resources = *initResources.DeepCopy()
 					}
 
@@ -1142,6 +1158,30 @@ func UpdateResourceRequirementsIfDefinedAndUpdated(common *corev1.ResourceRequir
 		return true
 	}
 	return false
+}
+
+// pendingImages are the components whose settings were loaded when the operator
+// restarted, but not yet applied to the existing daemonsets and deployments.
+var pendingImages []string
+
+// loadImagesOnRestart loads the component settings (images, tolerations, etc.) of
+// an already running config, so that a daemonset created before the first informer
+// resync doesn't miss them. The existing resources are updated on that resync.
+func loadImagesOnRestart(config *opv1.KubeArmorConfigSpec) {
+	pendingImages = UpdateImages(config)
+}
+
+// takeUpdatedImages returns the components to update: those changed in config and
+// those still pending from loadImagesOnRestart.
+func takeUpdatedImages(config *opv1.KubeArmorConfigSpec) []string {
+	updated := UpdateImages(config)
+	for _, img := range pendingImages {
+		if !slices.Contains(updated, img) {
+			updated = append(updated, img)
+		}
+	}
+	pendingImages = nil
+	return updated
 }
 
 func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
