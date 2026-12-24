@@ -81,6 +81,9 @@ const (
 // Key for mapping capabilities in bpf maps
 const capableKey = 200
 
+// Key marking that rules exist for a directory source (SOURCE_DIR_KEY in BPF/shared.h)
+const sourceDirKey = 255
+
 // RuleList Structure contains all the data required to set rules for a particular container
 type RuleList struct {
 	ProcessRuleList        map[InnerKey][2]uint16
@@ -110,6 +113,39 @@ func (r *RuleList) Init() {
 	r.CapWhiteListPosture = false
 
 	r.ArgumentsList = make(map[ArgListKey][]string)
+}
+
+// fromSourceKey returns the source of a fromSource entry as it is stored in the rule map: the path
+// of the executable, or "<dir>/*" ("<dir>/**" when recursive) for a directory. For a directory, it
+// also adds the marker entry the enforcer looks for to find the directory source of an executable
+// (see resolve_source_dir in BPF/shared.h). It returns false for an entry without path or dir, which
+// must be skipped so that it doesn't turn into a rule without fromSource.
+func fromSourceKey(src tp.MatchSourceType, m map[InnerKey][2]uint16) (string, bool) {
+	if len(src.Path) > 0 {
+		return src.Path, true
+	}
+	if len(src.Dir) == 0 {
+		return "", false
+	}
+
+	source := src.Dir
+	if !strings.HasSuffix(source, "/") {
+		source += "/"
+	}
+	if src.Recursive {
+		source += "**"
+	} else {
+		source += "*"
+	}
+
+	var marker InnerKey
+	marker.Path[0] = sourceDirKey
+	copy(marker.Source[:], []byte(source))
+	if _, ok := m[marker]; !ok {
+		m[marker] = [2]uint16{}
+	}
+
+	return source, true
 }
 
 // insertRule adds a rule to the map, respecting action precedence (Block/Allow > Audit)
@@ -184,13 +220,17 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range path.FromSource {
+					source, ok := fromSourceKey(src, newrules.ProcessRuleList)
+					if !ok {
+						continue
+					}
 					var key InnerKey
 					if len(path.ExecName) > 0 {
 						copy(key.Path[:], []byte(path.ExecName))
 					} else {
 						copy(key.Path[:], []byte(path.Path))
 					}
-					copy(key.Source[:], []byte(src.Path))
+					copy(key.Source[:], []byte(source))
 					if path.Action == "Allow" {
 						newrules.ProcWhiteListPosture = true
 						insertRule(PROCESS, newrules.ProcessRuleList, key, val)
@@ -238,16 +278,20 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range dir.FromSource {
+					source, ok := fromSourceKey(src, newrules.ProcessRuleList)
+					if !ok {
+						continue
+					}
 					if dir.Action == "Allow" {
 						newrules.ProcWhiteListPosture = true
-						dirtoMap(PROCESS, dir.Directory, src.Path, newrules.ProcessRuleList, val)
+						dirtoMap(PROCESS, dir.Directory, source, newrules.ProcessRuleList, val)
 
 					} else if dir.Action == "Block" {
 						val[PROCESS] = val[PROCESS] | DENY
-						dirtoMap(PROCESS, dir.Directory, src.Path, newrules.ProcessRuleList, val)
+						dirtoMap(PROCESS, dir.Directory, source, newrules.ProcessRuleList, val)
 					} else if dir.Action == "Audit" {
 						val[PROCESS] = val[PROCESS] | AUDIT
-						dirtoMap(PROCESS, dir.Directory, src.Path, newrules.ProcessRuleList, val)
+						dirtoMap(PROCESS, dir.Directory, source, newrules.ProcessRuleList, val)
 					}
 				}
 			}
@@ -281,9 +325,13 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range path.FromSource {
+					source, ok := fromSourceKey(src, newrules.FileRuleList)
+					if !ok {
+						continue
+					}
 					var key InnerKey
 					copy(key.Path[:], []byte(path.Path))
-					copy(key.Source[:], []byte(src.Path))
+					copy(key.Source[:], []byte(source))
 					if path.Action == "Allow" {
 						newrules.FileWhiteListPosture = true
 						insertRule(FILE, newrules.FileRuleList, key, val)
@@ -328,16 +376,20 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range dir.FromSource {
+					source, ok := fromSourceKey(src, newrules.FileRuleList)
+					if !ok {
+						continue
+					}
 					if dir.Action == "Allow" {
 						newrules.FileWhiteListPosture = true
-						dirtoMap(FILE, dir.Directory, src.Path, newrules.FileRuleList, val)
+						dirtoMap(FILE, dir.Directory, source, newrules.FileRuleList, val)
 
 					} else if dir.Action == "Block" {
 						val[FILE] = val[FILE] | DENY
-						dirtoMap(FILE, dir.Directory, src.Path, newrules.FileRuleList, val)
+						dirtoMap(FILE, dir.Directory, source, newrules.FileRuleList, val)
 					} else if dir.Action == "Audit" {
 						val[FILE] = val[FILE] | AUDIT
-						dirtoMap(FILE, dir.Directory, src.Path, newrules.FileRuleList, val)
+						dirtoMap(FILE, dir.Directory, source, newrules.FileRuleList, val)
 					}
 				}
 			}
@@ -375,8 +427,12 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range net.FromSource {
+					srcKey, ok := fromSourceKey(src, newrules.NetworkRuleList)
+					if !ok {
+						continue
+					}
 					var source [200]byte
-					copy(source[:], []byte(src.Path))
+					copy(source[:], []byte(srcKey))
 					key.Source = source
 					if net.Action == "Allow" {
 						newrules.NetWhiteListPosture = true
@@ -411,15 +467,19 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range dns.FromSource {
+					source, ok := fromSourceKey(src, newrules.NetworkRuleList)
+					if !ok {
+						continue
+					}
 					if dns.Action == "Allow" {
 						newrules.DNSNetWhiteListPosture = true
-						domaintoMap(NETWORK, dns.Domain, src.Path, ns, newrules.NetworkRuleList, val)
+						domaintoMap(NETWORK, dns.Domain, source, ns, newrules.NetworkRuleList, val)
 					} else if dns.Action == "Block" {
 						val[NETWORK] = val[NETWORK] | DENY
-						domaintoMap(NETWORK, dns.Domain, src.Path, ns, newrules.NetworkRuleList, val)
+						domaintoMap(NETWORK, dns.Domain, source, ns, newrules.NetworkRuleList, val)
 					} else if dns.Action == "Audit" {
 						val[NETWORK] = val[NETWORK] | AUDIT
-						domaintoMap(NETWORK, dns.Domain, src.Path, ns, newrules.NetworkRuleList, val)
+						domaintoMap(NETWORK, dns.Domain, source, ns, newrules.NetworkRuleList, val)
 					}
 				}
 			}
@@ -452,8 +512,12 @@ func (be *BPFEnforcer) buildRuleList(id string, securityPolicies []tp.SecurityPo
 				}
 			} else {
 				for _, src := range capab.FromSource {
+					srcKey, ok := fromSourceKey(src, newrules.CapabilitiesRuleList)
+					if !ok {
+						continue
+					}
 					var source [200]byte
-					copy(source[:], []byte(src.Path))
+					copy(source[:], []byte(srcKey))
 					key.Source = source
 					if capab.Action == "Allow" {
 						newrules.CapWhiteListPosture = true
