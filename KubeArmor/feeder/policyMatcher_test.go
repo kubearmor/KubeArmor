@@ -207,3 +207,37 @@ func TestUpdateMatchedPolicyFromSourcePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateMatchedPolicyHostSyscallMatchPaths(t *testing.T) {
+	policy := tp.HostSecurityPolicy{
+		Metadata: map[string]string{"policyName": "unlink-paths"},
+		Spec: tp.HostSecuritySpec{
+			Syscalls: tp.SyscallsType{MatchPaths: []tp.SyscallMatchPathType{
+				{Path: "/etc/shadow", Syscalls: []string{"unlink"}},
+				{Path: "/var/log/", Recursive: true, Syscalls: []string{"unlink"}},
+				{Path: "/opt/", Recursive: true, Syscalls: []string{"unlink"}, FromSource: []tp.SyscallFromSourceType{{Path: "/usr/bin/rm"}}},
+			}},
+		},
+	}
+
+	for resource, wantMatch := range map[string]bool{
+		"/etc/shadow":      true,
+		"/tmp/x":           false,
+		"/var/log/app/log": true,
+		"/opt/app/file":    true,
+	} {
+		fd := newHostPolicyFeeder(t, []tp.HostSecurityPolicy{policy}, tp.DefaultPosture{})
+
+		got := fd.UpdateMatchedPolicy(tp.Log{
+			Operation: "Syscall",
+			Source:    "/usr/bin/rm",
+			Resource:  resource,
+			Data:      "syscall=SYS_UNLINK",
+			Result:    "Passed",
+		})
+
+		if gotMatch := got.PolicyName == "unlink-paths"; gotMatch != wantMatch {
+			t.Errorf("unlink %s: matched=%v, want %v", resource, gotMatch, wantMatch)
+		}
+	}
+}
