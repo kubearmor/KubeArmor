@@ -1,0 +1,11 @@
+/var/log/kubearmor/kubearmor.log {
+    daily
+    maxsize 100M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su root root
+}
