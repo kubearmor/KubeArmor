@@ -205,6 +205,20 @@ func TestContainerPolicy(t *testing.T) {
 			wantStatus: pb.PolicyStatus_Invalid,
 		},
 		{
+			name:    "Metadata name escaping the policy dir",
+			enabled: true,
+			input: func() []byte {
+				ev := tp.K8sKubeArmorPolicyEvent{
+					Object: tp.K8sKubeArmorPolicy{
+						Metadata: metav1.ObjectMeta{Name: "../../../tmp/escaped"},
+					},
+				}
+				b, _ := json.Marshal(ev)
+				return b
+			}(),
+			wantStatus: pb.PolicyStatus_Invalid,
+		},
+		{
 			name:    "Valid policy",
 			enabled: true,
 			input: func() []byte {
@@ -273,6 +287,20 @@ func TestHostPolicy(t *testing.T) {
 				ev := tp.K8sKubeArmorHostPolicyEvent{
 					Object: tp.K8sKubeArmorHostPolicy{
 						Metadata: metav1.ObjectMeta{},
+					},
+				}
+				b, _ := json.Marshal(ev)
+				return b
+			}(),
+			wantStatus: pb.PolicyStatus_Invalid,
+		},
+		{
+			name:    "Metadata name escaping the policy dir",
+			enabled: true,
+			input: func() []byte {
+				ev := tp.K8sKubeArmorHostPolicyEvent{
+					Object: tp.K8sKubeArmorHostPolicy{
+						Metadata: metav1.ObjectMeta{Name: "../../../tmp/escaped"},
 					},
 				}
 				b, _ := json.Marshal(ev)

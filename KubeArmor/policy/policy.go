@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 
+	kl "github.com/kubearmor/KubeArmor/KubeArmor/common"
 	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
 	pb "github.com/kubearmor/KubeArmor/protobuf"
@@ -37,13 +38,16 @@ func (p *PolicyServer) ContainerPolicy(c context.Context, data *pb.Policy) (*pb.
 
 	if err == nil {
 
-		if policyEvent.Object.Metadata.Name != "" {
+		if policyEvent.Object.Metadata.Name == "" {
+			res.Status = pb.PolicyStatus_Invalid
+			kg.Warn("Empty Container Policy Event")
+		} else if !kl.IsValidPolicyName(policyEvent.Object.Metadata.Name) {
+			res.Status = pb.PolicyStatus_Invalid
+			kg.Warnf("Invalid Container Policy Name (%s)", policyEvent.Object.Metadata.Name)
+		} else {
 
 			res.Status = p.UpdateContainerPolicy(policyEvent)
 
-		} else {
-			res.Status = pb.PolicyStatus_Invalid
-			kg.Warn("Empty Container Policy Event")
 		}
 
 	} else {
@@ -69,15 +73,21 @@ func (p *PolicyServer) HostPolicy(c context.Context, data *pb.Policy) (*pb.Respo
 	err := json.Unmarshal(data.Policy, &policyEvent)
 	if err == nil {
 
-		if policyEvent.Object.Metadata.Name != "" {
-
-			res.Status = p.UpdateHostPolicy(policyEvent)
-
-		} else {
+		if policyEvent.Object.Metadata.Name == "" {
 
 			kg.Warn("Empty Host Policy Event")
 
 			res.Status = pb.PolicyStatus_Invalid
+
+		} else if !kl.IsValidPolicyName(policyEvent.Object.Metadata.Name) {
+
+			kg.Warnf("Invalid Host Policy Name (%s)", policyEvent.Object.Metadata.Name)
+
+			res.Status = pb.PolicyStatus_Invalid
+
+		} else {
+
+			res.Status = p.UpdateHostPolicy(policyEvent)
 
 		}
 
@@ -102,15 +112,21 @@ func (p *PolicyServer) NetworkPolicy(c context.Context, data *pb.Policy) (*pb.Re
 	err := json.Unmarshal(data.Policy, &policyEvent)
 	if err == nil {
 
-		if policyEvent.Object.Metadata.Name != "" {
-
-			res.Status = p.UpdateNetworkPolicy(policyEvent)
-
-		} else {
+		if policyEvent.Object.Metadata.Name == "" {
 
 			kg.Warn("Empty Network Policy Event")
 
 			res.Status = pb.PolicyStatus_Invalid
+
+		} else if !kl.IsValidPolicyName(policyEvent.Object.Metadata.Name) {
+
+			kg.Warnf("Invalid Network Policy Name (%s)", policyEvent.Object.Metadata.Name)
+
+			res.Status = pb.PolicyStatus_Invalid
+
+		} else {
+
+			res.Status = p.UpdateNetworkPolicy(policyEvent)
 
 		}
 
