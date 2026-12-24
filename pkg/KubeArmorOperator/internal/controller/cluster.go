@@ -573,7 +573,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 				for _, ds := range dsList.Items {
 					ds.Spec.Template.Spec.Containers[0].Image = common.GetApplicationImage(common.KubeArmorName)
 					ds.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullPolicy(common.KubeArmorImagePullPolicy)
-					ds.Spec.Template.Spec.Containers[0].Args = common.KubeArmorArgs
+					ds.Spec.Template.Spec.Containers[0].Args = kubeArmorAgentArgs(ds.Spec.Template.Spec.Containers[0].Args, ds.Spec.Template.Spec.NodeSelector)
 					ds.Spec.Template.Spec.ImagePullSecrets = common.KubeArmorImagePullSecrets
 					ds.Spec.Template.Spec.Containers[0].Resources = *kubearmorResources.DeepCopy()
 					if len(ds.Spec.Template.Spec.ImagePullSecrets) < 1 {
@@ -762,6 +762,25 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 	}
 
 	return res
+}
+
+// kubeArmorAgentArgs rebuilds the args of the kubearmor container of an agent
+// DaemonSet from common.KubeArmorArgs. It keeps the flags generateDaemonset adds
+// for the nodes of that DaemonSet: the TLS state, the OCI hooks flag, -lsm and
+// -criSocket. current is the container's args before the update.
+func kubeArmorAgentArgs(current []string, nodeSelector map[string]string) []string {
+	args := slices.Clone(common.KubeArmorArgs)
+	if common.EnableTls {
+		common.AddOrReplaceArg("-tlsEnabled=true", "-tlsEnabled=false", &args)
+	} else {
+		common.AddOrReplaceArg("-tlsEnabled=false", "-tlsEnabled=true", &args)
+	}
+	if slices.Contains(current, "--useOCIHooks") {
+		args = append(args, "--useOCIHooks", "true")
+	}
+	args = append(args, LsmFlagString)
+	setCriSocket(nodeSelector[common.RuntimeLabel], nodeSelector[common.SocketLabel], &args)
+	return args
 }
 
 func (clusterWatcher *ClusterWatcher) UpdateKubearmorRelayEnv(cfg *opv1.KubeArmorConfig) error {
