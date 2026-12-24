@@ -528,13 +528,14 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 	// generate Rules
 	for _, policy := range secPolicies {
 
-		if strings.EqualFold(policy.Spec.Action, "Allow") {
-			hasAllowPolicy = true
-		}
-
 		policyName, _ := policy.Metadata["policyName"]
 
 		isPodPolicy := len(policy.Spec.Selector.Identities) > 0
+
+		// only host policies switch the host chains to the default posture
+		if !isPodPolicy && strings.EqualFold(policy.Spec.Action, "Allow") {
+			hasAllowPolicy = true
+		}
 
 		policyLevel := "pod"
 		if strings.EqualFold(policy.Spec.Level, "policy") {
@@ -571,12 +572,13 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 			if ingress.Action != "" {
 				action = ingress.Action
 			}
-			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
-			newRules = append(newRules, rules...)
-
 			if isPodPolicy && (ingress.Limit == "" || ingress.Duration == "") {
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
+				continue
 			}
+
+			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
+			newRules = append(newRules, rules...)
 
 			if ingress.Limit != "" && ingress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(ingress.Limit)
@@ -611,12 +613,13 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 			if egress.Action != "" {
 				action = egress.Action
 			}
-			rules := generateRules("Egress", egress.To, egress.Ports, egress.Interface, action, policyName, egress.Limit, egress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
-			newRules = append(newRules, rules...)
-
 			if isPodPolicy && (egress.Limit == "" || egress.Duration == "") {
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
+				continue
 			}
+
+			rules := generateRules("Egress", egress.To, egress.Ports, egress.Interface, action, policyName, egress.Limit, egress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
+			newRules = append(newRules, rules...)
 
 			if egress.Limit != "" && egress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(egress.Limit)
