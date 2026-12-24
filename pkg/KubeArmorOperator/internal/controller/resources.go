@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 )
 
 func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, apparmorfs, seccompPresent string, initDeploy bool, ociHooks string) *appsv1.DaemonSet {
@@ -325,6 +326,30 @@ func genSnitchRole() *rbacv1.ClusterRole {
 			},
 		},
 	}
+}
+
+func ensureClusterRoleBinding(ctx context.Context, client kubernetes.Interface, binding *rbacv1.ClusterRoleBinding) (string, error) {
+	existing, err := client.RbacV1().ClusterRoleBindings().Get(ctx, binding.Name, metav1.GetOptions{})
+	if utils.IsNotfound(err) {
+		if _, err := client.RbacV1().ClusterRoleBindings().Create(ctx, binding, metav1.CreateOptions{}); err != nil {
+			return "", err
+		}
+		return "Created", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if reflect.DeepEqual(existing.Subjects, binding.Subjects) {
+		return "", nil
+	}
+	// Only update mutable fields; RoleRef is immutable on ClusterRoleBinding.
+	updated := existing.DeepCopy()
+	updated.Subjects = binding.Subjects
+	updated.OwnerReferences = binding.OwnerReferences
+	if _, err := client.RbacV1().ClusterRoleBindings().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		return "", err
+	}
+	return "Updated", nil
 }
 
 func genSnitchRoleBinding() *rbacv1.ClusterRoleBinding {
@@ -1192,14 +1217,12 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 		}
 
 		for _, binding := range clusterRoleBindings {
-			_, err = clusterWatcher.Client.RbacV1().ClusterRoleBindings().Get(context.Background(), binding.Name, metav1.GetOptions{})
-			if utils.IsNotfound(err) {
-				clusterWatcher.Log.Infof("Creating cluster role binding %s", binding.Name)
-				_, err := clusterWatcher.Client.RbacV1().ClusterRoleBindings().Create(context.Background(), binding, metav1.CreateOptions{})
-				if err != nil {
-					installErr = err
-					clusterWatcher.Log.Warnf("Cannot create cluster role binding %s, error=%s", binding.Name, err.Error())
-				}
+			action, err := ensureClusterRoleBinding(context.Background(), clusterWatcher.Client, binding)
+			if err != nil {
+				installErr = err
+				clusterWatcher.Log.Warnf("Cannot reconcile cluster role binding %s, error=%s", binding.Name, err.Error())
+			} else if action != "" {
+				clusterWatcher.Log.Infof("%s cluster role binding %s", action, binding.Name)
 			}
 		}
 
