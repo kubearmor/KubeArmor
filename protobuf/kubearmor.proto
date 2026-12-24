@@ -93,6 +93,14 @@ message Alert {
   string ResourceHash = 41;
   string HashAlgo = 42;
   string UserName = 44;
+
+  // process identity: process start time (kernel task start_time, CLOCK_MONOTONIC
+  // ns) and a stable ID of the process run (SHA-256 of node ID, boot ID, host PID
+  // and start time)
+  uint64 ProcessStartTime = 45;
+  uint64 ParentStartTime = 46;
+  string ProcessGUID = 47;
+  string ParentGUID = 48;
 }
 
 // log struct
@@ -139,6 +147,14 @@ message Log {
   string ResourceHash = 31;
   string HashAlgo = 32;
   string UserName = 34;
+
+  // process identity: process start time (kernel task start_time, CLOCK_MONOTONIC
+  // ns) and a stable ID of the process run (SHA-256 of node ID, boot ID, host PID
+  // and start time)
+  uint64 ProcessStartTime = 35;
+  uint64 ParentStartTime = 36;
+  string ProcessGUID = 37;
+  string ParentGUID = 38;
 }
 
 // request message

@@ -309,6 +309,10 @@ type Log struct {
 	ParentHash             string            `json:"parentHash,omitempty"`
 	ResourceHash           string            `json:"resourceHash,omitempty"`
 	HashAlgo               string            `json:"hashAlgo,omitempty"`
+	ProcessStartTime       uint64            `json:"processStartTime,omitempty"`
+	ParentStartTime        uint64            `json:"parentStartTime,omitempty"`
+	ProcessGUID            string            `json:"processGUID,omitempty"`
+	ParentGUID             string            `json:"parentGUID,omitempty"`
 	Action                 string            `json:"action,omitempty"`
 	Result                 string            `json:"result"`
 	MaxAlertsPerSec        int32             `json:"MaxAlertsPerSec,omitempty"`
