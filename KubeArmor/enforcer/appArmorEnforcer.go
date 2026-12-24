@@ -97,7 +97,7 @@ profile apparmor-default flags=(attach_disconnected,mediate_deleted) {
 
 	// profile regex
 
-	ae.rgx = regexp.MustCompile("profile kubearmor-.* {")
+	ae.rgx = regexp.MustCompile(appArmorProfileHeaderPattern)
 
 	// profiles
 	ae.AppArmorProfiles = map[string][]string{}
@@ -360,6 +360,11 @@ func (ae *AppArmorEnforcer) UnregisterAppArmorProfile(podName, profileName strin
 // AppArmorEnforcer constants
 const appArmorHostFile = "/etc/apparmor.d/kubearmor.host"
 
+// appArmorProfileHeaderPattern matches the headers of container profiles
+// (kubearmor-*) and of host fromSource sub-profiles (kubearmor_*), but never
+// kubearmor.host itself
+const appArmorProfileHeaderPattern = "profile kubearmor[-_].* {"
+
 // ClearKubeArmorHostFile Function
 func (ae *AppArmorEnforcer) ClearKubeArmorHostFile(fileName string) {
 	/* Remove contents of AppArmor profile once the policy is applied
@@ -444,7 +449,34 @@ func (ae *AppArmorEnforcer) RegisterAppArmorHostProfile() bool {
 
 	ae.ClearKubeArmorHostFile(appArmorHostFile)
 
+	ae.unloadLeftoverHostSubProfiles()
+
 	return true
+}
+
+// unloadLeftoverHostSubProfiles removes host fromSource sub-profiles
+// (kubearmor_*) left loaded by a previous run that did not shut down cleanly.
+// They attach to their binary, so they would otherwise keep confining it.
+func (ae *AppArmorEnforcer) unloadLeftoverHostSubProfiles() {
+	data, err := os.ReadFile("/sys/kernel/security/apparmor/profiles")
+	if err != nil {
+		ae.Logger.Warnf("Unable to list loaded AppArmor profiles (%s)", err.Error())
+		return
+	}
+
+	leftover := []string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		// lines look like "<name> (<mode>)"; child profiles contain "//"
+		name, _, _ := strings.Cut(line, " (")
+		if strings.HasPrefix(name, "kubearmor_") && !strings.Contains(name, "//") {
+			leftover = append(leftover, "profile "+name+" {")
+		}
+	}
+
+	if len(leftover) > 0 {
+		ae.Logger.Printf("Unloading %d leftover KubeArmor host sub-profiles", len(leftover))
+		ae.UnloadAppArmorProfiles(leftover)
+	}
 }
 
 // UnregisterAppArmorHostProfile Function
@@ -610,6 +642,10 @@ func (ae *AppArmorEnforcer) UpdateAppArmorHostProfile(secPolicies []tp.HostSecur
 
 	var hostPolicies []tp.SecurityPolicy
 
+	// ae.HostProfile tracks what is loaded; serialize with register/unregister
+	ae.AppArmorProfilesLock.Lock()
+	defer ae.AppArmorProfilesLock.Unlock()
+
 	// Typecast HostSecurityPolicy spec to normal SecurityPolicies
 	for _, secPolicy := range secPolicies {
 		var hostPolicy tp.SecurityPolicy
@@ -669,6 +705,12 @@ func (ae *AppArmorEnforcer) UpdateAppArmorHostProfile(secPolicies []tp.HostSecur
 		}
 
 		ae.Logger.Printf("Updated %d host security rules to the KubeArmor host profile in %s", policyCount, cfg.GlobalCfg.Host)
+
+		// fromSource sub-profiles attach to their binary, so ones dropped from
+		// the policy must be unloaded or they keep confining that binary.
+		// Done after loading so kubearmor.host never points at a missing profile.
+		ae.UnloadAppArmorProfiles(ae.StaleAppArmorProfiles(ae.HostProfile, newProfile))
+		ae.HostProfile = newProfile
 
 		ae.ClearKubeArmorHostFile(appArmorHostFile)
 	} else if newProfile != "" {
