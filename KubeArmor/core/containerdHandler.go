@@ -471,15 +471,15 @@ func (dm *KubeArmorDaemon) UpdateContainerdContainer(ctx context.Context, contai
 			dm.ContainersLock.Unlock()
 
 			dm.EndPointsLock.Lock()
-			for idx, endPoint := range dm.EndPoints {
-				if endPoint.NamespaceName == container.NamespaceName && endPoint.EndPointName == container.EndPointName && kl.ContainsElement(endPoint.Containers, container.ContainerID) {
+			for idx, ep := range dm.EndPoints {
+				if ep.NamespaceName == container.NamespaceName && ep.EndPointName == container.EndPointName && kl.ContainsElement(ep.Containers, container.ContainerID) {
 					// update containers
-					if !kl.ContainsElement(endPoint.Containers, container.ContainerID) { // does not make sense but need to verify
+					if !kl.ContainsElement(ep.Containers, container.ContainerID) { // does not make sense but need to verify
 						dm.EndPoints[idx].Containers = append(dm.EndPoints[idx].Containers, container.ContainerID)
 					}
 
 					// update apparmor profiles
-					if !kl.ContainsElement(endPoint.AppArmorProfiles, container.AppArmorProfile) {
+					if !kl.ContainsElement(ep.AppArmorProfiles, container.AppArmorProfile) {
 						dm.EndPoints[idx].AppArmorProfiles = append(dm.EndPoints[idx].AppArmorProfiles, container.AppArmorProfile)
 					}
 
@@ -495,8 +495,8 @@ func (dm *KubeArmorDaemon) UpdateContainerdContainer(ctx context.Context, contai
 								continue
 							}
 
-							endPoint.Labels[key] = value
-							endPoint.Identities = append(endPoint.Identities, key+"="+value)
+							ep.Labels[key] = value
+							ep.Identities = append(ep.Identities, key+"="+value)
 						}
 					}
 
