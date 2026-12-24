@@ -67,7 +67,14 @@ func (be *BPFEnforcer) CreateContainerInnerMap(containerID string) {
 		}
 
 		be.ContainerMap[containerID] = ContainerKV{Key: val.Key, Map: im, Rules: val.Rules}
-		if err := be.BPFContainerMap.Put(val.Key, im); err != nil {
+	}
+}
+
+// AttachContainerInnerMap adds the container's inner map to the outer map, so the BPF
+// programs start to enforce it. Call it after the inner map holds all rules.
+func (be *BPFEnforcer) AttachContainerInnerMap(containerID string) {
+	if val, ok := be.ContainerMap[containerID]; ok && val.Map != nil {
+		if err := be.BPFContainerMap.Put(val.Key, val.Map); err != nil {
 			be.Logger.Errf("error adding container %s to outer map: %s", containerID, err)
 		}
 	}
