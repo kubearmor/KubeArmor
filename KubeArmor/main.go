@@ -6,7 +6,7 @@ package main
 
 import (
 	"net/http"
-	"net/http/pprof"
+	"net/http/pprof" // #nosec G108 -- pprof is only served on a dedicated ServeMux when EnablePprof is explicitly enabled
 	"os"
 	"path/filepath"
 	"strings"

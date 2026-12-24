@@ -111,6 +111,10 @@ spec:
       securityContext:
           appArmorProfile:
             type: Unconfined
+        {{- if ne .Values.environment.name "autopilot" }}
+          seLinuxOptions:
+            type: spc_t
+        {{- end }}
       initContainers:
       - imagePullPolicy: {{ .Values.kubearmorInit.imagePullPolicy }}
       {{- if eq .Values.environment.name "autopilot" }}
