@@ -2405,7 +2405,7 @@ int kprobe__udp_send_skb(struct pt_regs *ctx)
         return 0;
 
     __u32 skb_len = READ_KERN(skb->len);
-    if (skb_len > 512 + UDPHDR_LEN)
+    if (skb_len > 512 + UDPHDR_LEN) // MAX_DNS_SIZE + udp header
         return 0;
 
     unsigned char *head = READ_KERN(skb->head);
