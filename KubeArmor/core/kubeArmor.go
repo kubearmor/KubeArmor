@@ -521,10 +521,8 @@ func KubeArmor() {
 		dm.HandleNodeAnnotations(&dm.Node)
 
 		hostInfo := kl.GetCommandOutputWithoutErr("hostnamectl", []string{})
+		dm.Node.NodeID = machineIDFromHostnamectl(hostInfo)
 		for line := range strings.SplitSeq(hostInfo, "\n") {
-			if strings.Contains(line, "Machine ID") {
-				dm.Node.NodeID = strings.Split(line, ": ")[1]
-			}
 			if strings.Contains(line, "Operating System") {
 				dm.Node.OSImage = strings.Split(line, ": ")[1]
 			}
@@ -590,26 +588,14 @@ func KubeArmor() {
 		}
 	}
 
-	machineIDPaths := []string{
-		cfg.GlobalCfg.MachineIDPath,
-		"/var/lib/dbus/machine-id",
-	}
-
-	if dm.Node.NodeID == "" {
-		for _, path := range machineIDPaths {
-			if id, err := os.ReadFile(filepath.Clean(path)); err == nil {
-				cleanID := strings.TrimSpace(string(id))
-				if cleanID != "" {
-					dm.Node.NodeID = cleanID
-					break
-				}
-			}
-		}
-	}
-
-	if dm.Node.NodeID == "" {
-		dm.Node.NodeID = dm.Node.NodeName
-	}
+	// Containers that share the host PID namespace (podman compose, knoxctl
+	// docker onboarding) can read the host machine-id, including the dbus
+	// path, without a bind mount. A bind of a missing /etc/machine-id would
+	// keep the container from starting.
+	procRoot := filepath.Join(cfg.GlobalCfg.ProcFsMount, "1", "root")
+	dm.NodeLock.Lock()
+	dm.Node.NodeID = resolveNodeID(dm.Node.NodeID, dm.Node.NodeName, cfg.GlobalCfg.MachineIDPath, "/", procRoot)
+	dm.NodeLock.Unlock()
 
 	kg.Printf("Node Name: %s", dm.Node.NodeName)
 	kg.Printf("Node IP: %s", dm.Node.NodeIP)
