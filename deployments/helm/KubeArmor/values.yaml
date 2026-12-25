@@ -80,17 +80,6 @@ kubearmorInit:
   # kubearmor-init imagePullPolicy
   imagePullPolicy: Always
 
-kubeRbacProxy:
-  image:
-    # kube-rbac-proxy image repo
-    repository: gcr.io/kubebuilder/kube-rbac-proxy
-    # kube-rbac-proxy image tag
-    tag: v0.15.0
-    # Optional, but if there are a lot of image pulls required, Docker might be rate-limited. So, it's good to add pull secrets for production.
-    imagePullSecrets: ""
-  # kube-rbac-proxy imagePullPolicy
-  imagePullPolicy: Always
-
 kubearmorController:
   name: kubearmor-controller
   # kubearmor-controller replicas
