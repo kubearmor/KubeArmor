@@ -89,6 +89,29 @@ type KubearmorConfig struct {
 // GlobalCfg Global configuration for Kubearmor
 var GlobalCfg KubearmorConfig
 
+// Default alert throttling values, used when the configured
+// values are missing or invalid.
+const (
+	DefaultMaxAlertPerSec int32 = 10
+	DefaultThrottleSec    int32 = 30
+)
+
+// SanitizeThrottlingConfig returns valid alert throttling values,
+// falling back to the defaults for non-positive inputs. A negative
+// or zero value would otherwise be converted to a huge uint64/uint32
+// by the feeder and the BPF config map, silently disabling throttling.
+func SanitizeThrottlingConfig(maxAlertPerSec, throttleSec int32) (int32, int32) {
+	if maxAlertPerSec <= 0 {
+		kg.Warnf("Invalid maxAlertPerSec [%d], using default [%d]", maxAlertPerSec, DefaultMaxAlertPerSec)
+		maxAlertPerSec = DefaultMaxAlertPerSec
+	}
+	if throttleSec <= 0 {
+		kg.Warnf("Invalid throttleSec [%d], using default [%d]", throttleSec, DefaultThrottleSec)
+		throttleSec = DefaultThrottleSec
+	}
+	return maxAlertPerSec, throttleSec
+}
+
 // Config const
 const (
 	PolicyDir                            string = "/opt/kubearmor/policies/"
@@ -202,9 +225,9 @@ func readCmdLineParams() {
 
 	alertThrottling := flag.Bool(ConfigAlertThrottling, true, "enabling Alert Throttling")
 
-	maxAlertPerSec := flag.Int(ConfigMaxAlertPerSec, 10, "Maximum alerts allowed per second")
+	maxAlertPerSec := flag.Int(ConfigMaxAlertPerSec, int(DefaultMaxAlertPerSec), "Maximum alerts allowed per second")
 
-	throttleSec := flag.Int(ConfigThrottleSec, 30, "Time period for which subsequent alerts will be dropped (in sec)")
+	throttleSec := flag.Int(ConfigThrottleSec, int(DefaultThrottleSec), "Time period for which subsequent alerts will be dropped (in sec)")
 
 	annotateResources := flag.Bool(ConfigAnnotateResources, false, "for kubearmor deployment without kubearmor-controller")
 
@@ -446,8 +469,10 @@ func LoadDynamicConfig() {
 	GlobalCfg.DefaultPostureLogs = viper.GetBool(ConfigDefaultPostureLogs)
 
 	GlobalCfg.AlertThrottling = viper.GetBool(ConfigAlertThrottling)
-	GlobalCfg.MaxAlertPerSec = int32(viper.GetInt(ConfigMaxAlertPerSec))
-	GlobalCfg.ThrottleSec = int32(viper.GetInt(ConfigThrottleSec))
+	GlobalCfg.MaxAlertPerSec, GlobalCfg.ThrottleSec = SanitizeThrottlingConfig(
+		int32(viper.GetInt(ConfigMaxAlertPerSec)),
+		int32(viper.GetInt(ConfigThrottleSec)),
+	)
 	GlobalCfg.InitTimeout = viper.GetString(ConfigInitTimeout)
 
 	GlobalCfg.SystemMonitor = viper.GetBool(ConfigSystemMonitor)
