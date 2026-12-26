@@ -4047,15 +4047,17 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 					maxAlertPerSec, err := strconv.ParseInt(cm.Data[cfg.ConfigMaxAlertPerSec], 10, 32)
 					if err != nil {
 						dm.Logger.Warnf("Error: %s", err)
+					} else {
+						cfg.GlobalCfg.MaxAlertPerSec, _ = cfg.SanitizeThrottlingConfig(int32(maxAlertPerSec), cfg.GlobalCfg.ThrottleSec)
 					}
-					cfg.GlobalCfg.MaxAlertPerSec = int32(maxAlertPerSec)
 				}
 				if _, ok := cm.Data[cfg.ConfigThrottleSec]; ok {
 					throttleSec, err := strconv.ParseInt(cm.Data[cfg.ConfigThrottleSec], 10, 32)
 					if err != nil {
 						dm.Logger.Warnf("Error: %s", err)
+					} else {
+						_, cfg.GlobalCfg.ThrottleSec = cfg.SanitizeThrottlingConfig(cfg.GlobalCfg.MaxAlertPerSec, int32(throttleSec))
 					}
-					cfg.GlobalCfg.ThrottleSec = int32(throttleSec)
 				}
 				if _, ok := cm.Data[cfg.ConfigEnableIma]; ok {
 					enableIMA, err := strconv.ParseBool(cm.Data[cfg.ConfigEnableIma])
@@ -4124,14 +4126,16 @@ func (dm *KubeArmorDaemon) WatchConfigMap() cache.InformerSynced {
 				maxAlertPerSec, err := strconv.ParseInt(cm.Data[cfg.ConfigMaxAlertPerSec], 10, 32)
 				if err != nil {
 					dm.Logger.Warnf("Error: %s", err)
+				} else {
+					cfg.GlobalCfg.MaxAlertPerSec, _ = cfg.SanitizeThrottlingConfig(int32(maxAlertPerSec), cfg.GlobalCfg.ThrottleSec)
 				}
-				cfg.GlobalCfg.MaxAlertPerSec = int32(maxAlertPerSec)
 
 				throttleSec, err := strconv.ParseInt(cm.Data[cfg.ConfigThrottleSec], 10, 32)
 				if err != nil {
 					dm.Logger.Warnf("Error: %s", err)
+				} else {
+					_, cfg.GlobalCfg.ThrottleSec = cfg.SanitizeThrottlingConfig(cfg.GlobalCfg.MaxAlertPerSec, int32(throttleSec))
 				}
-				cfg.GlobalCfg.ThrottleSec = int32(throttleSec)
 				dm.SystemMonitor.UpdateThrottlingConfig()
 
 				if _, ok := cm.Data[cfg.ConfigEnableIma]; ok {
