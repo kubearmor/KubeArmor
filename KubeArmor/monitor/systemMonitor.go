@@ -623,8 +623,14 @@ func (mon *SystemMonitor) InitBPF() error {
 
 		mon.Probes["kprobe__udp_send_skb"], err = link.Kprobe("udp_send_skb", mon.BpfModule.Programs["kprobe__udp_send_skb"], nil)
 		if err != nil {
-			mon.Logger.Warnf("error loading kprobe udp_send_skb %v", err)
 			delete(mon.Probes, "kprobe__udp_send_skb")
+			mon.Logger.Warnf("error loading kprobe udp_send_skb (%v), falling back to udp_sendmsg", err)
+
+			mon.Probes["kprobe__udp_sendmsg"], err = link.Kprobe("udp_sendmsg", mon.BpfModule.Programs["kprobe__udp_sendmsg"], nil)
+			if err != nil {
+				mon.Logger.Warnf("error loading kprobe udp_sendmsg: %v", err)
+				delete(mon.Probes, "kprobe__udp_sendmsg")
+			}
 		}
 
 		for _, syscallName := range systemCalls {
