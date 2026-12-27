@@ -473,6 +473,9 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 								},
 							},
 							Privileged: &(common.Privileged),
+							SELinuxOptions: &corev1.SELinuxOptions{
+								Type: "spc_t",
+							},
 						},
 						Resources: resourcesConstraints,
 					},

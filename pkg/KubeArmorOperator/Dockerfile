@@ -67,7 +67,8 @@ RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o ho
 # Build operator image with scratch as base image
 FROM scratch AS operator
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
-COPY --from=builder /KubeArmor/$OPERATOR_DIR/operator /operator
+COPY --from=builder --chown=1000:1000 /KubeArmor/$OPERATOR_DIR/operator /operator
+USER 1000:1000
 ENTRYPOINT ["/operator"]
 
 # Build operator image with ubi as base image

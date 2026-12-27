@@ -83,8 +83,8 @@ func (dm *KubeArmorDaemon) HandleNodeAnnotations(node *tp.Node) {
 		}
 	}
 
-	if kl.IsInK8sCluster() && hasSelinux {
-		// exception: KubeArmor in a daemonset even though SELinux is enabled
+	if kl.IsInK8sCluster() && hasSelinux && !hasBPF && !hasAppArmor {
+		// exception: KubeArmor in a daemonset when SELinux is the only available LSM
 		if node.Annotations["kubearmor-policy"] == "enabled" {
 			node.Annotations["kubearmor-policy"] = "audited"
 		}

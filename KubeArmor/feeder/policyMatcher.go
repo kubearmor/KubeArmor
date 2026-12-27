@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -464,6 +465,27 @@ func (fd *Feeder) warnUnmonitoredSyscalls(policyName string, syscalls []string, 
 	}
 }
 
+// sortFromSourceFirst moves process, file, network and capabilities rules with fromSource ahead of the
+// global rules, keeping the order otherwise. The enforcers check rules scoped to the source of an event
+// before the global ones, so UpdateMatchedPolicy evaluates them in the same order and a global rule
+// doesn't override a fromSource rule that already matched the event
+func sortFromSourceFirst(policies []tp.MatchPolicy) {
+	fromSourceFirst := func(policy tp.MatchPolicy) bool {
+		if !policy.IsFromSource {
+			return false
+		}
+		switch policy.Operation {
+		case "Process", "File", "Network", "Capabilities":
+			return true
+		}
+		return false
+	}
+
+	sort.SliceStable(policies, func(i, j int) bool {
+		return fromSourceFirst(policies[i]) && !fromSourceFirst(policies[j])
+	})
+}
+
 // UpdateSecurityPolicies Function
 func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 	name := endPoint.NamespaceName + "_" + endPoint.EndPointName
@@ -815,6 +837,8 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 
 		}
 	}
+
+	sortFromSourceFirst(matches.Policies)
 
 	fd.SecurityPoliciesLock.Lock()
 	fd.SecurityPolicies[name] = matches
@@ -1188,6 +1212,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 		}
 	}
 
+	sortFromSourceFirst(matches.Policies)
+
 	fd.SecurityPoliciesLock.Lock()
 	fd.SecurityPolicies[fd.Node.NodeName] = matches
 	fd.SecurityPoliciesLock.Unlock()
@@ -1467,6 +1493,10 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 		// for "Device" case below we use specificity to match the log with the most specifically defined policy
 		specificity := 0
 
+		// for "Process" and "File" cases below, set when a fromSource rule allowed the log, so the global rules
+		// (evaluated after the fromSource ones) don't apply to it, while other fromSource rules still do
+		fromSourceAllowed := false
+
 		for rule, secPolicy := range secPolicies {
 			if secPolicy.Action == "Allow" || secPolicy.Action == "Audit (Allow)" {
 				if secPolicy.Operation == "Process" || secPolicy.Operation == "File" {
@@ -1494,6 +1524,11 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 				// when one of the below rule is already matched for the log event, we will skip for further matches
 				if skip {
 					break // break, so that once source is matched for a log it doesn't look for other cases
+				}
+
+				// a fromSource rule already allowed the log, so the global rules don't apply to it
+				if fromSourceAllowed && !secPolicy.IsFromSource {
+					continue
 				}
 
 				// match sources
@@ -1587,6 +1622,10 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 							}
 
 							log.Action = "Allow"
+
+							if secPolicy.IsFromSource {
+								fromSourceAllowed = true
+							}
 
 							continue
 						}
