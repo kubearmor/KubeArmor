@@ -75,6 +75,31 @@ func ContainsElement(slice any, element any) bool {
 	return false
 }
 
+// ValidateAction normalizes a security policy action to its canonical form
+// ("Allow", "Audit" or "Block") and reports whether it is a recognized action.
+// An empty action defaults to "Block". Any other value is rejected (ok=false)
+// so that an unrecognized action is never silently accepted: the eBPF enforcer
+// only acts on the exact strings "Allow", "Block" and "Audit", so an unknown
+// action such as "Deny" would otherwise be stored verbatim and matched by none
+// of them, leaving the rule unenforced. The Kubernetes CRD restricts the field
+// with +kubebuilder:validation:Enum=Allow;Audit;Block, but policies ingested
+// through the gRPC API (unorchestrated mode, karmor) bypass that check, so the
+// same guarantee is enforced here.
+func ValidateAction(action string) (string, bool) {
+	switch action {
+	case "Allow", "allow":
+		return "Allow", true
+	case "Audit", "audit":
+		return "Audit", true
+	case "Block", "block":
+		return "Block", true
+	case "":
+		return "Block", true
+	default:
+		return action, false
+	}
+}
+
 // MatchesRegex function
 func MatchesRegex(key, element string, array []string) bool {
 	for _, item := range array {
