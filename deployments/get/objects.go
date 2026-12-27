@@ -411,6 +411,11 @@ func GenerateDaemonSet(env, namespace string) *appsv1.DaemonSet {
 					HostNetwork:   true,
 					RestartPolicy: "Always",
 					DNSPolicy:     "ClusterFirstWithHostNet",
+					SecurityContext: &corev1.PodSecurityContext{
+						SELinuxOptions: &corev1.SELinuxOptions{
+							Type: "spc_t",
+						},
+					},
 					InitContainers: []corev1.Container{
 						{
 							Name:            "init",

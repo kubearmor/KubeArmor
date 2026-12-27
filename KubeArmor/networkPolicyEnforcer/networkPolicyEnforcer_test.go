@@ -110,7 +110,6 @@ func TestGenerateRules(t *testing.T) {
 			policyLevel: "pod",
 			expected: []NetworkRule{
 				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 192.168.1.0/24 udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
-				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "udp dport 3000-4000 log prefix \"test-block Egress Block host\" group 0 drop"},
 			},
 		},
 		{
@@ -128,8 +127,47 @@ func TestGenerateRules(t *testing.T) {
 			isPodPolicy: false,
 			policyLevel: "pod",
 			expected: []NetworkRule{
-				{TableFamily: "ip", Chain: "INPUT", RuleContent: "iifname \"eth0\" tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
 				{TableFamily: "ip6", Chain: "INPUT", RuleContent: "iifname \"eth0\" ip6 saddr fe80::/10 tcp dport 22 log prefix \"test-audit Ingress Audit host\" group 0 accept"},
+			},
+		},
+		{
+			name:        "IPv4-only CIDR Block without Ports",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "192.168.1.11/32"}}},
+			ports:       nil,
+			ifaces:      nil,
+			action:      "Block",
+			policyName:  "block-pvt-ip",
+			limit:       "",
+			duration:    "",
+			ruleIdx:     0,
+			podIPs:      nil,
+			isPodPolicy: false,
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 192.168.1.11/32 log prefix \"block-pvt-ip Egress Block host\" group 0 drop"},
+			},
+		},
+		{
+			name:      "Dual-Stack CIDRs Block",
+			direction: "Egress",
+			peers: []tp.NetworkPeer{
+				{IPBlock: &tp.IPBlock{CIDR: "192.168.1.11/32"}},
+				{IPBlock: &tp.IPBlock{CIDR: "2001:db8::1/128"}},
+			},
+			ports:       nil,
+			ifaces:      nil,
+			action:      "Block",
+			policyName:  "block-dual",
+			limit:       "",
+			duration:    "",
+			ruleIdx:     0,
+			podIPs:      nil,
+			isPodPolicy: false,
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 192.168.1.11/32 log prefix \"block-dual Egress Block host\" group 0 drop"},
+				{TableFamily: "ip6", Chain: "OUTPUT", RuleContent: "ip6 daddr 2001:db8::1/128 log prefix \"block-dual Egress Block host\" group 0 drop"},
 			},
 		},
 		{

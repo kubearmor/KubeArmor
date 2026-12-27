@@ -133,6 +133,8 @@ spec:
           readOnly: true
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
       serviceAccountName: {{ .Values.kubearmorController.name }}
       terminationGracePeriodSeconds: 10
       volumes:

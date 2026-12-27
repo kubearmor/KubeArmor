@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Authors of KubeArmor
 
-FROM docker.io/golang:1.26.10@sha256:fb456410ab4c979617acaf28c46b2b9fe60b11bcc3dc8ceea0eaeb3e7cd0f8a8 AS builder
+FROM docker.io/golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS builder
 ARG GOARCH
 ARG GOOS
 
@@ -67,11 +67,12 @@ RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o ho
 # Build operator image with scratch as base image
 FROM scratch AS operator
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
-COPY --from=builder /KubeArmor/$OPERATOR_DIR/operator /operator
+COPY --from=builder --chown=1000:1000 /KubeArmor/$OPERATOR_DIR/operator /operator
+USER 1000:1000
 ENTRYPOINT ["/operator"]
 
 # Build operator image with ubi as base image
-FROM redhat/ubi10-minimal@sha256:3948fdfe71007909b37faf48c52eda28bfab7c4e440d6f4d4619422d06ceeb4c AS operator-ubi
+FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS operator-ubi
 
 ARG VERSION=latest
 
@@ -83,18 +84,12 @@ LABEL name="kubearmor-operator" \
       summary="kubearmor-operator container image based on redhat ubi" \
       description="kubearmor-operator to deploy and manage KubeArmor"
 
-RUN microdnf -y update && \
-    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils libcap && \
-    microdnf clean all
-
-RUN groupadd --gid 1000 default \
-  && useradd --uid 1000 --gid default --shell /bin/bash --create-home default          
-
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder --chown=1000:1000 /KubeArmor/$OPERATOR_DIR/operator /operator
 COPY LICENSE /licenses/license.txt
-  
-USER 1000
+
+USER 1000:1000
 
 ENTRYPOINT ["/operator"]
 
@@ -106,7 +101,7 @@ COPY --from=builder /KubeArmor/$OPERATOR_DIR/hook/hook /hook
 ENTRYPOINT ["/snitch"]
 
 # Build snitch with ubi as base image
-FROM redhat/ubi10-minimal@sha256:3948fdfe71007909b37faf48c52eda28bfab7c4e440d6f4d4619422d06ceeb4c AS snitch-ubi
+FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS snitch-ubi
 
 ARG VERSION=latest
 
