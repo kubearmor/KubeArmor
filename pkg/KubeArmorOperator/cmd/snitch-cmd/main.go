@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +61,8 @@ var Cmd = &cobra.Command{
 		config.Level.SetLevel(level)
 		log, _ := config.Build()
 		Logger = log.Sugar()
+		Logger.Infof("FIPS-140: enabled=%v, enforced=%v, version=%s",
+			fips140.Enabled(), fips140.Enforced(), fips140.Version())
 		K8sClient = k8s.NewClient(*Logger, o.KubeConfig)
 		//Initialise k8sClient for all child commands to inherit
 		if K8sClient == nil {

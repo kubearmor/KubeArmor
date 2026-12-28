@@ -5,6 +5,9 @@
 
 FROM golang:1.26-alpine3.24@sha256:dde8e0cba37b3c6306a9b1a45c66edf82189af16c2c1a0cb33f7c59babb2e2f8 AS builder
 
+ARG GOFIPS140=v1.0.0
+ENV GOFIPS140=${GOFIPS140}
+
 RUN apk --no-cache update && apk upgrade --no-cache libcrypto3 libssl3 zlib libexpat
 RUN apk add --no-cache git clang llvm make gcc protobuf protobuf-dev curl elfutils-dev libbpf-dev
 
@@ -94,6 +97,7 @@ FROM redhat/ubi10-minimal@sha256:3948fdfe71007909b37faf48c52eda28bfab7c4e440d6f4
 
 ARG VERSION=latest
 ENV KUBEARMOR_UBI=true
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor" \
       vendor="KubeArmor" \
@@ -131,6 +135,7 @@ FROM redhat/ubi10-minimal@sha256:3948fdfe71007909b37faf48c52eda28bfab7c4e440d6f4
 
 ARG VERSION=latest
 ENV KUBEARMOR_UBI=true
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor" \
       vendor="KubeArmor" \

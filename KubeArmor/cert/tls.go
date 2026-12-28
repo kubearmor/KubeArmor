@@ -78,6 +78,7 @@ func (manager *TlsCredentialManager) CreateTlsClientCredentials() (credentials.T
 	}
 	// Create tls client credentials
 	config := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{*clientCert},
 		RootCAs:      caCertPool,
 	}
@@ -92,6 +93,7 @@ func (manager *TlsCredentialManager) CreateTlsServerCredentials() (credentials.T
 	}
 	// Create tls server credentials
 	config := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{*serverCert},
 		ClientCAs:    caCertPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,

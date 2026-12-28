@@ -4,6 +4,8 @@
 FROM docker.io/golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS builder
 ARG GOARCH
 ARG GOOS
+ARG GOFIPS140=v1.0.0
+ENV GOFIPS140=${GOFIPS140}
 
 WORKDIR /KubeArmor
 
@@ -75,6 +77,7 @@ ENTRYPOINT ["/operator"]
 FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS operator-ubi
 
 ARG VERSION=latest
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor-operator" \
       vendor="KubeArmor" \
@@ -104,6 +107,7 @@ ENTRYPOINT ["/snitch"]
 FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS snitch-ubi
 
 ARG VERSION=latest
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor-snitch" \
       vendor="KubeArmor" \

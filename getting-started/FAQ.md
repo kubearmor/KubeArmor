@@ -364,3 +364,11 @@ It is possible to deploy k3s on WSL2 to have a local cluster on your Windows mac
 Thus with k3s on WSL2, you would still be able to run kubearmor but the block-based policies won't work. Using `karmor probe` would show `Active LSM` as blank which signals that the block-based policies won't work.
 
 </details>
+
+<details><summary><h4>Is KubeArmor FIPS 140-3 compliant?</h4></summary>
+
+Yes. KubeArmor supports **FIPS 140-3 Strict Mode** across `kubearmor`, `kubearmor-operator`, `kubearmor-controller`, and `kubearmor-snitch` using Go's CMVP-validated Cryptographic Module (`GOFIPS140=v1.0.0`) enforced at runtime with `GODEBUG=fips140=only`, TLS 1.2+ minimum version enforcement, and UBI / FIPS-curated base images.
+
+See the [FIPS 140-3 Strict Mode Compliance Guide](fips_compliance.md) for build instructions, mTLS deployment configuration, and step-by-step validation commands.
+
+</details>
