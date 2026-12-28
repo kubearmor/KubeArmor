@@ -8,6 +8,9 @@ import (
 )
 
 // KubeArmorNetworkPolicySpec defines the desired state of KubeArmorNetworkPolicy
+// +kubebuilder:validation:XValidation:rule="!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions)) && has(self.nodeSelector))",message="A policy cannot target both containers and host nodes."
+// +kubebuilder:validation:XValidation:rule="!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions))) || !has(self.ingress) || self.ingress.all(i, has(i.limit) && has(i.duration))",message="Container policies strictly support only bandwidth quota rules; all ingress rules must declare both 'limit' and 'duration' only"
+// +kubebuilder:validation:XValidation:rule="!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions))) || !has(self.egress) || self.egress.all(e, has(e.limit) && has(e.duration))",message="Container policies strictly support only bandwidth quota rules; all egress rules must declare both 'limit' and 'duration' only"
 type KubeArmorNetworkPolicySpec struct {
 	// +kubebuilder:validation:Optional
 	NodeSelector NodeSelectorType `json:"nodeSelector,omitempty"`
@@ -20,7 +23,8 @@ type KubeArmorNetworkPolicySpec struct {
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=Pod;Policy;pod;policy
-	// Level defines the scope of quota enforcement.
+	// Level defines the quota enforcement level.
+	// Accepts "pod" or "policy". Defaults to "pod" if not specified.
 	Level string `json:"level,omitempty"`
 
 	// +kubebuilder:validation:optional

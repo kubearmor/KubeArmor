@@ -6,6 +6,7 @@ package networkpolicyenforcer
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	fd "github.com/kubearmor/KubeArmor/KubeArmor/feeder"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
 	"golang.org/x/sys/unix"
 	"k8s.io/utils/ptr"
@@ -713,5 +715,77 @@ func TestBuildKubeArmorLogNodeLevel(t *testing.T) {
 	// host-level rules still don't map pod metadata
 	if log := ne.buildKubeArmorLog(info, "fwd Egress Block host", strings.Fields("fwd Egress Block host")); log.PodName != "" {
 		t.Fatalf("host-level log should not have pod metadata: %+v", log)
+	}
+}
+
+func TestUpdateNetworkSecurityPoliciesCIDRLimit(t *testing.T) {
+	cidrs := func(n int) []tp.NetworkPeer {
+		peers := make([]tp.NetworkPeer, n)
+		for i := range peers {
+			peers[i] = tp.NetworkPeer{IPBlock: &tp.IPBlock{CIDR: fmt.Sprintf("10.%d.%d.1/32", i/256, i%256)}}
+		}
+		return peers
+	}
+
+	tests := []struct {
+		name     string
+		n        int
+		wantRule bool
+	}{
+		{name: "at the limit", n: maxCIDRsPerRule, wantRule: true},
+		{name: "over the limit", n: maxCIDRsPerRule + 1, wantRule: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// no nftables connection: rules are generated, the apply fails and is only logged
+			ne := &NetworkPolicyEnforcer{Logger: &fd.Feeder{}, RulesLock: &sync.RWMutex{}, QuotasLock: &sync.Mutex{}, EndPointsLock: &sync.RWMutex{}}
+			policy := tp.NetworkSecurityPolicy{
+				Metadata: map[string]string{"policyName": "big"},
+				Spec: tp.NetworkSecuritySpec{
+					NodeSelector: tp.NodeSelectorType{Identities: []string{"kubernetes.io/hostname=node"}},
+					Action:       "Block",
+					Ingress:      []tp.IngressType{{From: cidrs(tt.n), Action: "Block"}},
+					Egress:       []tp.EgressType{{To: cidrs(tt.n), Action: "Block"}},
+				},
+			}
+			ne.UpdateNetworkSecurityPolicies([]tp.NetworkSecurityPolicy{policy}, nil, nil)
+
+			for _, dir := range []string{"Ingress", "Egress"} {
+				got := slices.ContainsFunc(ne.Rules, func(r NetworkRule) bool {
+					return strings.Contains(r.RuleContent, `"big `+dir+` Block host"`)
+				})
+				if got != tt.wantRule {
+					t.Errorf("%s rule generated = %v, want %v", dir, got, tt.wantRule)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateNetworkSecurityPoliciesSkipsNodeIPs(t *testing.T) {
+	// 127.0.0.1 is always a node address, like the pod IP of a hostNetwork pod
+	endpoints := []tp.EndPoint{
+		{EndPointName: "hostnet", PodIP: "127.0.0.1"},
+		{EndPointName: "web", PodIP: "10.42.0.5"},
+	}
+	ne := &NetworkPolicyEnforcer{Logger: &fd.Feeder{}, RulesLock: &sync.RWMutex{}, QuotasLock: &sync.Mutex{}, EndPointsLock: &sync.RWMutex{}}
+	policy := tp.NetworkSecurityPolicy{
+		Metadata: map[string]string{"policyName": "fwd"},
+		Spec: tp.NetworkSecuritySpec{
+			NodeSelector:   tp.NodeSelectorType{Identities: []string{"kubernetes.io/hostname=node"}},
+			Action:         "Block",
+			ApplyOnForward: true,
+			Egress:         []tp.EgressType{{To: []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "1.1.1.0/24"}}}, Action: "Block"}},
+		},
+	}
+	ne.UpdateNetworkSecurityPolicies([]tp.NetworkSecurityPolicy{policy}, endpoints, nil)
+
+	if _, ok := ne.EndPoints["127.0.0.1"]; ok || len(ne.EndPoints) != 1 {
+		t.Errorf("hostNetwork pod should not be mapped, got endpoints %v", ne.EndPoints)
+	}
+	want := NetworkRule{TableFamily: "ip", Chain: "FORWARD", RuleContent: `ip saddr 10.42.0.5 ip daddr 1.1.1.0/24 log prefix "fwd Egress Block node" group 0 drop`}
+	if !slices.Contains(ne.Rules, want) {
+		t.Errorf("expected forward rule %v without the node address, got %v", want, ne.Rules)
 	}
 }

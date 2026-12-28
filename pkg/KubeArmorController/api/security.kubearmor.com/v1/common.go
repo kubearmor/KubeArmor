@@ -465,6 +465,8 @@ type PortType struct {
 
 // IngressType Structure
 type IngressType struct {
+	// +kubebuilder:validation:MaxItems=1000
+	// From lists the source CIDRs of the rule, at most 1000 entries.
 	From      []NetworkPeer `json:"from,omitempty"`
 	Interface []string      `json:"iface,omitempty"`
 	Ports     []PortType    `json:"ports,omitempty"`
@@ -495,6 +497,8 @@ type IngressType struct {
 
 // EgressType Structure
 type EgressType struct {
+	// +kubebuilder:validation:MaxItems=1000
+	// To lists the destination CIDRs of the rule, at most 1000 entries.
 	To        []NetworkPeer `json:"to,omitempty"`
 	Interface []string      `json:"iface,omitempty"`
 	Ports     []PortType    `json:"ports,omitempty"`

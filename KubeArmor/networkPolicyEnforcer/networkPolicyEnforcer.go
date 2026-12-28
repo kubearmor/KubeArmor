@@ -500,13 +500,38 @@ func (ne *NetworkPolicyEnforcer) monitorLoggedPackets() {
 	}
 }
 
+// nodeAddrs returns the addresses of the node's interfaces (KubeArmor runs in the host network)
+func nodeAddrs() map[string]bool {
+	ips := map[string]bool{}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ips
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok {
+			ips[ipNet.IP.String()] = true
+		}
+	}
+	return ips
+}
+
+// maxCIDRsPerRule caps the CIDRs of one from/to list. google/nftables v0.3.0 sends the elements
+// of a set in one netlink attribute (16-bit length), so larger lists are silently cut short in the
+// kernel. Fixed upstream (google/nftables#303), but not yet in a tagged release.
+const maxCIDRsPerRule = 1000
+
 // UpdateNetworkSecurityPolicies Function
 func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.NetworkSecurityPolicy, endpoints []tp.EndPoint, containers map[string]tp.Container) {
+
+	// hostNetwork pods report a node address as their pod IP, but their traffic is host traffic:
+	// they are left out, so host alerts aren't attributed to them and forward rules don't match them
+	nodeIPs := nodeAddrs()
+	isPodIP := func(ip string) bool { return ip != "" && !nodeIPs[ip] }
 
 	ne.EndPointsLock.Lock()
 	ne.EndPoints = make(map[string]tp.EndPoint)
 	for _, ep := range endpoints {
-		if ep.PodIP != "" {
+		if isPodIP(ep.PodIP) {
 			ne.EndPoints[ep.PodIP] = ep
 		}
 	}
@@ -530,7 +555,7 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 	// traffic from (egress) or to (ingress) these pods. Sorted so the rules are stable.
 	var localPodIPs []string
 	for _, ep := range endpoints {
-		if ep.PodIP != "" {
+		if isPodIP(ep.PodIP) {
 			localPodIPs = append(localPodIPs, ep.PodIP)
 		}
 	}
@@ -613,6 +638,10 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
 				continue
 			}
+			if len(ingress.From) > maxCIDRsPerRule {
+				ne.Logger.Warnf("Policy %s ingress[%d] has %d CIDRs, more than the limit of %d; the rule is not applied.", policyName, idx, len(ingress.From), maxCIDRsPerRule)
+				continue
+			}
 
 			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
 			newRules = append(newRules, rules...)
@@ -653,6 +682,10 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 			}
 			if isPodPolicy && (egress.Limit == "" || egress.Duration == "") {
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
+				continue
+			}
+			if len(egress.To) > maxCIDRsPerRule {
+				ne.Logger.Warnf("Policy %s egress[%d] has %d CIDRs, more than the limit of %d; the rule is not applied.", policyName, idx, len(egress.To), maxCIDRsPerRule)
 				continue
 			}
 
@@ -1182,6 +1215,14 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 		}
 	}
 
+	// Tables removed from outside (e.g. `nft flush ruleset`): forget the applied state, so everything
+	// is rebuilt below, including the quotas (their counters were lost with the table)
+	if ne.Initialized && !ne.tablesExist() {
+		ne.Logger.Warnf("nftables kubearmor tables were removed externally, re-applying all rules")
+		ne.Initialized = false
+		ne.ActiveQuotas = nil
+	}
+
 	// Nothing changed since the last successful apply: avoid re-applying
 	if ne.Initialized && chainPolicy == ne.ActiveChainPolicy &&
 		rulesEqual(ne.Rules, ne.ActiveRules) && quotasEqual(quotas, ne.ActiveQuotas) {
@@ -1373,6 +1414,26 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 	ne.Initialized = true
 
 	return true, nil
+}
+
+// tablesExist reports whether the ip, ip6 and inet kubearmor tables all exist.
+// Without a connection, or if the tables can't be listed, they are assumed to exist.
+func (ne *NetworkPolicyEnforcer) tablesExist() bool {
+	if ne.nftConn == nil {
+		return true
+	}
+	tables, err := ne.nftConn.ListTables()
+	if err != nil {
+		ne.Logger.Warnf("failed to list nftables tables: %v", err)
+		return true
+	}
+	found := 0
+	for _, t := range tables {
+		if t.Name == "kubearmor" && (t.Family == nftables.TableFamilyIPv4 || t.Family == nftables.TableFamilyIPv6 || t.Family == nftables.TableFamilyINet) {
+			found++
+		}
+	}
+	return found == 3
 }
 
 // anonSet is an anonymous set (e.g. `{ 80, 443 }`) used by a rule
@@ -1740,6 +1801,10 @@ func (ne *NetworkPolicyEnforcer) setupQuotaTimer(quotaName string, durationSecon
 			case <-ticker.C:
 				// Reset the quota counter (RulesLock serializes use of the shared netlink connection)
 				ne.RulesLock.Lock()
+				if ctx.Err() != nil { // cancelled while waiting for the lock, e.g. on shutdown
+					ne.RulesLock.Unlock()
+					return
+				}
 				_, err := ne.nftConn.ResetObject(&nftables.QuotaObj{Table: &nftables.Table{Family: nftables.TableFamilyINet, Name: "kubearmor"}, Name: quotaName})
 				ne.RulesLock.Unlock()
 				if err != nil {

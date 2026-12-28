@@ -21,10 +21,18 @@ See the policy spec [here](network_security_policy_specification.md).
     * the policy name, 
     * the traffic direction (Ingress or Egress for policy rules, INPUT or OUTPUT for host and default posture logs), 
     * the enforced action (Audit or Block),
-    * the level (host, pod or policy),
+    * the level (host, pod or policy, or node for host rules applied to forwarded traffic),
     * and the bandwidth limit, for quota rules
 
 4. Packets matching Allow policies are allowed to pass silently. However, when a packet matches an Audit or Block rule, the kernel sends the packet information and the log prefix. This is sent to userspace over a Netlink socket. KubeArmor listens on this socket, parses the prefix and packet information, and generates rich, standard telemetry alerts.
+
+## Forwarded Traffic
+
+Host policies apply to the node's own traffic. Pod traffic is forwarded through the node and is not matched by them, unless the policy sets `applyOnForward: true`; see the [policy spec](network_security_policy_specification.md). Its rules are then also installed in a `FORWARD` chain of the `ip` and `ip6` `kubearmor` tables, scoped to the IPs of the pods on the node.
+
+## Tables Removed Externally
+
+If the `kubearmor` tables are removed from outside KubeArmor (e.g. by `nft flush ruleset` or a firewall reload), KubeArmor re-applies all rules, including bandwidth quotas, on the next policy or pod event. Until such an event, the rules stay removed. Quota counters start from zero again, since they were removed with the table.
 
 ## Default Throttling
 
