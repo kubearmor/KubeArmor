@@ -134,11 +134,8 @@ func (r *PodRefresherReconciler) Reconcile(ctx context.Context, req ctrl.Request
 					}
 				}
 
-				// clean the pre-polutated attributes
-				pod.ResourceVersion = ""
-
 				// re-create the pod
-				if err := r.Create(ctx, &pod); err != nil {
+				if err := r.Create(ctx, standalonePodForCreate(&pod)); err != nil {
 					log.Error(err, "Could not create pod "+pod.Name+" in namespace "+pod.Namespace)
 				}
 				poddeleted = true
@@ -155,6 +152,26 @@ func (r *PodRefresherReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// standalonePodForCreate copies the desired pod state without metadata or status
+// belonging to the previous API object. Deep-copy first so the create request
+// cannot mutate the original pod's maps, slices, or spec.
+func standalonePodForCreate(pod *corev1.Pod) *corev1.Pod {
+	copied := pod.DeepCopy()
+	return &corev1.Pod{
+		TypeMeta: copied.TypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            copied.Name,
+			GenerateName:    copied.GenerateName,
+			Namespace:       copied.Namespace,
+			Labels:          copied.Labels,
+			Annotations:     copied.Annotations,
+			OwnerReferences: copied.OwnerReferences,
+			Finalizers:      copied.Finalizers,
+		},
+		Spec: copied.Spec,
+	}
 }
 
 func (r *PodRefresherReconciler) SetupWithManager(mgr ctrl.Manager) error {
