@@ -86,9 +86,11 @@ test: manifests generate fmt vet ## Run tests.
 
 ##@ Build
 
+GOFIPS140 ?= v1.0.0
+
 .PHONY: build
 build: generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	GOFIPS140=$(GOFIPS140) go build -o bin/manager ./cmd
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.

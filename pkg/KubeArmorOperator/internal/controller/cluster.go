@@ -512,7 +512,7 @@ func (clusterWatcher *ClusterWatcher) WatchConfigCrd() {
 						}
 						if tlsUpdated {
 							// update tls configuration
-							clusterWatcher.Log.Infof("config tls data updated: %v", cfg.Spec.Tls.Enable)
+							clusterWatcher.Log.Infof("config tls data updated: %v", common.EnableTls)
 						}
 						if len(imageUpdated) > 0 {
 							clusterWatcher.UpdateKubeArmorImages(imageUpdated)
@@ -595,6 +595,8 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 						AddOrUpdateNodeSelector(ds.Spec.Template.Spec.NodeSelector, common.KubeArmorNodeSelector)
 					}
 
+					// update FIPS env
+					ApplyFipsEnv(&ds.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 					// update with global env
 					AddOrUpdateEnv(&ds.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 					// add/override with kubearmor specific env
@@ -673,6 +675,8 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					AddOrUpdateNodeSelector(relay.Spec.Template.Spec.NodeSelector, common.KubeArmorRelayNodeSelector)
 				}
 
+				// update FIPS env
+				ApplyFipsEnv(&relay.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 				// update with global env
 				AddOrUpdateEnv(&relay.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 				// add/override with relay specific env
@@ -734,6 +738,8 @@ func (clusterWatcher *ClusterWatcher) UpdateKubeArmorImages(images []string) err
 					AddOrUpdateNodeSelector(controller.Spec.Template.Spec.NodeSelector, common.KubeArmorControllerNodeSelector)
 				}
 
+				// update FIPS env
+				ApplyFipsEnv(&controller.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 				// update with global env
 				AddOrUpdateEnv(&controller.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 				// add/override with controller specific env
@@ -824,6 +830,7 @@ func (clusterWatcher *ClusterWatcher) UpdateKubearmorRelayEnv(cfg *opv1.KubeArmo
 
 		// we've replaced envs in previous step
 		// let's update the envs from kubearmorconfig
+		ApplyFipsEnv(&relay.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 		AddOrUpdateEnv(&relay.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 		AddOrUpdateEnv(&relay.Spec.Template.Spec.Containers[0].Env, common.KubeArmorRelayEnv)
 
@@ -1053,6 +1060,32 @@ func RemoveDeletedEntriesForEnv(env *[]corev1.EnvVar) {
 	})
 }
 
+// ApplyFipsEnv injects GODEBUG=fips140=off when FIPS mode is disabled, or removes
+// the operator-managed GODEBUG=fips140=off entry when FIPS mode is enabled.
+func ApplyFipsEnv(dst *[]corev1.EnvVar, enableFips bool) {
+	const envName = "GODEBUG"
+	const disableVal = "fips140=off"
+
+	idx := slices.IndexFunc(*dst, func(e corev1.EnvVar) bool {
+		return e.Name == envName
+	})
+
+	if !enableFips {
+		if idx < 0 {
+			*dst = append(*dst, corev1.EnvVar{Name: envName, Value: disableVal})
+		} else if (*dst)[idx].Value == "" {
+			(*dst)[idx].Value = disableVal
+		} else if !strings.Contains((*dst)[idx].Value, "fips140=") {
+			(*dst)[idx].Value = (*dst)[idx].Value + "," + disableVal
+		}
+		return
+	}
+
+	if idx >= 0 && (*dst)[idx].Value == disableVal {
+		*dst = slices.Delete(*dst, idx, idx+1)
+	}
+}
+
 func UpdateArgsIfDefinedAndUpdated(defaultArgs *[]string, in []string) bool {
 
 	// If no user arguments provided, return defaults
@@ -1204,6 +1237,14 @@ func UpdateImages(config *opv1.KubeArmorConfigSpec) []string {
 	changed = UpdateTolerationsIfDefinedAndUpdated(&common.GlobalTolerations, config.GlobalTolerations) || changed
 	changed = UpdateNodeSelectorIfDefinedAndUpdated(common.GlobalNodeSelectors, config.GlobalNodeSelector) || changed
 	changed = UpdateEnvIfDefinedAndUpdated(&common.GlobalEnv, config.GlobalEnv) || changed
+	newEnableFips := common.GetDefaultEnableFips()
+	if config.EnableFips != nil {
+		newEnableFips = *config.EnableFips
+	}
+	if common.EnableFips != newEnableFips {
+		common.EnableFips = newEnableFips
+		changed = true
+	}
 	if changed {
 		updatedImages = []string{"kubearmor", "init", "relay", "controller"}
 	}
@@ -1289,13 +1330,11 @@ func (clusterWatcher *ClusterWatcher) WatchTlsState(tlsEnabled bool) error {
 		return err
 	}
 	for _, ds := range dsList.Items {
-		if !(ds.Status.DesiredNumberScheduled == ds.Status.CurrentNumberScheduled &&
-			slice.ContainsString(ds.Spec.Template.Spec.Containers[0].Args, tlsState, nil)) {
+		if !slice.ContainsString(ds.Spec.Template.Spec.Containers[0].Args, tlsState, nil) {
 			update = true
 		}
 	}
-	if !(relay.Status.Replicas == relay.Status.ReadyReplicas &&
-		slice.ContainsString(relay.Spec.Template.Spec.Containers[0].Args, tlsState, nil)) {
+	if !slice.ContainsString(relay.Spec.Template.Spec.Containers[0].Args, tlsState, nil) {
 		update = true
 	}
 	if tlsEnabled {
@@ -1704,9 +1743,13 @@ func UpdatedSeccomp(config *opv1.KubeArmorConfigSpec) bool {
 
 func UpdateTlsData(config *opv1.KubeArmorConfigSpec) bool {
 	updated := false
-	if config.Tls.Enable != common.EnableTls {
-		fmt.Printf("tls config changed: %v", config.Tls.Enable)
-		common.EnableTls = config.Tls.Enable
+	newEnableTls := true
+	if config.Tls.Enable != nil {
+		newEnableTls = *config.Tls.Enable
+	}
+	if newEnableTls != common.EnableTls {
+		fmt.Printf("tls config changed: %v", newEnableTls)
+		common.EnableTls = newEnableTls
 		updated = true
 	}
 

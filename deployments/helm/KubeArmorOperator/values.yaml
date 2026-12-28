@@ -1,6 +1,9 @@
 autoDeploy: false
 # operator will deploy pinned images for each application
 imagePinning: false
+
+fips:
+  enabled: true
   
 # To use existing secret updated {registry.secretName} with your secret name.
 registry: 
@@ -67,6 +70,9 @@ kubearmorConfig:
   maxAlertPerSec: 10
   throttleSec: 30
   matchArgs: true
+  enableFips: true
+  tls:
+    enable: true
 
 # DO NOT CHANGE THIS VALUES 
 # changing these values will require code changes with the operator

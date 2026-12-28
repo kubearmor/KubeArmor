@@ -6,6 +6,8 @@ ARG GOARCH
 ARG GOOS
 ARG GOFIPS140=v1.0.0
 ENV GOFIPS140=${GOFIPS140}
+ARG GOFLAGS=""
+ENV GOFLAGS=${GOFLAGS}
 
 WORKDIR /KubeArmor
 
@@ -62,12 +64,13 @@ COPY $OPERATOR_DIR/utils utils
 
 
 # Build
-RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o operator cmd/operator/main.go
-RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o snitch cmd/snitch-cmd/main.go
+RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o operator ./cmd/operator
+RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o snitch ./cmd/snitch-cmd
 RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o hook/hook ./hook
 
 # Build operator image with scratch as base image
 FROM scratch AS operator
+ENV GODEBUG=fips140=only
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
 COPY --from=builder --chown=1000:1000 /KubeArmor/$OPERATOR_DIR/operator /operator
 USER 1000:1000
@@ -98,6 +101,7 @@ ENTRYPOINT ["/operator"]
 
 # Build snitch with scratch as base image
 FROM scratch AS snitch
+ENV GODEBUG=fips140=only
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
 COPY --from=builder /KubeArmor/$OPERATOR_DIR/snitch /snitch
 COPY --from=builder /KubeArmor/$OPERATOR_DIR/hook/hook /hook

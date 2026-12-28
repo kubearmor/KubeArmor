@@ -1,4 +1,8 @@
 {{- if .Values.autoDeploy }}
+{{- $cfg := deepCopy .Values.kubearmorConfig }}
+{{- if not .Values.fips.enabled }}
+{{- $_ := set $cfg "enableFips" false }}
+{{- end }}
 apiVersion: operator.kubearmor.com/v1
 kind: KubeArmorConfig
 metadata:
@@ -13,5 +17,5 @@ metadata:
     name: kubearmor-default
     namespace: {{ .Release.Namespace }}
 spec:
-    {{- toYaml .Values.kubearmorConfig | nindent 4}}
+    {{- toYaml $cfg | nindent 4}}
 {{- end}}

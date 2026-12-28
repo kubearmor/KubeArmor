@@ -12,6 +12,7 @@ import (
 	"time"
 
 	pb "github.com/kubearmor/KubeArmor/protobuf"
+	"github.com/kubearmor/kubearmor-client/k8s"
 	klog "github.com/kubearmor/kubearmor-client/log"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -205,6 +206,14 @@ func drainEventChan() {
 	}
 }
 
+func isKubeArmorTLSEnabled() bool {
+	if k8sClient == nil || k8sClient.K8sClientset == nil {
+		return false
+	}
+	secret, ns := k8s.GetKubeArmorCaSecret(k8sClient.K8sClientset)
+	return secret != "" && ns != ""
+}
+
 // KarmorLogStart start observing for kubearmor telemetry events
 func KarmorLogStart(logFilter string, ns string, op string, pod string) error {
 	// reset eventChan
@@ -213,6 +222,7 @@ func KarmorLogStart(logFilter string, ns string, op string, pod string) error {
 	if eventChan == nil {
 		eventChan = make(chan klog.EventInfo, maxEvents)
 	}
+	secure := isKubeArmorTLSEnabled()
 	go func() {
 		var opt klog.Options
 		if ns != "" && pod != "" { // for pod
@@ -221,6 +231,7 @@ func KarmorLogStart(logFilter string, ns string, op string, pod string) error {
 				ReadCAFromSecret: true,
 				TlsCertPath:      "/var/lib/kubearmor/tls",
 				TlsCertProvider:  klog.SelfCertProvider,
+				Secure:           secure,
 				Namespace:        ns,
 				Operation:        op,
 				PodName:          pod,
@@ -234,6 +245,7 @@ func KarmorLogStart(logFilter string, ns string, op string, pod string) error {
 				ReadCAFromSecret: true,
 				TlsCertPath:      "/var/lib/kubearmor/tls",
 				TlsCertProvider:  klog.SelfCertProvider,
+				Secure:           secure,
 				Operation:        op,
 				MsgPath:          "none",
 				EventChan:        eventChan,

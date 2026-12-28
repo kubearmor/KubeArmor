@@ -92,6 +92,9 @@ spec:
                 type: string
               dropResourceFromProcessLogs:
                 type: boolean
+              enableFips:
+                default: true
+                type: boolean
               enableNRI:
                 type: boolean
               enableStdOutAlerts:
@@ -1832,7 +1835,7 @@ spec:
               tls:
                 properties:
                   enable:
-                    default: false
+                    default: true
                     type: boolean
                   extraDnsNames:
                     items:

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -130,6 +131,7 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		}
 	}
 
+	ApplyFipsEnv(&daemonset.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 	AddOrUpdateEnv(&daemonset.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 	AddOrUpdateEnv(&daemonset.Spec.Template.Spec.Containers[0].Env, common.KubeArmorEnv)
 	AddOrUpdateEnv(&daemonset.Spec.Template.Spec.InitContainers[0].Env, common.GlobalEnv)
@@ -557,6 +559,9 @@ func deploySnitch(nodename string, runtime string) *batchv1.Job {
 			},
 		},
 	}
+	if !common.EnableFips || strings.Contains(os.Getenv("GODEBUG"), "fips140=off") {
+		ApplyFipsEnv(&job.Spec.Template.Spec.Containers[0].Env, false)
+	}
 	return &job
 }
 
@@ -661,6 +666,7 @@ func (clusterWatcher *ClusterWatcher) deployControllerDeployment(deployment *app
 	}
 
 	// update envs from kubearmorconfig
+	ApplyFipsEnv(&deployment.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 	AddOrUpdateEnv(&deployment.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 	AddOrUpdateEnv(&deployment.Spec.Template.Spec.Containers[0].Env, common.KubeArmorControllerEnv)
 
@@ -1036,6 +1042,7 @@ func (clusterWatcher *ClusterWatcher) WatchRequiredResources() {
 	}
 
 	// update env from kubearmorconfig
+	ApplyFipsEnv(&relayServer.Spec.Template.Spec.Containers[0].Env, common.EnableFips)
 	AddOrUpdateEnv(&relayServer.Spec.Template.Spec.Containers[0].Env, common.GlobalEnv)
 	AddOrUpdateEnv(&relayServer.Spec.Template.Spec.Containers[0].Env, common.KubeArmorRelayEnv)
 

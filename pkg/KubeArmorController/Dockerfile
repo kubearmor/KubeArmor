@@ -5,6 +5,8 @@
 FROM golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS builder
 ARG GOFIPS140=v1.0.0
 ENV GOFIPS140=${GOFIPS140}
+ARG GOFLAGS=""
+ENV GOFLAGS=${GOFLAGS}
 
 WORKDIR /workspace
 # Copy the Go Modules manifests
@@ -15,7 +17,7 @@ COPY go.sum go.sum
 RUN go mod download && go mod verify
 
 # Copy the go source
-COPY cmd/main.go cmd/main.go
+COPY cmd/ cmd/
 COPY api/ api/
 COPY internal/ internal/
 COPY handlers/ handlers/
@@ -24,10 +26,11 @@ COPY types/ types/
 COPY common/ common/
 
 # Build
-RUN CGO_ENABLED=0 GO111MODULE=on GOPROXY=off go build -a -o manager cmd/main.go
+RUN CGO_ENABLED=0 GO111MODULE=on GOPROXY=off go build -a -o manager ./cmd
 
 # Build controller with scratch as base image
 FROM scratch AS controller
+ENV GODEBUG=fips140=only
 WORKDIR /
 COPY --from=builder --chown=1000:1000 /workspace/manager .
 USER 1000:1000
