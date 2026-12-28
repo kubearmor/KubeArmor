@@ -30,16 +30,7 @@ The list is sorted alphabetically.
 
 Reviewers have area-specific review authority on the parts of the codebase listed for them in [`CODEOWNERS`](./CODEOWNERS). Their `LGTM` is a precondition for merging in their area, but they do not have merge authority themselves.
 
-<!--
-TODO: Populate the Reviewers list.
-
-The following people are currently in CODEOWNERS but not yet in this file. The team needs to decide for each:
-  - @PrimalPimmy — review activity since March 2024 should be checked; either confirm as a Reviewer, move to Emeritus, or remove from CODEOWNERS. Flagged in the CNCF Due Diligence response (blocker D).
-
-Once decisions are made, replace this block with a sorted table mirroring the Maintainers table above.
--->
-
-_None yet recorded under the formalised Reviewer tier. See `CODEOWNERS` for current default reviewers; their status under the new governance is being reconciled._
+_There are currently no Reviewers who are not also Maintainers. Everyone listed in `CODEOWNERS` is a Maintainer and appears in the table above._
 
 ## Emeritus Maintainers
 
