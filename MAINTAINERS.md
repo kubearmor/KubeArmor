@@ -15,7 +15,6 @@ The list is sorted alphabetically.
 | Name | GitHub | Company |
 | --- | --- | --- |
 | Achref Ben Saad | [@achrefbensaad](https://github.com/achrefbensaad) | AccuKnox |
-| Ankur Kothiwal | [@Ankurk99](https://github.com/Ankurk99) | CERN |
 | Anurag Kumar | [@kranurag7](https://github.com/kranurag7) | Independent |
 | Aryan Bakliwal | [@AryanBakliwal](https://github.com/AryanBakliwal) | AccuKnox |
 | Aryan Sharma | [@Aryan-sharma11](https://github.com/Aryan-sharma11) | AccuKnox |
@@ -46,12 +45,11 @@ _None yet recorded under the formalised Reviewer tier. See `CODEOWNERS` for curr
 
 Emeritus Maintainers have stepped down or have been moved to emeritus status under the inactivity rule in `GOVERNANCE.md`. They retain credit and may be re-invited if they become active again.
 
-<!--
-TODO: Identify any past Maintainers who should be listed here.
-The CNCF Due Diligence noted that governance has only been iterated on once since creation and asked for evidence of role changes — populating this list with at least one example (even from the project's history) would help.
--->
+The list is sorted alphabetically.
 
-_None yet recorded._
+| Name | GitHub | Company |
+| --- | --- | --- |
+| Ankur Kothiwal | [@Ankurk99](https://github.com/Ankurk99) | CERN |
 
 ## Becoming a Maintainer or Reviewer
 
