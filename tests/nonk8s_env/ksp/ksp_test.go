@@ -99,7 +99,9 @@ var _ = Describe("KSP Test", func() {
 		Expect(err).To(BeNil())
 
 		_, err = RunDockerCommand([]string{
-			"exec", "wordpress-mysql", "bash", "-c", "curl --help",
+			// curl --help opens no TCP socket (only AF_UNIX ones for nscd), so connect
+			// to a closed local port to make curl create an AF_INET stream socket.
+			"exec", "wordpress-mysql", "bash", "-c", "curl -s -m 2 http://127.0.0.1:1 >/dev/null; true",
 		})
 		Expect(err).To(BeNil())
 
