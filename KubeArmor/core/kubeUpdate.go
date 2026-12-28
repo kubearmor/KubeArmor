@@ -1316,18 +1316,21 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 			}
 		}
 
+		// Determine whether an In operator exists up front so that NotIn handling
+		// does not depend on the order of matchExpressions.
 		hasInOperator := false
+		for _, matchExpression := range secPolicy.Spec.Selector.MatchExpressions {
+			if matchExpression.Key == LabelKey && matchExpression.Operator == InOperator {
+				hasInOperator = true
+				break
+			}
+		}
 		for _, matchExpression := range secPolicy.Spec.Selector.MatchExpressions {
 			if matchExpression.Key == LabelKey {
 				if matchExpression.Operator == InOperator {
-					for _, label := range matchExpression.Values {
-						hasInOperator = true
-						secPolicy.Spec.Selector.MatchExpIdentities = append(secPolicy.Spec.Selector.MatchExpIdentities, label)
-					}
+					secPolicy.Spec.Selector.MatchExpIdentities = append(secPolicy.Spec.Selector.MatchExpIdentities, matchExpression.Values...)
 				} else if matchExpression.Operator == NotInOperator && !hasInOperator {
-					for _, label := range matchExpression.Values {
-						secPolicy.Spec.Selector.NonIdentities = append(secPolicy.Spec.Selector.NonIdentities, label)
-					}
+					secPolicy.Spec.Selector.NonIdentities = append(secPolicy.Spec.Selector.NonIdentities, matchExpression.Values...)
 				}
 			}
 		}
@@ -1346,15 +1349,27 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 			return tp.SecurityPolicy{}, err
 		}
 
+		excludedNamespaces := make(map[string]bool)
+
+		// Determine the In operators up front so that NotIn handling does not
+		// depend on the order of matchExpressions.
 		hasNsInOperator := false
 		hasLabelInOperator := false
-		excludedNamespaces := make(map[string]bool)
+		for _, matchExpression := range secPolicy.Spec.Selector.MatchExpressions {
+			if matchExpression.Operator == InOperator {
+				switch matchExpression.Key {
+				case NamespaceKey:
+					hasNsInOperator = true
+				case LabelKey:
+					hasLabelInOperator = true
+				}
+			}
+		}
 
 		for _, matchExpression := range secPolicy.Spec.Selector.MatchExpressions {
 			switch matchExpression.Key {
 			case NamespaceKey:
 				if matchExpression.Operator == InOperator {
-					hasNsInOperator = true
 					secPolicy.Spec.Selector.NamespaceList = append(secPolicy.Spec.Selector.NamespaceList, matchExpression.Values...)
 				} else if matchExpression.Operator == NotInOperator && !hasNsInOperator {
 					for _, value := range matchExpression.Values {
@@ -1363,14 +1378,9 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 				}
 			case LabelKey:
 				if matchExpression.Operator == InOperator {
-					for _, label := range matchExpression.Values {
-						hasLabelInOperator = true
-						secPolicy.Spec.Selector.MatchExpIdentities = append(secPolicy.Spec.Selector.MatchExpIdentities, label)
-					}
+					secPolicy.Spec.Selector.MatchExpIdentities = append(secPolicy.Spec.Selector.MatchExpIdentities, matchExpression.Values...)
 				} else if matchExpression.Operator == NotInOperator && !hasLabelInOperator {
-					for _, label := range matchExpression.Values {
-						secPolicy.Spec.Selector.NonIdentities = append(secPolicy.Spec.Selector.NonIdentities, label)
-					}
+					secPolicy.Spec.Selector.NonIdentities = append(secPolicy.Spec.Selector.NonIdentities, matchExpression.Values...)
 				}
 			}
 		}
