@@ -15,7 +15,6 @@ The list is sorted alphabetically.
 | Name | GitHub | Company |
 | --- | --- | --- |
 | Achref Ben Saad | [@achrefbensaad](https://github.com/achrefbensaad) | AccuKnox |
-| Ankur Kothiwal | [@Ankurk99](https://github.com/Ankurk99) | CERN |
 | Anurag Kumar | [@kranurag7](https://github.com/kranurag7) | Independent |
 | Aryan Bakliwal | [@AryanBakliwal](https://github.com/AryanBakliwal) | AccuKnox |
 | Aryan Sharma | [@Aryan-sharma11](https://github.com/Aryan-sharma11) | AccuKnox |
@@ -31,27 +30,17 @@ The list is sorted alphabetically.
 
 Reviewers have area-specific review authority on the parts of the codebase listed for them in [`CODEOWNERS`](./CODEOWNERS). Their `LGTM` is a precondition for merging in their area, but they do not have merge authority themselves.
 
-<!--
-TODO: Populate the Reviewers list.
-
-The following people are currently in CODEOWNERS but not yet in this file. The team needs to decide for each:
-  - @PrimalPimmy — review activity since March 2024 should be checked; either confirm as a Reviewer, move to Emeritus, or remove from CODEOWNERS. Flagged in the CNCF Due Diligence response (blocker D).
-
-Once decisions are made, replace this block with a sorted table mirroring the Maintainers table above.
--->
-
-_None yet recorded under the formalised Reviewer tier. See `CODEOWNERS` for current default reviewers; their status under the new governance is being reconciled._
+_There are currently no Reviewers who are not also Maintainers. Everyone listed in `CODEOWNERS` is a Maintainer and appears in the table above._
 
 ## Emeritus Maintainers
 
 Emeritus Maintainers have stepped down or have been moved to emeritus status under the inactivity rule in `GOVERNANCE.md`. They retain credit and may be re-invited if they become active again.
 
-<!--
-TODO: Identify any past Maintainers who should be listed here.
-The CNCF Due Diligence noted that governance has only been iterated on once since creation and asked for evidence of role changes — populating this list with at least one example (even from the project's history) would help.
--->
+The list is sorted alphabetically.
 
-_None yet recorded._
+| Name | GitHub | Company |
+| --- | --- | --- |
+| Ankur Kothiwal | [@Ankurk99](https://github.com/Ankurk99) | CERN |
 
 ## Becoming a Maintainer or Reviewer
 

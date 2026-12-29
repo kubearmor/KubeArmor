@@ -1,4 +1,4 @@
 # Kubearmor default reviewers 
-* @achrefbensaad @Aryan-sharma11 @AryanBakliwal
-KubeArmor/BPF/* @achrefbensaad @daemon1024 @rksharma95 @Aryan-sharma11 @AryanBakliwal
-pkg/* @achrefbensaad @Aryan-sharma11 @AryanBakliwal
+* @achrefbensaad @Aryan-sharma11 @AryanBakliwal @nyrahul
+KubeArmor/BPF/* @achrefbensaad @daemon1024 @rksharma95 @Aryan-sharma11 @AryanBakliwal @nyrahul
+pkg/* @achrefbensaad @Aryan-sharma11 @AryanBakliwal @nyrahul
