@@ -329,54 +329,78 @@ func getPtraceReq(req uint32) string {
 	}
 }
 
-// getMountFlags Function
-func getMountFlags(flag uint32) string {
-	switch flag {
-	case 1:
-		return "MS_RDONLY"
-	case 2:
-		return "MS_NOSUID"
-	case 4:
-		return "MS_NODEV"
-	case 8:
-		return "MS_NOEXEC"
-	case 16:
-		return "MS_SYNCHRONOUS"
-	case 32:
-		return "MS_REMOUNT"
-	case 64:
-		return "MS_MANDLOCK"
-	case 128:
-		return "S_WRITE"
-	case 256:
-		return "S_APPEND"
-	case 512:
-		return "S_IMMUTABLE"
-	case 1024:
-		return "MS_NOATIME"
-	case 2048:
-		return "MS_NODIRATIME"
-	case 4096:
-		return "MS_BIND"
-	default:
-		return strconv.Itoa(int(flag))
+// flagName pairs a bit of a flags argument with its name
+type flagName struct {
+	bit  uint32
+	name string
+}
+
+// https://elixir.bootlin.com/linux/v6.12/source/include/uapi/linux/mount.h
+var mountFlags = []flagName{
+	{1 << 0, "MS_RDONLY"},
+	{1 << 1, "MS_NOSUID"},
+	{1 << 2, "MS_NODEV"},
+	{1 << 3, "MS_NOEXEC"},
+	{1 << 4, "MS_SYNCHRONOUS"},
+	{1 << 5, "MS_REMOUNT"},
+	{1 << 6, "MS_MANDLOCK"},
+	{1 << 7, "MS_DIRSYNC"},
+	{1 << 8, "MS_NOSYMFOLLOW"},
+	{1 << 10, "MS_NOATIME"},
+	{1 << 11, "MS_NODIRATIME"},
+	{1 << 12, "MS_BIND"},
+	{1 << 13, "MS_MOVE"},
+	{1 << 14, "MS_REC"},
+	{1 << 15, "MS_SILENT"},
+	{1 << 16, "MS_POSIXACL"},
+	{1 << 17, "MS_UNBINDABLE"},
+	{1 << 18, "MS_PRIVATE"},
+	{1 << 19, "MS_SLAVE"},
+	{1 << 20, "MS_SHARED"},
+	{1 << 21, "MS_RELATIME"},
+	{1 << 23, "MS_I_VERSION"},
+	{1 << 24, "MS_STRICTATIME"},
+	{1 << 25, "MS_LAZYTIME"},
+}
+
+var umountFlags = []flagName{
+	{1 << 0, "MNT_FORCE"},
+	{1 << 1, "MNT_DETACH"},
+	{1 << 2, "MNT_EXPIRE"},
+	{1 << 3, "UMOUNT_NOFOLLOW"},
+}
+
+// joinFlagNames names every bit set in flags; bits without a name are kept as one number
+func joinFlagNames(flags uint32, names []flagName) string {
+	var f []string
+
+	for _, n := range names {
+		if flags&n.bit != 0 {
+			f = append(f, n.name)
+			flags &^= n.bit
+		}
 	}
+	if flags != 0 || len(f) == 0 {
+		f = append(f, strconv.FormatUint(uint64(flags), 10))
+	}
+
+	return strings.Join(f, "|")
+}
+
+// getMountFlags Function
+func getMountFlags(flags uint32) string {
+	// old programs set a magic number in the top 16 bits, which the kernel discards
+	const magicMask, magicValue = 0xffff0000, 0xC0ED0000
+	if flags&magicMask == magicValue {
+		flags &^= magicMask
+	}
+
+	return joinFlagNames(flags, mountFlags)
 }
 
 // getUmountFlags Function
-func getUmountFlags(flag uint32) string {
-	switch flag {
-	case 1:
-		return "MNT_FORCE"
-	case 2:
-		return "MNT_DETACH"
-	case 4:
-		return "MNT_EXPIRE"
-	case 8:
-		return "UMOUNT_NOFOLLOW"
-	default:
-		return strconv.Itoa(int(flag))
-	}
+func getUmountFlags(flags uint32) string {
+	return joinFlagNames(flags, umountFlags)
 }
 
 // getOpenFlags Function
