@@ -256,3 +256,20 @@ func TestGenerateRules(t *testing.T) {
 		})
 	}
 }
+
+func TestParseDurationToSecondsRejectsNonPositive(t *testing.T) {
+	for _, d := range []string{"-30m", "-5s", "0s", "500ms", "1200000h"} {
+		if got, err := parseDurationToSeconds(d); err == nil {
+			t.Errorf("parseDurationToSeconds(%q) = %d, nil; want error", d, got)
+		}
+	}
+	if got, err := parseDurationToSeconds("4294967295s"); err != nil || got != 4294967295 {
+		t.Errorf("parseDurationToSeconds(4294967295s) = %d, %v; want 4294967295, nil", got, err)
+	}
+	if got, err := parseDurationToSeconds("45s"); err != nil || got != 45 {
+		t.Errorf("parseDurationToSeconds(45s) = %d, %v; want 45, nil", got, err)
+	}
+	if got, err := parseDurationToSeconds(""); err != nil || got != 0 {
+		t.Errorf("parseDurationToSeconds(empty) = %d, %v; want 0, nil", got, err)
+	}
+}

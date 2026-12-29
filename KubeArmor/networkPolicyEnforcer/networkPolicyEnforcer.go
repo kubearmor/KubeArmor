@@ -6,6 +6,7 @@ package networkpolicyenforcer
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"sort"
@@ -716,6 +717,12 @@ func parseDurationToSeconds(d string) (uint32, error) {
 	parsed, err := time.ParseDuration(d)
 	if err != nil {
 		return 0, err
+	}
+	if parsed < time.Second {
+		return 0, fmt.Errorf("duration %q must be at least 1s", d)
+	}
+	if parsed/time.Second > math.MaxUint32 {
+		return 0, fmt.Errorf("duration %q exceeds maximum of %ds", d, uint32(math.MaxUint32))
 	}
 	return uint32(parsed.Seconds()), nil
 }
