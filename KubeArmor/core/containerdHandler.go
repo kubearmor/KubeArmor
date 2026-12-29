@@ -334,6 +334,20 @@ func (ch *ContainerdHandler) GetContainerdContainers() map[string]context.Contex
 	return containers
 }
 
+// getEndPointByContainerID returns a copy of the endpoint that holds the given container
+func (dm *KubeArmorDaemon) getEndPointByContainerID(containerID string) (tp.EndPoint, bool) {
+	dm.EndPointsLock.RLock()
+	defer dm.EndPointsLock.RUnlock()
+
+	for _, ep := range dm.EndPoints {
+		if kl.ContainsElement(ep.Containers, containerID) {
+			return ep, true
+		}
+	}
+
+	return tp.EndPoint{}, false
+}
+
 // UpdateContainerdContainer Function
 func (dm *KubeArmorDaemon) UpdateContainerdContainer(ctx context.Context, containerID string, containerPid uint32, action string) error {
 	// check if Containerd exists
@@ -525,6 +539,16 @@ func (dm *KubeArmorDaemon) UpdateContainerdContainer(ctx context.Context, contai
 			dm.RuntimeEnforcer.RegisterContainer(containerID, container.PidNS, container.MntNS)
 			if dm.Presets != nil {
 				dm.Presets.RegisterContainer(container.ContainerID, container.PidNS, container.MntNS)
+			}
+
+			// The pod watcher may have created the endpoint for this container and
+			// tried to enforce its policies after endPoint was read above but before
+			// the container was registered with the enforcers. BPFEnforcer skips
+			// unregistered containers silently, so those policies would never be
+			// applied. Re-read the endpoint now that the container is registered:
+			// any later endpoint update will find the container registered.
+			if ep, ok := dm.getEndPointByContainerID(containerID); ok {
+				endPoint = ep
 			}
 
 			if len(endPoint.SecurityPolicies) > 0 { // struct can be empty or no policies registered for the endPoint yet
