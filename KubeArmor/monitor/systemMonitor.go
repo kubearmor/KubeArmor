@@ -613,7 +613,7 @@ func (mon *SystemMonitor) InitBPF() error {
 	systemCalls := []string{"open", "openat", "execve", "execveat", "socket", "connect", "bind", "listen", "unlink", "unlinkat", "rmdir", "ptrace", "chown", "setuid", "setgid", "fchownat", "mount", "umount"}
 	// {category, event}
 	sysTracepoints := [][2]string{{"syscalls", "sys_exit_openat"}, {"syscalls", "sys_enter_setns"}, {"syscalls", "sys_exit_setns"}, {"sched", "sched_process_fork"}}
-	sysKprobes := []string{"do_exit", "security_bprm_check", "security_file_open", "security_path_mknod", "security_path_unlink", "security_path_rmdir", "security_ptrace_access_check"}
+	sysKprobes := []string{"do_exit", "security_bprm_check", "security_file_open", "security_path_mknod", "security_ptrace_access_check"}
 	netSyscalls := []string{"tcp_connect"}
 	netRetSyscalls := []string{"inet_csk_accept", "tcp_connect"}
 
@@ -623,8 +623,14 @@ func (mon *SystemMonitor) InitBPF() error {
 
 		mon.Probes["kprobe__udp_send_skb"], err = link.Kprobe("udp_send_skb", mon.BpfModule.Programs["kprobe__udp_send_skb"], nil)
 		if err != nil {
-			mon.Logger.Warnf("error loading kprobe udp_send_skb %v", err)
 			delete(mon.Probes, "kprobe__udp_send_skb")
+			mon.Logger.Warnf("error loading kprobe udp_send_skb (%v), falling back to udp_sendmsg", err)
+
+			mon.Probes["kprobe__udp_sendmsg"], err = link.Kprobe("udp_sendmsg", mon.BpfModule.Programs["kprobe__udp_sendmsg"], nil)
+			if err != nil {
+				mon.Logger.Warnf("error loading kprobe udp_sendmsg: %v", err)
+				delete(mon.Probes, "kprobe__udp_sendmsg")
+			}
 		}
 
 		for _, syscallName := range systemCalls {
@@ -655,6 +661,44 @@ func (mon *SystemMonitor) InitBPF() error {
 			if err != nil {
 				mon.Logger.Warnf("error loading kprobe %s: %v", sysKprobe, err)
 				delete(mon.Probes, "kprobe__"+sysKprobe)
+			}
+		}
+
+		needMntWantWrite := false
+		pathFallbackProbes := []struct {
+			primary  string
+			fallback string
+		}{
+			{primary: "security_path_unlink", fallback: "security_inode_unlink"},
+			{primary: "security_path_rmdir", fallback: "security_inode_rmdir"},
+		}
+
+		for _, probePair := range pathFallbackProbes {
+			primaryKey := "kprobe__" + probePair.primary
+			mon.Probes[primaryKey], err = link.Kprobe(probePair.primary, mon.BpfModule.Programs[primaryKey], nil)
+			if err != nil {
+				delete(mon.Probes, primaryKey)
+				primaryErr := err
+
+				fallbackKey := "kprobe__" + probePair.fallback
+				mon.Probes[fallbackKey], err = link.Kprobe(probePair.fallback, mon.BpfModule.Programs[fallbackKey], nil)
+				if err != nil {
+					delete(mon.Probes, fallbackKey)
+					mon.Logger.Warnf("error loading kprobe %s (%v) and fallback %s: %v", probePair.primary, primaryErr, probePair.fallback, err)
+				} else {
+					needMntWantWrite = true
+					mon.Logger.Printf("kprobe %s unavailable (%v), falling back to %s", probePair.primary, primaryErr, probePair.fallback)
+				}
+			}
+		}
+
+		if needMntWantWrite {
+			mon.Probes["kprobe__mnt_want_write"], err = link.Kprobe("mnt_want_write", mon.BpfModule.Programs["kprobe__mnt_want_write"], nil)
+			if err != nil {
+				delete(mon.Probes, "kprobe__mnt_want_write")
+				mon.Logger.Warnf("error loading kprobe mnt_want_write: %v", err)
+			} else {
+				mon.Logger.Print("attached fallback kprobe mnt_want_write")
 			}
 		}
 

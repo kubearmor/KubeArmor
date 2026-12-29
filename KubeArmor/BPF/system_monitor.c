@@ -280,8 +280,16 @@ typedef struct args
     unsigned long args[6];
 } args_t;
 
+typedef struct del_path
+{
+    struct path path;
+    u32 oid;
+    u32 has_oid;
+} del_path_t;
+
 BPF_LRU_HASH(args_map, u64, args_t);
 BPF_LRU_HASH(file_map, u64, struct path);
+BPF_LRU_HASH(del_path_map, u64, del_path_t);
 
 typedef struct buffers
 {
@@ -548,6 +556,11 @@ static __always_inline bool prepend_path(struct path *path, bufs_t *string_p, in
 
     struct dentry *dentry = path->dentry;
     struct vfsmount *vfsmnt = path->mnt;
+
+    if (dentry == NULL || vfsmnt == NULL)
+    {
+        return false;
+    }
 
     struct mount *mnt = real_mount(vfsmnt);
 
@@ -1062,6 +1075,31 @@ static __always_inline int security_path__dir_path_args(struct pt_regs *ctx)
     return 0;
 }
 
+static __always_inline int security_inode__dir_dentry_args(struct pt_regs *ctx)
+{
+    struct dentry *dentry = (struct dentry *)PT_REGS_PARM2(ctx);
+    if(dentry == NULL)
+    {
+        return 0;
+    }
+    
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    del_path_t *dp = bpf_map_lookup_elem(&del_path_map, &pid_tgid);
+    if (dp == NULL || dp->path.dentry != NULL) {
+        return 0;
+    }
+
+    dp->path.dentry = dentry;
+    struct inode *ino = READ_KERN(dentry->d_inode);
+    if(ino != NULL) {
+        kuid_t owner = READ_KERN(ino->i_uid);
+        dp->oid = owner.val;
+        dp->has_oid = 1;
+    }
+
+    return 0;
+}
+
 //  args:  struct task_struct *task
 static __always_inline int security_path_task_arg(struct pt_regs *ctx)
 {
@@ -1262,6 +1300,37 @@ int sched_process_fork(struct tracepoint_sched_process_fork *ctx)
     }
 
     return 0;
+}
+
+SEC("kprobe/mnt_want_write")
+int kprobe__mnt_want_write(struct pt_regs *ctx)
+{
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    del_path_t *dp = bpf_map_lookup_elem(&del_path_map, &pid_tgid);
+    if (dp == NULL || dp->path.mnt != NULL)
+    {
+        return 0;
+    }
+
+    struct vfsmount *mnt = (struct vfsmount *)PT_REGS_PARM1(ctx);
+    if (mnt != NULL)
+    {
+        dp->path.mnt = mnt;
+    }
+
+    return 0;
+}
+
+SEC("kprobe/security_inode_unlink")
+int kprobe__security_inode_unlink(struct pt_regs *ctx)
+{
+    return security_inode__dir_dentry_args(ctx);
+}
+
+SEC("kprobe/security_inode_rmdir")
+int kprobe__security_inode_rmdir(struct pt_regs *ctx)
+{
+    return security_inode__dir_dentry_args(ctx);
 }
 
 SEC("kprobe/security_path_mknod")
@@ -1582,6 +1651,7 @@ int kprobe__do_exit(struct pt_regs *ctx)
 
     // delete entry for file access which are not successful and are not deleted from file_map since kretprobe/__x64_sys_openat hook is not triggered
     bpf_map_delete_elem(&file_map, &tgid);
+    bpf_map_delete_elem(&del_path_map, &tgid);
     bpf_map_delete_elem(&proc_file_access, &tgid);
 
     // delete entry for exec (host) pid
@@ -1687,7 +1757,7 @@ static __always_inline int get_arg_num(u64 types)
     return argnum;
 }
 
-static __always_inline int trace_ret_generic(u32 id, struct pt_regs *ctx, u64 types, u32 scope)
+static __always_inline int trace_ret_generic_oid(u32 id, struct pt_regs *ctx, u64 types, u32 scope, s64 preset_oid)
 {
     if (skip_syscall())
         return 0;
@@ -1729,16 +1799,25 @@ static __always_inline int trace_ret_generic(u32 id, struct pt_regs *ctx, u64 ty
         // we need alerts for apparmor enforcer hence only dropping passed logs
         return 0;
     }
-
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-
-    struct path *p = bpf_map_lookup_elem(&file_map, &pid_tgid);
-    if (p)
+    if (preset_oid >= 0)
     {
-        struct dentry *dent = READ_KERN(p->dentry);
-        struct inode *ino = READ_KERN(dent->d_inode);
-        kuid_t owner = READ_KERN(ino->i_uid);
-        context.oid = owner.val;
+        context.oid = (u32)preset_oid;
+    }
+    else
+    {
+        u64 pid_tgid = bpf_get_current_pid_tgid();
+
+        struct path *p = bpf_map_lookup_elem(&file_map, &pid_tgid);
+        if (p)
+        {
+            struct dentry *dent = READ_KERN(p->dentry);
+            struct inode *ino = dent ? READ_KERN(dent->d_inode) : NULL;
+            if (ino)
+            {
+                kuid_t owner = READ_KERN(ino->i_uid);
+                context.oid = owner.val;
+            }
+        }
     }
 
     set_buffer_offset(DATA_BUF_TYPE, sizeof(sys_context_t));
@@ -1757,6 +1836,34 @@ static __always_inline int trace_ret_generic(u32 id, struct pt_regs *ctx, u64 ty
     }
     events_perf_submit(ctx, DATA_BUF_TYPE);
     return 0;
+}
+
+static __always_inline int trace_ret_generic(u32 id, struct pt_regs *ctx, u64 types, u32 scope)
+{
+    return trace_ret_generic_oid(id, ctx, types, scope, -1);
+}
+
+static __always_inline int trace_ret_delete(u32 id, struct pt_regs *ctx, u64 types)
+{
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    del_path_t *dp = bpf_map_lookup_elem(&del_path_map, &pid_tgid);
+    s64 preset_oid = -1;
+
+    if (dp != NULL)
+    {
+        if (dp->path.dentry != NULL && dp->path.mnt != NULL)
+        {
+            struct path p = dp->path;
+            bpf_map_update_elem(&file_map, &pid_tgid, &p, BPF_ANY);
+        }
+        if (dp->has_oid)
+        {
+            preset_oid = (s64)dp->oid;
+        }
+        bpf_map_delete_elem(&del_path_map, &pid_tgid);
+    }
+
+    return trace_ret_generic_oid(id, ctx, types, _FILE_PROBE, preset_oid);
 }
 
 #define DIR_PROC "/proc/"
@@ -1856,6 +1963,11 @@ int kprobe__unlink(struct pt_regs *ctx)
 {
     if (skip_syscall())
         return 0;
+    del_path_t empty = {};
+    __builtin_memset(&empty, 0, sizeof(empty));
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    bpf_map_delete_elem(&file_map, &pid_tgid); // Deletes stale entries from previous syscalls
+    bpf_map_update_elem(&del_path_map, &pid_tgid, &empty, BPF_ANY);
 
     return save_args(_SYS_UNLINK, ctx);
 }
@@ -1863,7 +1975,7 @@ int kprobe__unlink(struct pt_regs *ctx)
 SEC("kretprobe/__x64_sys_unlink")
 int kretprobe__unlink(struct pt_regs *ctx)
 {
-    return trace_ret_generic(_SYS_UNLINK, ctx, ARG_TYPE0(INT_T) | ARG_TYPE1(FILE_TYPE_T), _FILE_PROBE);
+    return trace_ret_delete(_SYS_UNLINK, ctx, ARG_TYPE0(INT_T) | ARG_TYPE1(FILE_TYPE_T));
 }
 
 SEC("kprobe/__x64_sys_unlinkat")
@@ -1871,6 +1983,11 @@ int kprobe__unlinkat(struct pt_regs *ctx)
 {
     if (skip_syscall())
         return 0;
+    del_path_t empty = {};
+    __builtin_memset(&empty, 0, sizeof(empty));
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    bpf_map_delete_elem(&file_map, &pid_tgid); // Deletes stale entries from previous syscalls
+    bpf_map_update_elem(&del_path_map, &pid_tgid, &empty, BPF_ANY);
 
     return save_args(_SYS_UNLINKAT, ctx);
 }
@@ -1878,7 +1995,7 @@ int kprobe__unlinkat(struct pt_regs *ctx)
 SEC("kretprobe/__x64_sys_unlinkat")
 int kretprobe__unlinkat(struct pt_regs *ctx)
 {
-    return trace_ret_generic(_SYS_UNLINKAT, ctx, ARG_TYPE0(INT_T) | ARG_TYPE1(FILE_TYPE_T) | ARG_TYPE2(UNLINKAT_FLAG_T), _FILE_PROBE);
+    return trace_ret_delete(_SYS_UNLINKAT, ctx, ARG_TYPE0(INT_T) | ARG_TYPE1(FILE_TYPE_T) | ARG_TYPE2(UNLINKAT_FLAG_T));
 }
 
 SEC("kprobe/__x64_sys_rmdir")
@@ -1886,6 +2003,11 @@ int kprobe__rmdir(struct pt_regs *ctx)
 {
     if (skip_syscall())
         return 0;
+    del_path_t empty = {};
+    __builtin_memset(&empty, 0, sizeof(empty));
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    bpf_map_delete_elem(&file_map, &pid_tgid); // Deletes stale entries from previous syscalls
+    bpf_map_update_elem(&del_path_map, &pid_tgid, &empty, BPF_ANY);
 
     return save_args(_SYS_RMDIR, ctx);
 }
@@ -1893,7 +2015,7 @@ int kprobe__rmdir(struct pt_regs *ctx)
 SEC("kretprobe/__x64_sys_rmdir")
 int kretprobe__rmdir(struct pt_regs *ctx)
 {
-    return trace_ret_generic(_SYS_RMDIR, ctx, ARG_TYPE1(FILE_TYPE_T), _FILE_PROBE);
+    return trace_ret_delete(_SYS_RMDIR, ctx, ARG_TYPE1(FILE_TYPE_T));
 }
 
 SEC("kprobe/__x64_sys_close")
