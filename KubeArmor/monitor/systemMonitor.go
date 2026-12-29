@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cle "github.com/cilium/ebpf"
@@ -196,6 +197,14 @@ type SystemMonitor struct {
 	Status          bool
 	UptimeTimeStamp float64
 	HostByteOrder   binary.ByteOrder
+
+	// dropped perf buffer samples tracking
+	lostPerfSamples    atomic.Uint64
+	dropMonitorMu      sync.Mutex
+	dropMonitorStopped bool
+	stopDropMonitor    chan struct{}
+	stopDropOnce       sync.Once
+	dropMonitorWg      sync.WaitGroup
 }
 
 // NewSystemMonitor Function
@@ -242,6 +251,7 @@ func NewSystemMonitor(node *tp.Node, nodeLock **sync.RWMutex, logger *fd.Feeder,
 
 	kl.CheckOrMountBPFFs(cfg.GlobalCfg.BPFFsPath)
 	mon.PinPath = kl.GetMapRoot()
+	mon.stopDropMonitor = make(chan struct{})
 
 	return mon
 }
@@ -744,8 +754,63 @@ probeBPFLSM:
 	return nil
 }
 
+func (mon *SystemMonitor) startDropMonitor(interval time.Duration) {
+	if interval <= 0 {
+		interval = fd.DefaultDropReportInterval
+	}
+
+	mon.dropMonitorMu.Lock()
+	if mon.dropMonitorStopped {
+		mon.dropMonitorMu.Unlock()
+		return
+	}
+	if mon.stopDropMonitor == nil {
+		mon.stopDropMonitor = make(chan struct{})
+	}
+	mon.dropMonitorWg.Add(1)
+	mon.dropMonitorMu.Unlock()
+
+	go func() {
+		defer mon.dropMonitorWg.Done()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-mon.stopDropMonitor:
+				mon.flushDroppedPerfEvents()
+				return
+			case <-ticker.C:
+				mon.flushDroppedPerfEvents()
+			}
+		}
+	}()
+}
+
+func (mon *SystemMonitor) flushDroppedPerfEvents() {
+	if mon.lostPerfSamples.Load() == 0 {
+		return
+	}
+	if count := mon.lostPerfSamples.Swap(0); count > 0 {
+		if mon.Logger != nil {
+			mon.Logger.Warnf("Dropped %d perf buffer events", count)
+			mon.Logger.PushLog(fd.NewDroppedEventLog("perf_buffer", "perf_buffer", count))
+		}
+	}
+}
+
 // DestroySystemMonitor Function
 func (mon *SystemMonitor) DestroySystemMonitor() error {
+	mon.dropMonitorMu.Lock()
+	mon.dropMonitorStopped = true
+	mon.stopDropOnce.Do(func() {
+		if mon.stopDropMonitor != nil {
+			close(mon.stopDropMonitor)
+		}
+	})
+	mon.dropMonitorMu.Unlock()
+	mon.dropMonitorWg.Wait()
 
 	(*mon.MonitorLock).Lock()
 	defer (*mon.MonitorLock).Unlock()
@@ -789,6 +854,7 @@ func (mon *SystemMonitor) DestroySystemMonitor() error {
 // TraceSyscall Function
 func (mon *SystemMonitor) TraceSyscall() {
 	if mon.SyscallPerfMap != nil {
+		mon.startDropMonitor(fd.DefaultDropReportInterval)
 		go func() {
 			for {
 				record, err := mon.SyscallPerfMap.Read()
@@ -804,7 +870,7 @@ func (mon *SystemMonitor) TraceSyscall() {
 				}
 
 				if record.LostSamples != 0 {
-					mon.Logger.Debugf("Lost Perf Events Count : %d", record.LostSamples)
+					mon.lostPerfSamples.Add(record.LostSamples)
 					continue
 				}
 				mon.SyscallChannel <- record.RawSample

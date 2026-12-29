@@ -445,6 +445,7 @@ ringbuf:
   if (!task_info)
   {
     // Failed to reserve, doing policy enforcement without alert
+    record_dropped_event();
     if (retval == -EPERM)
       return -EPERM;
     return ret;
@@ -694,6 +695,7 @@ ringbuf:
   task_info = bpf_ringbuf_reserve(&kubearmor_events, sizeof(event), 0);
   if (!task_info)
   {
+    record_dropped_event();
     if (retval == -EPERM)
       return -EPERM;
     return 0;
@@ -897,6 +899,7 @@ ringbuf:
   task_info = bpf_ringbuf_reserve(&kubearmor_events, sizeof(event), 0);
   if (!task_info)
   {
+    record_dropped_event();
     if (retval == -EPERM)
       return -EPERM;
     return 0;
@@ -1052,6 +1055,7 @@ ringbuf:
   task_info = bpf_ringbuf_reserve(&kubearmor_events, sizeof(event), 0);
   if (!task_info)
   {
+    record_dropped_event();
     if (retval == -EPERM)
       return -EPERM;
     return 0;
