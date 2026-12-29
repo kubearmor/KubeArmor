@@ -4,6 +4,7 @@ Description=KubeArmor
 [Service]
 User=root
 KillMode=process
+LimitMEMLOCK=infinity
 WorkingDirectory=/opt/kubearmor/
 ExecStart=/opt/kubearmor/kubearmor
 Restart=always

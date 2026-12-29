@@ -153,6 +153,18 @@ func generateDaemonset(name, enforcer, runtime, socket, nriSocket, btfPresent, a
 		common.AddOrReplaceArg("-tlsEnabled=false", "-tlsEnabled=true", &daemonset.Spec.Template.Spec.Containers[0].Args)
 	}
 
+	if common.EnableAPIObserver {
+		vols = append(vols, common.APIObserverTracingVolume...)
+		volMnts = append(volMnts, common.APIObserverTracingVolumeMount...)
+		common.SetOrReplaceFlagArg(common.ConfigEnableAPIObserver, "true", &daemonset.Spec.Template.Spec.Containers[0].Args)
+	}
+	if common.ApiAllowNamespaces != "" {
+		common.SetOrReplaceFlagArg(common.ConfigApiAllowNamespaces, common.ApiAllowNamespaces, &daemonset.Spec.Template.Spec.Containers[0].Args)
+	}
+	if common.ApiBlockNamespaces != "" {
+		common.SetOrReplaceFlagArg(common.ConfigApiBlockNamespaces, common.ApiBlockNamespaces, &daemonset.Spec.Template.Spec.Containers[0].Args)
+	}
+
 	daemonset.Spec.Template.Spec.Volumes = vols
 	daemonset.Spec.Template.Spec.Containers[0].VolumeMounts = volMnts
 

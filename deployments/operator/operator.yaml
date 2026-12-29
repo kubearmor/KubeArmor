@@ -71,6 +71,18 @@ spec:
                 type: object
               alertThrottling:
                 type: boolean
+              apiAllowNamespaces:
+                type: string
+              apiBlockNamespaces:
+                type: string
+              apiBlockedAuthorities:
+                type: string
+              apiExcludedPorts:
+                type: string
+              enableAPIObserver:
+                type: boolean
+              matchArgs:
+                type: boolean
               controllerPort:
                 type: integer
               defaultCapabilitiesPosture:
@@ -1993,6 +2005,8 @@ rules:
   - pods
   - nodes
   - configmaps
+  - services
+  - endpoints
   verbs:
   - get
   - list
