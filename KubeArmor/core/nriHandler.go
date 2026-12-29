@@ -295,9 +295,9 @@ func (nh *NRIHandler) nriToKubeArmorContainer(nriContainer *api.Container) tp.Co
 		}
 
 		if appArmorProfile, ok := pod.Annotations["container.apparmor.security.beta.kubernetes.io/"+nriContainer.Name]; ok {
-			profile := strings.Split(appArmorProfile, "/")
-			if len(profile) > 1 {
-				container.AppArmorProfile = profile[1]
+			// runtime/default and unconfined are not KubeArmor profiles
+			if profile, ok := strings.CutPrefix(appArmorProfile, "localhost/"); ok {
+				container.AppArmorProfile = profile
 			}
 		}
 	} else {
