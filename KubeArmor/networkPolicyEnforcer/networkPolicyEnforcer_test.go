@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -718,7 +719,7 @@ func TestBuildKubeArmorLogNodeLevel(t *testing.T) {
 	}
 }
 
-func TestUpdateNetworkSecurityPoliciesCIDRLimit(t *testing.T) {
+func TestUpdateNetworkSecurityPoliciesListLimit(t *testing.T) {
 	cidrs := func(n int) []tp.NetworkPeer {
 		peers := make([]tp.NetworkPeer, n)
 		for i := range peers {
@@ -726,14 +727,25 @@ func TestUpdateNetworkSecurityPoliciesCIDRLimit(t *testing.T) {
 		}
 		return peers
 	}
+	ports := func(n int) []tp.PortType {
+		list := make([]tp.PortType, n)
+		for i := range list {
+			list[i] = tp.PortType{Port: strconv.Itoa(2*i + 1)}
+		}
+		return list
+	}
 
 	tests := []struct {
 		name     string
-		n        int
+		cidrs    int
+		ports    int
 		wantRule bool
 	}{
-		{name: "at the limit", n: maxCIDRsPerRule, wantRule: true},
-		{name: "over the limit", n: maxCIDRsPerRule + 1, wantRule: false},
+		{name: "CIDRs at the limit", cidrs: maxEntriesPerList, wantRule: true},
+		{name: "CIDRs over the limit", cidrs: maxEntriesPerList + 1, wantRule: false},
+		{name: "ports at the limit", ports: maxEntriesPerList, wantRule: true},
+		{name: "ports over the limit", ports: maxEntriesPerList + 1, wantRule: false},
+		{name: "ports over the limit with CIDRs", cidrs: 1, ports: maxEntriesPerList + 1, wantRule: false},
 	}
 
 	for _, tt := range tests {
@@ -745,8 +757,8 @@ func TestUpdateNetworkSecurityPoliciesCIDRLimit(t *testing.T) {
 				Spec: tp.NetworkSecuritySpec{
 					NodeSelector: tp.NodeSelectorType{Identities: []string{"kubernetes.io/hostname=node"}},
 					Action:       "Block",
-					Ingress:      []tp.IngressType{{From: cidrs(tt.n), Action: "Block"}},
-					Egress:       []tp.EgressType{{To: cidrs(tt.n), Action: "Block"}},
+					Ingress:      []tp.IngressType{{From: cidrs(tt.cidrs), Ports: ports(tt.ports), Action: "Block"}},
+					Egress:       []tp.EgressType{{To: cidrs(tt.cidrs), Ports: ports(tt.ports), Action: "Block"}},
 				},
 			}
 			ne.UpdateNetworkSecurityPolicies([]tp.NetworkSecurityPolicy{policy}, nil, nil)

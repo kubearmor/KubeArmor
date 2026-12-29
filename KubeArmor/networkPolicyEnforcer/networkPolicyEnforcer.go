@@ -515,10 +515,10 @@ func nodeAddrs() map[string]bool {
 	return ips
 }
 
-// maxCIDRsPerRule caps the CIDRs of one from/to list. google/nftables v0.3.0 sends the elements
-// of a set in one netlink attribute (16-bit length), so larger lists are silently cut short in the
-// kernel. Fixed upstream (google/nftables#303), but not yet in a tagged release.
-const maxCIDRsPerRule = 1000
+// maxEntriesPerList caps the entries of one from/to or ports list. google/nftables v0.3.0 sends the
+// elements of a set in one netlink attribute (16-bit length), so larger lists are silently cut short
+// in the kernel. Fixed upstream (google/nftables#303), but not yet in a tagged release.
+const maxEntriesPerList = 1000
 
 // UpdateNetworkSecurityPolicies Function
 func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.NetworkSecurityPolicy, endpoints []tp.EndPoint, containers map[string]tp.Container) {
@@ -638,8 +638,8 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
 				continue
 			}
-			if len(ingress.From) > maxCIDRsPerRule {
-				ne.Logger.Warnf("Policy %s ingress[%d] has %d CIDRs, more than the limit of %d; the rule is not applied.", policyName, idx, len(ingress.From), maxCIDRsPerRule)
+			if len(ingress.From) > maxEntriesPerList || len(ingress.Ports) > maxEntriesPerList {
+				ne.Logger.Warnf("Policy %s ingress[%d] has %d CIDRs and %d ports, more than the limit of %d per list; the rule is not applied.", policyName, idx, len(ingress.From), len(ingress.Ports), maxEntriesPerList)
 				continue
 			}
 
@@ -684,8 +684,8 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
 				continue
 			}
-			if len(egress.To) > maxCIDRsPerRule {
-				ne.Logger.Warnf("Policy %s egress[%d] has %d CIDRs, more than the limit of %d; the rule is not applied.", policyName, idx, len(egress.To), maxCIDRsPerRule)
+			if len(egress.To) > maxEntriesPerList || len(egress.Ports) > maxEntriesPerList {
+				ne.Logger.Warnf("Policy %s egress[%d] has %d CIDRs and %d ports, more than the limit of %d per list; the rule is not applied.", policyName, idx, len(egress.To), len(egress.Ports), maxEntriesPerList)
 				continue
 			}
 

@@ -133,7 +133,7 @@ Now, we will briefly explain how to define a host security policy.
 
   > **Note:** `from`, `iface` and `ports` in one entry must all match. If `from` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
 
-  > **Note:** `from` can list at most 1000 CIDRs per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries.
+  > **Note:** `from` can list at most 1000 CIDRs and `ports` at most 1000 ports per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries, or use `endPort` for a range of ports.
 
 * Egress
 
@@ -153,7 +153,7 @@ Now, we will briefly explain how to define a host security policy.
 
   > **Note:** `to`, `iface` and `ports` in one entry must all match. If `to` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
 
-  > **Note:** `to` can list at most 1000 CIDRs per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries.
+  > **Note:** `to` can list at most 1000 CIDRs and `ports` at most 1000 ports per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries, or use `endPort` for a range of ports.
 
 * Action
 

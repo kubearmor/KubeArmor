@@ -96,6 +96,8 @@ spec:
                     message:
                       type: string
                     ports:
+                      description: Ports lists the destination ports of the rule,
+                        at most 1000 entries.
                       items:
                         description: PortType Structure
                         properties:
@@ -118,6 +120,7 @@ spec:
                         required:
                         - port
                         type: object
+                      maxItems: 1000
                       type: array
                     severity:
                       type: integer
@@ -193,6 +196,8 @@ spec:
                     message:
                       type: string
                     ports:
+                      description: Ports lists the destination ports of the rule,
+                        at most 1000 entries.
                       items:
                         description: PortType Structure
                         properties:
@@ -215,6 +220,7 @@ spec:
                         required:
                         - port
                         type: object
+                      maxItems: 1000
                       type: array
                     severity:
                       type: integer
