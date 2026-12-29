@@ -1129,6 +1129,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 				Tags:     syscallRule.Tags,
 				Message:  syscallRule.Message,
 				Severity: syscallRule.Severity,
+				Path:     syscallRule.Path,
 			}
 			if len(syscallRule.FromSource) == 0 {
 				for _, syscallName := range syscallRule.Syscalls {
@@ -1137,8 +1138,8 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 					if len(match.ResourceType) == 0 && len(match.Resource) == 0 {
 						continue
 					}
+					match.ReadOnly = syscallRule.Recursive
 					matches.Policies = append(matches.Policies, match)
-					match.Source = syscallRule.Path
 				}
 				continue
 			}
@@ -1162,6 +1163,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 					}
 					match.IsFromSource = len(fromSource) > 0
 					match.Recursive = len(src.Path) == 0 && src.Recursive
+					match.ReadOnly = syscallRule.Recursive
 					matches.Policies = append(matches.Policies, match)
 				}
 			}
