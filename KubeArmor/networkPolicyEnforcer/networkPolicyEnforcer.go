@@ -693,20 +693,27 @@ func parseLimitToNFT(limit string) (string, error) {
 
 	unit := strings.ToUpper(strings.TrimSpace(limit[i:]))
 
-	var bytes uint64
+	var multiplier uint64
 	switch unit {
 	case "KB", "K":
-		bytes = value * 1024
+		multiplier = 1024
 	case "MB", "M":
-		bytes = value * 1024 * 1024
+		multiplier = 1024 * 1024
 	case "GB", "G", "":
 		// default to GB if no unit given
-		bytes = value * 1024 * 1024 * 1024
+		multiplier = 1024 * 1024 * 1024
 	default:
 		return "", fmt.Errorf("invalid limit unit %q: expected KB, MB, or GB", unit)
 	}
 
-	return fmt.Sprintf("%d bytes", bytes), nil
+	// A zero quota is exceeded immediately, and an overflowing one wraps
+	// to a small (or zero) byte count; reject both instead of silently
+	// blocking all traffic under the policy.
+	if value == 0 || value > ^uint64(0)/multiplier {
+		return "", fmt.Errorf("invalid limit %q: quota must be positive and fit in bytes", limit)
+	}
+
+	return fmt.Sprintf("%d bytes", value*multiplier), nil
 }
 
 func parseDurationToSeconds(d string) (uint32, error) {
