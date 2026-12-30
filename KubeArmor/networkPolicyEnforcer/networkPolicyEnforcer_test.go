@@ -256,3 +256,14 @@ func TestGenerateRules(t *testing.T) {
 		})
 	}
 }
+
+func TestParseLimitToNFTRejectsZeroAndOverflow(t *testing.T) {
+	for _, limit := range []string{"0MB", "0", "17592186044416GB", "18446744073709551615KB"} {
+		if got, err := parseLimitToNFT(limit); err == nil {
+			t.Errorf("parseLimitToNFT(%q) = %q, want error", limit, got)
+		}
+	}
+	if got, err := parseLimitToNFT("2GB"); err != nil || got != "2147483648 bytes" {
+		t.Errorf("parseLimitToNFT(2GB) = %q, %v; want 2147483648 bytes", got, err)
+	}
+}
