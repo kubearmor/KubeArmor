@@ -13,6 +13,7 @@ import (
 
 	cfg "github.com/kubearmor/KubeArmor/KubeArmor/config"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
+	secv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/api/security.kubearmor.com/v1"
 )
 
 // ======================= //
@@ -430,25 +431,11 @@ func (fd *Feeder) newMatchPolicy(policyEnabled int, policyName, src string, mp a
 	return match
 }
 
-// monitoredAuditedSyscalls lists the syscall names emitted by the eBPF system
-// monitor for Operation="Syscall" events (note: SysUmount emits SYS_UMOUNT2,
-// so only "umount2" matches syscall alerts, not "umount").
-var monitoredAuditedSyscalls = map[string]struct{}{
-	"rmdir":    {},
-	"unlink":   {},
-	"unlinkat": {},
-	"chown":    {},
-	"fchownat": {},
-	"setuid":   {},
-	"setgid":   {},
-	"ptrace":   {},
-	"mount":    {},
-	"umount2":  {},
-}
-
+// isMonitoredSyscall reports whether the eBPF system monitor emits syscall
+// events for the given syscall. The list lives in the controller API package
+// so the controller (policy status) and the feeder (warnings) never drift.
 func isMonitoredSyscall(syscallName string) bool {
-	_, ok := monitoredAuditedSyscalls[strings.ToLower(strings.TrimSpace(syscallName))]
-	return ok
+	return secv1.IsMonitoredSyscall(syscallName)
 }
 
 func (fd *Feeder) warnUnmonitoredSyscalls(policyName string, syscalls []string, warned map[string]struct{}) {

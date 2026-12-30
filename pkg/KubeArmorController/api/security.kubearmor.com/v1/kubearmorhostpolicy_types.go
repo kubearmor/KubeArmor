@@ -33,6 +33,12 @@ type KubeArmorHostPolicySpec struct {
 // KubeArmorHostPolicyStatus defines the observed state of KubeArmorHostPolicy
 type KubeArmorHostPolicyStatus struct {
 	PolicyStatus string `json:"status,omitempty"`
+
+	// Conditions describe why the policy is not (fully) active, e.g. SyscallsMonitored.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -42,6 +48,7 @@ type KubeArmorHostPolicyStatus struct {
 // +genclient:nonNamespaced
 // +kubebuilder:resource:scope=Cluster,shortName=hsp
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:printcolumn:name="Action",type=string,JSONPath=`.spec.action`,priority=10
 // +kubebuilder:printcolumn:name="Selector",type=string,JSONPath=`.spec.nodeSelector.matchLabels`,priority=10

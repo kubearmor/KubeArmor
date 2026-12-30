@@ -154,6 +154,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err = (&controllers.KubeArmorClusterPolicyReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "KubeArmorClusterPolicy")
+		os.Exit(1)
+	}
+
 	client, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "Cannot init kubernetes client")
