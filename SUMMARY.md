@@ -38,8 +38,11 @@
 * [Cluster Policy Examples for Containers](getting-started/cluster_security_policy_examples.md)
 * [Policy Spec for Nodes/VMs](getting-started/host_security_policy_specification.md)
 * [Policy Examples for Nodes/VMs](getting-started/host_security_policy_examples.md)
+* [Network Policy Enforcer](getting-started/network_policy_enforcer.md)
 * [Network Policy Spec for Nodes/VMs](getting-started/network_security_policy_specification.md)
 * [Network Policy Examples for Nodes/VMs](getting-started/network_security_policy_examples.md)
+* [Network Bandwidth Quotas](getting-started/network_bandwidth_quota.md)
+* [DNS Visibility](getting-started/dns_visibility.md)
 * [Profiling of Kubearmor Logs using karmor](getting-started/profiling_kubearmor_logs.md)
 * [FAQs](getting-started/FAQ.md)
 
