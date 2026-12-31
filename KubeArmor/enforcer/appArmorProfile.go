@@ -19,6 +19,55 @@ import (
 
 // == //
 
+// hasDirFromSource checks whether any rule enforced by AppArmor has a directory as fromSource.
+// AppArmor can't enforce them: the subprofile of a directory would need a glob px transition
+// (e.g. /dir/* px -> ...), which conflicts with the ix that "file," grants in the dispatcher
+// profile, while exact paths win over it as exact matches.
+func hasDirFromSource(spec tp.SecuritySpec) bool {
+	var sources [][]tp.MatchSourceType
+	for _, rule := range spec.Process.MatchPaths {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Process.MatchDirectories {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.File.MatchPaths {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.File.MatchDirectories {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Network.MatchProtocols {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, rule := range spec.Capabilities.MatchCapabilities {
+		sources = append(sources, rule.FromSource)
+	}
+	for _, list := range sources {
+		for _, src := range list {
+			if len(src.Path) == 0 && len(src.Dir) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dirOnlyFromSource checks whether a rule's fromSource has only dir entries. AppArmor skips
+// them, so such a rule must leave the profile untouched: an Allow rule would otherwise drop
+// "file,"/"network,"/"capability," under a block posture without adding anything to allow.
+func dirOnlyFromSource(sources []tp.MatchSourceType) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	for _, src := range sources {
+		if len(src.Path) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // ResolvedProcessWhiteListConflicts Function
 func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 	for source, val := range prof.FromSource {
@@ -32,6 +81,9 @@ func (ae *AppArmorEnforcer) ResolvedProcessWhiteListConflicts(prof *Profile) {
 
 // SetProcessMatchPaths Function
 func (ae *AppArmorEnforcer) SetProcessMatchPaths(path tp.ProcessPathType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(path.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -77,6 +129,9 @@ func (ae *AppArmorEnforcer) SetProcessMatchPaths(path tp.ProcessPathType, prof *
 
 // SetProcessMatchDirectories Function
 func (ae *AppArmorEnforcer) SetProcessMatchDirectories(dir tp.ProcessDirectoryType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(dir.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -132,6 +187,9 @@ func (ae *AppArmorEnforcer) SetProcessMatchPatterns(pat tp.ProcessPatternType, p
 
 // SetFileMatchPaths Function
 func (ae *AppArmorEnforcer) SetFileMatchPaths(path tp.FilePathType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(path.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -171,6 +229,9 @@ func (ae *AppArmorEnforcer) SetFileMatchPaths(path tp.FilePathType, prof *Profil
 
 // SetFileMatchDirectories Function
 func (ae *AppArmorEnforcer) SetFileMatchDirectories(dir tp.FileDirectoryType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(dir.FromSource) {
+		return
+	}
 	if !deny {
 		prof.File = head
 	}
@@ -228,6 +289,9 @@ func (ae *AppArmorEnforcer) SetFileMatchPatterns(pat tp.FilePatternType, prof *P
 
 // SetNetworkMatchProtocols Function
 func (ae *AppArmorEnforcer) SetNetworkMatchProtocols(proto tp.NetworkProtocolType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(proto.FromSource) {
+		return
+	}
 	//forcing the protocol to lowercase
 	proto.Protocol = strings.ToLower(proto.Protocol)
 
@@ -271,6 +335,9 @@ func (ae *AppArmorEnforcer) SetNetworkMatchProtocols(proto tp.NetworkProtocolTyp
 
 // SetCapabilitiesMatchCapabilities Function
 func (ae *AppArmorEnforcer) SetCapabilitiesMatchCapabilities(cap tp.CapabilitiesCapabilityType, prof *Profile, deny bool, head bool) {
+	if dirOnlyFromSource(cap.FromSource) {
+		return
+	}
 	if !deny {
 		prof.Capabilities = head
 	}
@@ -317,6 +384,12 @@ func (ae *AppArmorEnforcer) GenerateProfileBody(securityPolicies []tp.SecurityPo
 
 	if privileged {
 		profile.Privileged = true
+	}
+
+	for _, secPolicy := range securityPolicies {
+		if ae.Logger != nil && hasDirFromSource(secPolicy.Spec) {
+			ae.Logger.Warnf("Policy %s has fromSource dir entries, which are not supported by AppArmor and are skipped", secPolicy.Metadata["policyName"])
+		}
 	}
 
 	for _, secPolicy := range securityPolicies {

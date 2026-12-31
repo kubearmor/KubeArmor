@@ -374,6 +374,13 @@ func (se *SELinuxEnforcer) GenerateSELinuxHostProfile(securityPolicies []tp.Host
 
 	networkFromSources := map[string]string{}
 
+	for _, secPolicy := range securityPolicies {
+		spec := tp.SecuritySpec{Process: secPolicy.Spec.Process, File: secPolicy.Spec.File, Network: secPolicy.Spec.Network, Capabilities: secPolicy.Spec.Capabilities}
+		if se.Logger != nil && hasDirFromSource(spec) {
+			se.Logger.Warnf("Policy %s has fromSource dir entries, which are not supported by SELinux and are skipped", secPolicy.Metadata["policyName"])
+		}
+	}
+
 	// preparation
 
 	for _, secPolicy := range securityPolicies {
