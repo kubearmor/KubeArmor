@@ -81,3 +81,35 @@ func TestCriSocketIsUnderMountedDir(t *testing.T) {
 		}
 	}
 }
+
+func TestKubeArmorAgentArgsKeepNodeFlags(t *testing.T) {
+	origLsm, origTLS := LsmFlagString, common.EnableTls
+	t.Cleanup(func() {
+		LsmFlagString, common.EnableTls = origLsm, origTLS
+	})
+	LsmFlagString = "-lsm=apparmor,bpf"
+
+	for _, ociHooks := range []string{"no", "yes"} {
+		t.Run("oci hooks "+ociHooks, func(t *testing.T) {
+			common.EnableTls = false
+			ds := generateDaemonset("kubearmor-test", "apparmor", "containerd",
+				"run_containerd_containerd.sock", "", "yes", "yes", "no", true, ociHooks)
+			created := ds.Spec.Template.Spec.Containers[0].Args
+
+			// A KubeArmorConfig change must keep the args the DaemonSet was created with.
+			got := kubeArmorAgentArgs(created, ds.Spec.Template.Spec.NodeSelector)
+			assert.ElementsMatch(t, created, got)
+			assert.Contains(t, got, "-lsm=apparmor,bpf")
+			assert.Contains(t, got, "-criSocket=unix:///run/containerd/containerd.sock")
+			if ociHooks == "yes" {
+				assert.Contains(t, got, "--useOCIHooks")
+			}
+
+			// With TLS enabled the update keeps -tlsEnabled=true.
+			common.EnableTls = true
+			got = kubeArmorAgentArgs(created, ds.Spec.Template.Spec.NodeSelector)
+			assert.Contains(t, got, "-tlsEnabled=true")
+			assert.NotContains(t, got, "-tlsEnabled=false")
+		})
+	}
+}
