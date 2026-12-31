@@ -36,7 +36,7 @@ require (
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
 	github.com/kubearmor/KubeArmor/pkg/KubeArmorController v0.0.0-20260406102335-87edc770f8bf
-	github.com/kubearmor/KubeArmor/protobuf v0.0.0-20260406102335-87edc770f8bf
+	github.com/kubearmor/KubeArmor/protobuf v0.0.0-20261231093525-ad331ec9ea4c
 	github.com/mdlayher/netlink v1.11.2
 	github.com/moby/moby/api v1.54.2
 	github.com/moby/moby/client v0.4.1
