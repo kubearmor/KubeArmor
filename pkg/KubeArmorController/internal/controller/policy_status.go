@@ -37,9 +37,11 @@ func evaluateSyscallStatus(generation int64, syscalls securityv1.SyscallsType, h
 	monitored, unmonitored := securityv1.FindUnmonitoredSyscalls(syscalls)
 
 	if len(unmonitored) == 0 {
-		changed := *policyStatus != ""
-		*policyStatus = ""
-		if apimeta.RemoveStatusCondition(conditions, ConditionSyscallsMonitored) {
+		// Only clear summaries owned by this check. Older CRDs may have
+		// pruned conditions while retaining the summary.
+		changed := apimeta.RemoveStatusCondition(conditions, ConditionSyscallsMonitored)
+		if *policyStatus == PolicyStatusInactive || *policyStatus == PolicyStatusPartiallyActive {
+			*policyStatus = ""
 			changed = true
 		}
 		return changed
@@ -63,15 +65,9 @@ func evaluateSyscallStatus(generation int64, syscalls securityv1.SyscallsType, h
 		ObservedGeneration: generation,
 	}
 
-	changed := *policyStatus != status
+	summaryChanged := *policyStatus != status
 	*policyStatus = status
-	cur := apimeta.FindStatusCondition(*conditions, ConditionSyscallsMonitored)
-	if cur == nil || cur.Status != desired.Status || cur.Reason != desired.Reason ||
-		cur.Message != desired.Message || cur.ObservedGeneration != desired.ObservedGeneration {
-		apimeta.SetStatusCondition(conditions, desired)
-		changed = true
-	}
-	return changed
+	return apimeta.SetStatusCondition(conditions, desired) || summaryChanged
 }
 
 func writeStatusIfChanged(ctx context.Context, c client.Client, obj client.Object, changed bool) error {

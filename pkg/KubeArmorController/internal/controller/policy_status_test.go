@@ -53,13 +53,40 @@ func TestEvaluateSyscallStatus(t *testing.T) {
 
 func TestEvaluateSyscallStatusMatchPaths(t *testing.T) {
 	s := securityv1.SyscallsType{
-		MatchPaths: []securityv1.SyscallMatchPathType{{Path: "/tmp/x", Syscalls: []securityv1.Syscall{"kill"}}},
+		MatchSyscalls: syscallsOf("umount", "KILL").MatchSyscalls,
+		MatchPaths:    []securityv1.SyscallMatchPathType{{Path: "/tmp/x", Syscalls: []securityv1.Syscall{"kill", "chmod"}}},
 	}
 	var state string
 	var conds []metav1.Condition
 	evaluateSyscallStatus(1, s, false, &state, &conds)
 	if state != PolicyStatusInactive {
 		t.Fatalf("status = %q, want Inactive", state)
+	}
+	c := apimeta.FindStatusCondition(conds, ConditionSyscallsMonitored)
+	const want = "Syscalls [chmod, kill, umount] are not monitored by KubeArmor; the policy has no other active rules and will not take effect."
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != ReasonUnmonitoredSyscalls ||
+		c.ObservedGeneration != 1 || c.LastTransitionTime.IsZero() || c.Message != want {
+		t.Fatalf("unexpected syscall condition: %+v", c)
+	}
+}
+
+func TestSyscallRecoveryPreservesOtherStatus(t *testing.T) {
+	state := "Pending"
+	other := metav1.Condition{Type: "Enforced", Status: metav1.ConditionUnknown, Reason: "Pending"}
+	conds := []metav1.Condition{other}
+	if evaluateSyscallStatus(1, syscallsOf("unlink"), false, &state, &conds) || state != "Pending" {
+		t.Fatal("healthy policy must not overwrite another controller's status")
+	}
+	evaluateSyscallStatus(2, syscallsOf("rename"), true, &state, &conds)
+	if !evaluateSyscallStatus(3, syscallsOf("umount2"), true, &state, &conds) ||
+		state != "" || len(conds) != 1 || conds[0] != other {
+		t.Fatalf("expected only the unrelated condition after recovery, got %q / %v", state, conds)
+	}
+	// Simulate an older CRD that pruned status.conditions.
+	state = PolicyStatusInactive
+	conds = nil
+	if !evaluateSyscallStatus(4, syscallsOf("unlink"), false, &state, &conds) || state != "" {
+		t.Fatal("stale summary must be cleared even when conditions are missing")
 	}
 }
 
