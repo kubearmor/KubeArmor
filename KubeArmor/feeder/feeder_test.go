@@ -463,3 +463,339 @@ func TestAlertThrottlingAppArmor(t *testing.T) {
 		t.Fatalf("expected AlertThreshold to preserve PolicyName='ksp-block-shadow' and Enforcer='AppArmor', got PolicyName=%q Enforcer=%q", throttleAlert.PolicyName, throttleAlert.Enforcer)
 	}
 }
+
+func TestHostAndNetworkPolicyCoexistence(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	cfg.GlobalCfg = cloneConfig()
+	cfg.GlobalCfg.GRPC = port
+	cfg.GlobalCfg.LogPath = "none"
+	cfg.GlobalCfg.Host = "test-node"
+
+	node := tp.Node{NodeName: "test-node", PolicyEnabled: tp.KubeArmorPolicyEnabled}
+	nodeLock := new(sync.RWMutex)
+	fd := NewFeeder(&node, &nodeLock)
+	if fd == nil {
+		t.Fatalf("expected feeder to be created")
+	}
+	defer destroyFeederIfExists(fd, t)
+
+	hostPolicies := []tp.HostSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "hsp-block-whoami"},
+		Spec: tp.HostSecuritySpec{
+			Action: "Block",
+			Process: tp.ProcessType{
+				MatchPaths: []tp.ProcessPathType{{
+					Path:     "/usr/bin/whoami",
+					Action:   "Block",
+					Severity: 5,
+					Tags:     []string{"host"},
+					Message:  "whoami blocked",
+				}},
+			},
+		},
+	}}
+	netPolicies := []tp.NetworkSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "nsp-audit-egress"},
+		Spec: tp.NetworkSecuritySpec{
+			Action: "Audit",
+			Egress: []tp.EgressType{{
+				Action:   "Audit",
+				Severity: 7,
+				Tags:     []string{"net"},
+				Message:  "egress audited",
+			}},
+		},
+	}}
+
+	hostLog := tp.Log{
+		Operation:     "Process",
+		Resource:      "/usr/bin/whoami",
+		Source:        "/bin/bash",
+		ProcessName:   "/usr/bin/whoami",
+		Result:        "Permission denied",
+		PolicyEnabled: tp.KubeArmorPolicyEnabled,
+	}
+	netLog := tp.Log{
+		Type:          "MatchedPolicy",
+		PolicyName:    "nsp-audit-egress",
+		Operation:     "NetworkFirewall",
+		Resource:      "nsp-audit-egress OUTPUT Audit",
+		Result:        "Passed",
+		PolicyEnabled: tp.KubeArmorPolicyEnabled,
+	}
+
+	assertHostMatched := func(step string) {
+		t.Helper()
+		got := fd.UpdateMatchedPolicy(hostLog)
+		if got.Type != "MatchedHostPolicy" || got.PolicyName != "hsp-block-whoami" || got.Severity != "5" || got.Tags != "host" || got.Message != "whoami blocked" {
+			t.Fatalf("%s: unexpected host alert: %+v", step, got)
+		}
+	}
+	assertHostCleared := func(step string) {
+		t.Helper()
+		got := fd.UpdateMatchedPolicy(hostLog)
+		if got.Type != "" || got.PolicyName != "" || got.Severity != "" || got.Tags != "" || got.Message != "" {
+			t.Fatalf("%s: expected host alert to be cleared, got: %+v", step, got)
+		}
+	}
+	assertNetMatched := func(step, severity, tags, message string) {
+		t.Helper()
+		got := fd.UpdateMatchedPolicy(netLog)
+		if got.Type != "MatchedHostPolicy" || got.PolicyName != "nsp-audit-egress" || got.Severity != severity || got.Tags != tags || got.Message != message {
+			t.Fatalf("%s: unexpected network alert: %+v", step, got)
+		}
+	}
+	assertNetFirst := func(step string) {
+		t.Helper()
+		policies := fd.SecurityPolicies[node.NodeName].Policies
+		if len(policies) != 2 || policies[0].Operation != "NetworkFirewall" || policies[1].Operation != "Process" {
+			t.Fatalf("%s: expected [NetworkFirewall Process], got %+v", step, policies)
+		}
+	}
+
+	// 1. Apply HostPolicy, then NetworkPolicy: both must remain active with NetworkFirewall first.
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	assertHostMatched("host applied")
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+	assertNetFirst("host then network")
+	assertHostMatched("network applied")
+	assertNetMatched("network applied", "7", "net", "egress audited")
+
+	// Re-applying must replace in place without duplicating entries.
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+	assertNetFirst("host+network re-applied")
+	assertHostMatched("host+network re-applied")
+	assertNetMatched("host+network re-applied", "7", "net", "egress audited")
+
+	// Modifying each policy must replace stale metadata without disturbing the other side.
+	modifiedHost := []tp.HostSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "hsp-block-whoami"},
+		Spec: tp.HostSecuritySpec{
+			Action: "Block",
+			Process: tp.ProcessType{
+				MatchPaths: []tp.ProcessPathType{{
+					Path:     "/usr/bin/whoami",
+					Action:   "Block",
+					Severity: 8,
+					Tags:     []string{"host-v2"},
+					Message:  "whoami updated",
+				}},
+			},
+		},
+	}}
+	modifiedNet := []tp.NetworkSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "nsp-audit-egress"},
+		Spec: tp.NetworkSecuritySpec{
+			Action: "Audit",
+			Egress: []tp.EgressType{{
+				Action:   "Audit",
+				Severity: 9,
+				Tags:     []string{"net-v2"},
+				Message:  "egress updated",
+			}},
+		},
+	}}
+	fd.UpdateHostSecurityPolicies("UPDATED", modifiedHost)
+	assertNetFirst("host modified")
+	if got := fd.UpdateMatchedPolicy(hostLog); got.Type != "MatchedHostPolicy" || got.Severity != "8" || got.Tags != "host-v2" || got.Message != "whoami updated" {
+		t.Fatalf("host modified: expected updated metadata, got %+v", got)
+	}
+	assertNetMatched("host modified", "7", "net", "egress audited")
+
+	fd.UpdateNetworkSecurityPolicies("UPDATED", modifiedNet)
+	assertNetFirst("network modified")
+	if got := fd.UpdateMatchedPolicy(hostLog); got.Type != "MatchedHostPolicy" || got.Severity != "8" || got.Tags != "host-v2" || got.Message != "whoami updated" {
+		t.Fatalf("network modified: expected host metadata preserved, got %+v", got)
+	}
+	assertNetMatched("network modified", "9", "net-v2", "egress updated")
+
+	// Restore baseline policies for clear/delete checks.
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+
+	// 2. Clearing NetworkPolicy via empty UPDATED (also triggered on pod events) must keep HostPolicy and drop stale NetworkPolicy metadata.
+	fd.UpdateNetworkSecurityPolicies("UPDATED", nil)
+	if got := len(fd.SecurityPolicies[node.NodeName].Policies); got != 1 {
+		t.Fatalf("network cleared: expected 1 policy left, got %d", got)
+	}
+	assertHostMatched("network cleared")
+	assertNetMatched("network cleared", "", "", "")
+
+	// 3. Clearing HostPolicy via empty UPDATED must keep NetworkPolicy metadata and drop HostPolicy.
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+	fd.UpdateHostSecurityPolicies("UPDATED", nil)
+	if got := len(fd.SecurityPolicies[node.NodeName].Policies); got != 1 {
+		t.Fatalf("host cleared: expected 1 policy left, got %d", got)
+	}
+	assertHostCleared("host cleared")
+	assertNetMatched("host cleared", "7", "net", "egress audited")
+
+	// 4. Direct DELETED calls must only drop their own policy type.
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	fd.UpdateHostSecurityPolicies("DELETED", nil)
+	if got := len(fd.SecurityPolicies[node.NodeName].Policies); got != 1 {
+		t.Fatalf("host DELETED: expected 1 policy left, got %d", got)
+	}
+	assertHostCleared("host DELETED")
+	assertNetMatched("host DELETED", "7", "net", "egress audited")
+
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	fd.UpdateNetworkSecurityPolicies("DELETED", nil)
+	if got := len(fd.SecurityPolicies[node.NodeName].Policies); got != 1 {
+		t.Fatalf("network DELETED: expected 1 policy left, got %d", got)
+	}
+	assertHostMatched("network DELETED")
+	assertNetMatched("network DELETED", "", "", "")
+
+	// 5. Removing the last remaining policy must remove the map key.
+	fd.UpdateHostSecurityPolicies("DELETED", nil)
+	if _, ok := fd.SecurityPolicies[node.NodeName]; ok {
+		t.Fatalf("expected node key %q to be deleted when both policy types are empty", node.NodeName)
+	}
+
+	// 6. Concurrent updates, deletes, and matching must be race-free and converge cleanly.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+			fd.UpdateHostSecurityPolicies("DELETED", nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+			fd.UpdateNetworkSecurityPolicies("DELETED", nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = fd.UpdateMatchedPolicy(hostLog)
+			_ = fd.UpdateMatchedPolicy(netLog)
+		}
+	}()
+	wg.Wait()
+
+	fd.UpdateHostSecurityPolicies("UPDATED", hostPolicies)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netPolicies)
+	assertNetFirst("after concurrent updates")
+	assertHostMatched("after concurrent updates")
+	assertNetMatched("after concurrent updates", "7", "net", "egress audited")
+}
+
+func TestHostAndNetworkPolicyDefaultPostureOrdering(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	cfg.GlobalCfg = cloneConfig()
+	cfg.GlobalCfg.GRPC = port
+	cfg.GlobalCfg.LogPath = "none"
+	cfg.GlobalCfg.Host = "test-node-posture"
+	cfg.GlobalCfg.DefaultNetworkPosture = "audit"
+
+	node := tp.Node{
+		NodeName:                 "test-node-posture",
+		PolicyEnabled:            tp.KubeArmorPolicyEnabled,
+		NetworkVisibilityEnabled: false,
+	}
+	nodeLock := new(sync.RWMutex)
+	fd := NewFeeder(&node, &nodeLock)
+	if fd == nil {
+		t.Fatalf("expected feeder to be created")
+	}
+	defer destroyFeederIfExists(fd, t)
+
+	hostAllowUDP := []tp.HostSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "hsp-allow-udp"},
+		Spec: tp.HostSecuritySpec{
+			Action: "Allow",
+			Network: tp.NetworkType{
+				MatchProtocols: []tp.NetworkProtocolType{{
+					Protocol: "udp",
+					Action:   "Allow",
+				}},
+			},
+		},
+	}}
+	netAudit := []tp.NetworkSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "nsp-audit-egress"},
+		Spec: tp.NetworkSecuritySpec{
+			Action: "Audit",
+			Egress: []tp.EgressType{{
+				Action:   "Audit",
+				Severity: 7,
+				Tags:     []string{"net"},
+				Message:  "egress audited",
+			}},
+		},
+	}}
+	tcpBlockedLog := tp.Log{
+		Operation:     "Network",
+		Resource:      "protocol=TCP type=SOCK_STREAM",
+		Source:        "/usr/bin/curl http://example.com",
+		ProcessName:   "/usr/bin/curl",
+		Result:        "Permission denied",
+		PolicyEnabled: tp.KubeArmorPolicyEnabled,
+	}
+	tcpPassedLog := tp.Log{
+		Operation:     "Network",
+		Resource:      "protocol=TCP type=SOCK_STREAM",
+		Source:        "/usr/bin/curl http://example.com",
+		ProcessName:   "/usr/bin/curl",
+		Result:        "Passed",
+		PolicyEnabled: tp.KubeArmorPolicyAudited,
+	}
+
+	assertPosture := func(step string, log tp.Log, wantAction string) {
+		t.Helper()
+		got := fd.UpdateMatchedPolicy(log)
+		if got.Type != "MatchedHostPolicy" || got.PolicyName != "DefaultPosture" || got.Action != wantAction || got.Enforcer != "eBPF Monitor" {
+			t.Fatalf("%s: expected DefaultPosture/%s, got %+v", step, wantAction, got)
+		}
+		policies := fd.SecurityPolicies[node.NodeName].Policies
+		if len(policies) != 2 || policies[0].Operation != "NetworkFirewall" || policies[1].Operation != "Network" {
+			t.Fatalf("%s: expected [NetworkFirewall Network], got %+v", step, policies)
+		}
+	}
+
+	// Allow + Permission denied with DefaultNetworkPosture="audit"
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netAudit)
+	fd.UpdateHostSecurityPolicies("UPDATED", hostAllowUDP)
+	assertPosture("net then host (Allow, Denied)", tcpBlockedLog, "Block")
+
+	fd.UpdateHostSecurityPolicies("DELETED", nil)
+	fd.UpdateNetworkSecurityPolicies("DELETED", nil)
+	fd.UpdateHostSecurityPolicies("UPDATED", hostAllowUDP)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netAudit)
+	assertPosture("host then net (Allow, Denied)", tcpBlockedLog, "Block")
+
+	// Audit (Allow) + Passed with defaultPosture.NetworkAction="block"
+	node.PolicyEnabled = tp.KubeArmorPolicyAudited
+	fd.UpdateDefaultPosture("ADDED", "", tp.DefaultPosture{NetworkAction: "block"})
+
+	fd.UpdateHostSecurityPolicies("DELETED", nil)
+	fd.UpdateNetworkSecurityPolicies("DELETED", nil)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netAudit)
+	fd.UpdateHostSecurityPolicies("UPDATED", hostAllowUDP)
+	assertPosture("net then host (Audit(Allow), Passed)", tcpPassedLog, "Audit (Block)")
+
+	fd.UpdateHostSecurityPolicies("DELETED", nil)
+	fd.UpdateNetworkSecurityPolicies("DELETED", nil)
+	fd.UpdateHostSecurityPolicies("UPDATED", hostAllowUDP)
+	fd.UpdateNetworkSecurityPolicies("UPDATED", netAudit)
+	assertPosture("host then net (Audit(Allow), Passed)", tcpPassedLog, "Audit (Block)")
+}

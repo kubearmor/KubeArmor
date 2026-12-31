@@ -810,10 +810,47 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 // == Host Security Policies == //
 // ============================ //
 
+// replaceNodeSecurityPolicies replaces either host or network firewall policies
+// stored under fd.Node.NodeName while preserving the other policy type.
+// NetworkFirewall entries are placed before host entries because
+// UpdateMatchedPolicy's Network case checks `rule < len(secPolicies)-1`, so
+// appending NetworkFirewall rules after host Network allow rules would skip
+// their DefaultPosture fallback.
+func (fd *Feeder) replaceNodeSecurityPolicies(isNetwork bool, incoming []tp.MatchPolicy) {
+	fd.SecurityPoliciesLock.Lock()
+	defer fd.SecurityPoliciesLock.Unlock()
+
+	var netPolicies, hostPolicies []tp.MatchPolicy
+	for _, existing := range fd.SecurityPolicies[fd.Node.NodeName].Policies {
+		if existing.Operation == "NetworkFirewall" {
+			if !isNetwork {
+				netPolicies = append(netPolicies, existing)
+			}
+		} else if isNetwork {
+			hostPolicies = append(hostPolicies, existing)
+		}
+	}
+	if isNetwork {
+		netPolicies = incoming
+	} else {
+		hostPolicies = incoming
+	}
+
+	merged := make([]tp.MatchPolicy, 0, len(netPolicies)+len(hostPolicies))
+	merged = append(merged, netPolicies...)
+	merged = append(merged, hostPolicies...)
+
+	if len(merged) == 0 {
+		delete(fd.SecurityPolicies, fd.Node.NodeName)
+	} else {
+		fd.SecurityPolicies[fd.Node.NodeName] = tp.MatchPolicies{Policies: merged}
+	}
+}
+
 // UpdateHostSecurityPolicies Function
 func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.HostSecurityPolicy) {
 	if action == "DELETED" {
-		delete(fd.SecurityPolicies, fd.Node.NodeName)
+		fd.replaceNodeSecurityPolicies(false, nil)
 		return
 	}
 
@@ -1171,9 +1208,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 
 	sortFromSourceFirst(matches.Policies)
 
-	fd.SecurityPoliciesLock.Lock()
-	fd.SecurityPolicies[fd.Node.NodeName] = matches
-	fd.SecurityPoliciesLock.Unlock()
+	fd.replaceNodeSecurityPolicies(false, matches.Policies)
 }
 
 // =============================== //
@@ -1183,7 +1218,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 // UpdateNetworkSecurityPolicies Function
 func (fd *Feeder) UpdateNetworkSecurityPolicies(action string, secPolicies []tp.NetworkSecurityPolicy) {
 	if action == "DELETED" {
-		delete(fd.SecurityPolicies, fd.Node.NodeName)
+		fd.replaceNodeSecurityPolicies(true, nil)
 		return
 	}
 
@@ -1206,10 +1241,7 @@ func (fd *Feeder) UpdateNetworkSecurityPolicies(action string, secPolicies []tp.
 		}
 	}
 
-	fd.SecurityPoliciesLock.Lock()
-	fd.SecurityPolicies[fd.Node.NodeName] = matches
-	fd.SecurityPoliciesLock.Unlock()
-
+	fd.replaceNodeSecurityPolicies(true, matches.Policies)
 }
 
 // ===================== //
