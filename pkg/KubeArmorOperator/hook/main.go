@@ -99,12 +99,15 @@ func runDetached() error {
 			return err
 		}
 		ack := make([]byte, 1024)
-		_, err = conn.Read(ack)
+		n, err := conn.Read(ack)
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if n > 0 && ack[0] == 'i' {
+			return fmt.Errorf("hook request rejected: %s", ack[:n])
 		}
 	}
 
@@ -240,6 +243,8 @@ func sendContainer(container types.Container, operation types.HookOperation) err
 		response := ack[:n]
 		if bytes.Equal(response, []byte("ok")) {
 			return nil
+		} else if len(response) > 0 && response[0] == 'i' {
+			return fmt.Errorf("hook request rejected: %s", response)
 		} else {
 			time.Sleep(50 * time.Millisecond) // try again in 50 ms
 			continue

@@ -4,7 +4,6 @@
 package core
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -63,21 +62,18 @@ func (dm *KubeArmorDaemon) handleK8sConn(conn net.Conn, ready *atomic.Bool) {
 	// data that some containers were deleted only for process responsible for sending previous containers
 	// to send that these containers are created. Which will leave KubeArmor in an incorrect state.
 	defer conn.Close()
-	buf := make([]byte, 4096)
+	decoder := newHookRequestDecoder(conn)
 
 	for {
-		n, err := conn.Read(buf)
+		data := types.HookRequest{}
+		err := decoder.decode(&data)
 		if err == io.EOF {
 			return
-		} else if err != nil {
-			dm.Logger.Warnf("Error reading connection: %v", err)
 		}
-
-		data := types.HookRequest{}
-
-		err = json.Unmarshal(buf[:n], &data)
 		if err != nil {
-			dm.Logger.Warnf("Error unmarshalling: %v", err)
+			dm.Logger.Warnf("Error decoding hook request: %v", err)
+			_, _ = conn.Write([]byte("invalid"))
+			return
 		}
 
 		if data.Detached {
