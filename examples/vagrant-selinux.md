@@ -47,16 +47,16 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-proc-path-block
+          name: hsp-kubearmor-dev-proc-path-block
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        process:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          process:
             matchPaths:
             - path: /home/vagrant/selinux-test/read
-        action:
+          action:
             Block
         ```
 
@@ -75,18 +75,18 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-proc-path-allow-fromsource
+          name: hsp-kubearmor-dev-proc-path-allow-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        process:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          process:
             matchPaths:
             - path: /home/vagrant/selinux-test/write
               fromSource:
               - path: /home/vagrant/selinux-test/bash
-        action:
+          action:
             Allow
         ```
 
@@ -108,18 +108,18 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-proc-path-block-fromsource
+          name: hsp-kubearmor-dev-proc-path-block-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        process:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          process:
             matchPaths:
             - path: /home/vagrant/selinux-test/write
               fromSource:
               - path: /home/vagrant/selinux-test/bash
-        action:
+          action:
             Block
         ```
 
@@ -141,16 +141,16 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-path-block
+          name: hsp-kubearmor-dev-file-path-block
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchPaths:
             - path: /home/vagrant/selinux-test/file.txt
-        action:
+          action:
             Block
         ```
 
@@ -169,18 +169,18 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-path-allow-fromsource
+          name: hsp-kubearmor-dev-file-path-allow-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchPaths:
             - path: /home/vagrant/selinux-test/file.txt
               fromSource:
               - path: /home/vagrant/selinux-test/read
-        action:
+          action:
             Allow
         ```
 
@@ -203,19 +203,19 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-path-block-fromsource-readonly
+          name: hsp-kubearmor-dev-file-path-block-fromsource-readonly
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchPaths:
             - path: /home/vagrant/selinux-test/file.txt
               readOnly: true
               fromSource:
               - path: /home/vagrant/selinux-test/readwrite
-        action:
+          action:
             Block
         ```
 
@@ -238,18 +238,18 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-path-block-fromsource
+          name: hsp-kubearmor-dev-file-path-block-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchPaths:
             - path: /home/vagrant/selinux-test/file.txt
               fromSource:
               - path: /home/vagrant/selinux-test/read
-        action:
+          action:
             Block
         ```
 
@@ -271,19 +271,19 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-path-block-fromsource-readonly
+          name: hsp-kubearmor-dev-file-path-block-fromsource-readonly
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchPaths:
             - path: /home/vagrant/selinux-test/file.txt
               readOnly: true
               fromSource:
               - path: /home/vagrant/selinux-test/readwrite
-        action:
+          action:
             Block
         ```
 
@@ -309,19 +309,19 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-dir-allow-fromsource
+          name: hsp-kubearmor-dev-file-dir-allow-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchDirectories:
             - dir: /home/vagrant/selinux-test/matchDir/
               recursive: true
               fromSource:
               - path: /home/vagrant/selinux-test/read
-        action:
+          action:
             Allow
         ```
 
@@ -344,18 +344,18 @@
         apiVersion: security.kubearmor.com/v1
         kind: KubeArmorHostPolicy
         metadata:
-        name: hsp-kubearmor-dev-file-dir-block-fromsource
+          name: hsp-kubearmor-dev-file-dir-block-fromsource
         spec:
-        nodeSelector:
+          nodeSelector:
             matchLabels:
-            kubernetes.io/hostname: kubearmor-dev
-        severity: 5
-        file:
+              kubernetes.io/hostname: kubearmor-dev
+          severity: 5
+          file:
             matchDirectories:
             - dir: /home/vagrant/selinux-test/matchDir/
               fromSource:
               - path: /home/vagrant/selinux-test/read
-        action:
+          action:
             Block
         ```
 
