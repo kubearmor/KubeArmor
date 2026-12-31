@@ -128,6 +128,43 @@ func (mon *SystemMonitor) UpdateLogBase(ctx SyscallContext, log tp.Log) tp.Log {
 	return log
 }
 
+// mountLogData describes the arguments of a mount syscall: source, target, filesystem, flags, data
+func mountLogData(args []any) string {
+	var source, target, fstype, flags, data string
+
+	if val, ok := args[0].(string); ok {
+		source = val
+	}
+	if val, ok := args[1].(string); ok {
+		target = val
+	}
+	if val, ok := args[2].(string); ok {
+		fstype = val
+	}
+	if val, ok := args[3].(string); ok {
+		flags = val
+	}
+	if val, ok := args[4].(string); ok {
+		data = val
+	}
+
+	return " source=" + source + " target=" + target + " filesystem=" + fstype + " mountflag=" + flags + " data=" + data
+}
+
+// umountLogData describes the arguments of an umount syscall: target, flags
+func umountLogData(args []any) string {
+	var target, flags string
+
+	if val, ok := args[0].(string); ok {
+		target = val
+	}
+	if val, ok := args[1].(string); ok {
+		flags = val
+	}
+
+	return " target=" + target + " flag=" + flags
+}
+
 // UpdateLogs Function
 func (mon *SystemMonitor) UpdateLogs() {
 	// failed file/network events (potential alerts) whose process is not in the pid map yet.
@@ -350,44 +387,17 @@ func (mon *SystemMonitor) UpdateLogs() {
 				if len(msg.ContextArgs) != 5 {
 					continue
 				}
-				var source, target, fstype, data string
-				var flags int
-
-				if val, ok := msg.ContextArgs[0].(string); ok {
-					source = val
-				}
-				if val, ok := msg.ContextArgs[1].(string); ok {
-					target = val
-				}
-				if val, ok := msg.ContextArgs[2].(string); ok {
-					fstype = val
-				}
-				if val, ok := msg.ContextArgs[3].(int32); ok {
-					flags = int(val)
-				}
-				if val, ok := msg.ContextArgs[4].(string); ok {
-					data = val
-				}
 
 				log.Operation = "Syscall"
-				log.Data = "syscall=" + GetSyscallName(int32(msg.ContextSys.EventID)) + " source=" + source + " target=" + target + " filesystem=" + fstype + " mountflag=" + strconv.Itoa(flags) + " data=" + data
+				log.Data = "syscall=" + GetSyscallName(int32(msg.ContextSys.EventID)) + mountLogData(msg.ContextArgs)
 
 			case SysUmount:
 				if len(msg.ContextArgs) != 2 {
 					continue
 				}
-				var target string
-				var flags int
-
-				if val, ok := msg.ContextArgs[0].(string); ok {
-					target = val
-				}
-				if val, ok := msg.ContextArgs[1].(int32); ok {
-					flags = int(val)
-				}
 
 				log.Operation = "Syscall"
-				log.Data = "syscall=" + GetSyscallName(int32(msg.ContextSys.EventID)) + " target=" + target + " flag=" + strconv.Itoa(flags)
+				log.Data = "syscall=" + GetSyscallName(int32(msg.ContextSys.EventID)) + umountLogData(msg.ContextArgs)
 
 			case SysClose:
 				if len(msg.ContextArgs) != 1 {
