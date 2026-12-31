@@ -65,7 +65,7 @@ spec:
 
   network:
     matchProtocols:
-    - protocol: [TCP|tcp|UDP|udp|ICMP|icmp]
+    - protocol: [TCP|UDP|ICMP|ICMPV6|SCTP|RAW|DCCP|STREAM|DGRAM|RDM|SEQPACKET|PACKET|ALL] # lowercase or uppercase
       pts: [true|false]                    # --> optional
       fromSource:                          # --> optional
       - path: [absolute executable path]
@@ -321,16 +321,34 @@ Now, we will briefly explain how to define a cluster security policy.
 
 ### Network
 
-  In the case of network, there is currently one match type: matchProtocols. You can define specific protocols among TCP, UDP, and ICMP.
+  In the case of network, there is currently one match type: matchProtocols. You can define specific network protocols or socket types using matchProtocols. Protocol values are accepted in lowercase or uppercase (as defined by the CRD validation pattern).
 
   ```text
     network:
       matchProtocols:
-      - protocol: [protocol]               # --> [ TCP | tcp | UDP | udp | ICMP | icmp ]
+      - protocol: [protocol]               # --> [ TCP | UDP | ICMP | ICMPV6 | SCTP | RAW | DCCP | STREAM | DGRAM | RDM | SEQPACKET | PACKET | ALL ] (lowercase or uppercase)
         pts: [true|false]                  # --> optional
         fromSource:                        # --> optional
         - path: [absolute file path]
   ```
+
+  Supported protocol values:
+
+  | Value | Meaning |
+  |---|---|
+  | `tcp` | TCP protocol. |
+  | `udp` | UDP protocol. |
+  | `icmp` | ICMP protocol. |
+  | `icmpv6` | ICMPv6 protocol. |
+  | `sctp` | SCTP protocol. |
+  | `raw` | Raw sockets (`SOCK_RAW`). |
+  | `dccp` | DCCP sockets (`SOCK_DCCP`). |
+  | `stream` | Stream sockets (`SOCK_STREAM`). |
+  | `dgram` | Datagram sockets (`SOCK_DGRAM`). |
+  | `rdm` | Reliably-delivered message sockets (`SOCK_RDM`). |
+  | `seqpacket` | Sequenced packet sockets (`SOCK_SEQPACKET`). |
+  | `packet` | Packet sockets (`SOCK_PACKET`). |
+  | `all` | All supported socket types (`stream`, `dgram`, `raw`, `rdm`, `seqpacket`, `dccp`, `packet`). |
 
   * pts
 
