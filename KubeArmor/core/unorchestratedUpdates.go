@@ -190,10 +190,10 @@ func (dm *KubeArmorDaemon) handlePolicyEvent(eventType string, createEndPoint bo
 		}
 	}
 
-	var privilegedProfiles map[string]struct{}
+	var profileOptions map[string]tp.AppArmorProfileOptions
 	switch eventType {
 	case "ADDED":
-		dm.RuntimeEnforcer.UpdateAppArmorProfiles(containername, "ADDED", appArmorAnnotations, privilegedProfiles)
+		dm.RuntimeEnforcer.UpdateAppArmorProfiles(containername, "ADDED", appArmorAnnotations, profileOptions)
 
 		newPoint.SecurityPolicies = append(newPoint.SecurityPolicies, secPolicy)
 		if createEndPoint {

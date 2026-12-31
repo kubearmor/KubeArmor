@@ -604,6 +604,41 @@ func (dm *KubeArmorDaemon) HandleUnknownNamespaceNsMap(container *tp.Container) 
 	dm.SystemMonitor.NsMapLock.Unlock()
 }
 
+// appArmorOptionsForContainer derives targeted AppArmor baseline relaxations
+// from the container's SecurityContext without treating arbitrary capabilities
+// as full privileged mode.
+func appArmorOptionsForContainer(container corev1.Container) tp.AppArmorProfileOptions {
+	var opts tp.AppArmorProfileOptions
+	if container.SecurityContext == nil {
+		return opts
+	}
+	if container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged {
+		opts.Privileged = true
+		opts.AllowMount = true
+		opts.AllowPtrace = true
+		opts.AllowBPF = true
+		return opts
+	}
+	if container.SecurityContext.Capabilities != nil {
+		for _, capName := range container.SecurityContext.Capabilities.Add {
+			normalized := strings.TrimPrefix(strings.ToUpper(string(capName)), "CAP_")
+			switch normalized {
+			case "ALL":
+				opts.AllowMount = true
+				opts.AllowPtrace = true
+				opts.AllowBPF = true
+			case "SYS_ADMIN":
+				opts.AllowMount = true
+			case "SYS_PTRACE":
+				opts.AllowPtrace = true
+			case "BPF":
+				opts.AllowBPF = true
+			}
+		}
+	}
+	return opts
+}
+
 func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	if event != addEvent && event != updateEvent && event != deleteEvent {
 		return
@@ -776,7 +811,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 	}
 
 	pod.PrivilegedContainers = make(map[string]struct{})
-	pod.PrivilegedAppArmorProfiles = make(map[string]struct{})
+	pod.AppArmorProfileOptions = make(map[string]tp.AppArmorProfileOptions)
 	if dm.RuntimeEnforcer != nil && dm.RuntimeEnforcer.EnforcerType == "AppArmor" {
 		appArmorAnnotations := map[string]string{}
 		updateAppArmor := false
@@ -853,30 +888,24 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 		}
 
 		for _, container := range obj.Spec.Containers {
-			var privileged bool
-			// store privileged containers
-			if container.SecurityContext != nil &&
-				((container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged) ||
-					(container.SecurityContext.Capabilities != nil && len(container.SecurityContext.Capabilities.Add) > 0)) {
+			opts := appArmorOptionsForContainer(container)
+			// store privileged containers (keyed off securityContext.privileged only)
+			if opts.Privileged {
 				pod.PrivilegedContainers[container.Name] = struct{}{}
-				privileged = true
 			}
 			profileName := "kubearmor-" + pod.Metadata["namespaceName"] + "-" + podOwnerName + "-" + container.Name
 			if _, ok := appArmorAnnotations[container.Name]; !ok && kl.ContainsElement(containers, container.Name) {
 				appArmorAnnotations[container.Name] = profileName
 				updateAppArmor = true
-				// if the container is privileged or it has more than one capabilities added
-				// handle the apparmor profile generation with privileged rules
 			}
-			if privileged {
-				// container name is unique for all containers in a pod
-				pod.PrivilegedAppArmorProfiles[profileName] = struct{}{}
+			if opts != (tp.AppArmorProfileOptions{}) {
+				pod.AppArmorProfileOptions[profileName] = opts
 			}
 		}
 
 		if event == addEvent {
 			// update apparmor profiles
-			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], addEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
+			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], addEvent, appArmorAnnotations, pod.AppArmorProfileOptions)
 			dm.OwnerInfoLock.RLock()
 			if updateAppArmor && pod.Annotations["kubearmor-policy"] == "enabled" && dm.OwnerInfo[pod.Metadata["podName"]].Ref != "Pod" {
 
@@ -925,7 +954,7 @@ func (dm *KubeArmorDaemon) handlePodEvent(event string, obj *corev1.Pod) {
 			dm.OwnerInfoLock.RUnlock()
 		} else if event == deleteEvent {
 			// update apparmor profiles
-			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], deleteEvent, appArmorAnnotations, pod.PrivilegedAppArmorProfiles)
+			dm.RuntimeEnforcer.UpdateAppArmorProfiles(pod.Metadata["podName"], deleteEvent, appArmorAnnotations, pod.AppArmorProfileOptions)
 		}
 	}
 
