@@ -72,3 +72,13 @@ KubeArmor only takes CA externally and creates its own certificates signed using
 `--tlsCertProvider: self`
 
 Provided this configuration for both KubeArmor and Relay, they create their own certificates dynamically signed with provided CA.
+
+## 3. FIPS 140-3 Strict Mode Compliance
+
+KubeArmor supports **FIPS 140-3 Strict Mode** using Go's CMVP-validated Cryptographic Module (`GOFIPS140=v1.0.0`) enforced via `GODEBUG=fips140=only`, alongside TLS 1.2+ enforcement and UBI / FIPS-curated base images.
+
+- All KubeArmor gRPC mTLS endpoints and Controller webhook/metrics servers enforce a minimum of TLS 1.2 with FIPS-approved cipher suites and curves.
+- Non-approved algorithms (MD5, RC4, ChaCha20-Poly1305, X25519, TLS < 1.2) are hard-rejected at runtime with zero silent fallback.
+- Every component logs its runtime FIPS 140-3 enforcement status (`FIPS-140: enabled=true, enforced=true, version=v1.0.0`) on startup after power-on self-tests complete.
+
+For build instructions, deployment with mTLS, and step-by-step audit validation commands, see the [FIPS 140-3 Compliance Guide](fips_compliance.md).

@@ -5,6 +5,7 @@ CURDIR          := $(shell pwd)
 CRDDIR          := $(realpath $(CURDIR)/../deployments/CRD)
 CONTRIBDIR      := $(realpath $(CURDIR)/../contribution)
 GO_EXEC         := $(shell which go)
+GOFIPS140       ?= v1.0.0
 LOGNAME         := $(shell logname)
 NETNEXT         := 0
 DLV_EXEC         = $(GOPATH)/bin/dlv
@@ -31,7 +32,7 @@ endif
 ifneq (, $(shell which clang))
 	cd $(CURDIR); go generate ./...
 endif
-	cd $(CURDIR); CGO_ENABLED=0 go build -ldflags "$(GIT_INFO)" -o kubearmor main.go
+	cd $(CURDIR); CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) go build -ldflags "$(GIT_INFO)" -o kubearmor .
 
 .PHONY: protobuf
 protobuf:

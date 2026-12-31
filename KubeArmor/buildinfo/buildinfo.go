@@ -5,6 +5,8 @@
 package buildinfo
 
 import (
+	"crypto/fips140"
+
 	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 )
 
@@ -19,6 +21,8 @@ var BuildDate string
 
 // Provides KubeArmor build time info
 func PrintBuildDetails() {
+	kg.Printf("FIPS-140: enabled=%v, enforced=%v, version=%s",
+		fips140.Enabled(), fips140.Enforced(), fips140.Version())
 	if GitSummary == "" {
 		return
 	}

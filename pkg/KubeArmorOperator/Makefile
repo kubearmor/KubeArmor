@@ -75,13 +75,15 @@ get: tidy
 tidy:
 	go mod tidy
 
+GOFIPS140 ?= v1.0.0
+
 .PHONY: kubearmor-operator
 kubearmor-operator: get
-	go build -o kubearmor-operator cmd/operator/main.go
+	GOFIPS140=$(GOFIPS140) go build -o kubearmor-operator ./cmd/operator
 
 .PHONY: snitch
 snitch: get
-	go build -o snitch cmd/snitch-cmd/main.go
+	GOFIPS140=$(GOFIPS140) go build -o snitch ./cmd/snitch-cmd
 
 .PHONY: build
 build: snitch kubearmor-operator

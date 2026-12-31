@@ -4,6 +4,7 @@
 package main
 
 import (
+	"crypto/fips140"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -72,6 +73,16 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	setupLog.Info("FIPS-140 runtime status",
+		"enabled", fips140.Enabled(),
+		"enforced", fips140.Enforced(),
+		"version", fips140.Version(),
+	)
+
+	enforceMinTLS12 := func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS12
+	}
+	tlsOpts = append(tlsOpts, enforceMinTLS12)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will

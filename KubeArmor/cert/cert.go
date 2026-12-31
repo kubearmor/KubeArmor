@@ -134,8 +134,17 @@ func GetCertKeyPairFromCertBytes(certBytes *CertBytes) (*CertKeyPair, error) {
 
 	key, err := x509.ParsePKCS1PrivateKey(keyPem.Bytes)
 	if err != nil {
-		klog.Error("Error parsing CA private key:", err)
-		return nil, err
+		pkcs8Key, pkcs8Err := x509.ParsePKCS8PrivateKey(keyPem.Bytes)
+		if pkcs8Err != nil {
+			klog.Error("Error parsing CA private key:", err)
+			return nil, err
+		}
+		rsaKey, ok := pkcs8Key.(*rsa.PrivateKey)
+		if !ok {
+			klog.Error("Error parsing CA private key: unsupported key type")
+			return nil, fmt.Errorf("unsupported CA private key type %T", pkcs8Key)
+		}
+		key = rsaKey
 	}
 
 	return &CertKeyPair{

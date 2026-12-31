@@ -4,6 +4,10 @@
 FROM docker.io/golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS builder
 ARG GOARCH
 ARG GOOS
+ARG GOFIPS140=v1.0.0
+ENV GOFIPS140=${GOFIPS140}
+ARG GOFLAGS=""
+ENV GOFLAGS=${GOFLAGS}
 
 WORKDIR /KubeArmor
 
@@ -60,12 +64,13 @@ COPY $OPERATOR_DIR/utils utils
 
 
 # Build
-RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o operator cmd/operator/main.go
-RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o snitch cmd/snitch-cmd/main.go
+RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o operator ./cmd/operator
+RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o snitch ./cmd/snitch-cmd
 RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GO111MODULE=on go build -a -o hook/hook ./hook
 
 # Build operator image with scratch as base image
 FROM scratch AS operator
+ENV GODEBUG=fips140=only
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
 COPY --from=builder --chown=1000:1000 /KubeArmor/$OPERATOR_DIR/operator /operator
 USER 1000:1000
@@ -75,6 +80,7 @@ ENTRYPOINT ["/operator"]
 FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS operator-ubi
 
 ARG VERSION=latest
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor-operator" \
       vendor="KubeArmor" \
@@ -95,6 +101,7 @@ ENTRYPOINT ["/operator"]
 
 # Build snitch with scratch as base image
 FROM scratch AS snitch
+ENV GODEBUG=fips140=only
 ARG OPERATOR_DIR=pkg/KubeArmorOperator
 COPY --from=builder /KubeArmor/$OPERATOR_DIR/snitch /snitch
 COPY --from=builder /KubeArmor/$OPERATOR_DIR/hook/hook /hook
@@ -104,6 +111,7 @@ ENTRYPOINT ["/snitch"]
 FROM redhat/ubi10-micro@sha256:1521ee33ad17174d49e378027232eaf0ca114288e4db3a1d9e6a1a73febfd805 AS snitch-ubi
 
 ARG VERSION=latest
+ENV GODEBUG=fips140=only
 
 LABEL name="kubearmor-snitch" \
       vendor="KubeArmor" \

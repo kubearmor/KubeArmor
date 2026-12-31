@@ -9,7 +9,10 @@ environment:
 gkeAllowlistVersion: ""
 
 tls:
-  enabled: false  
+  enabled: true
+
+fips:
+  enabled: true
 
 kubearmorRelay:
   # to enable/disable kubearmor-relay

@@ -9,6 +9,7 @@ builds:
       - amd64
     env:
       - CGO_ENABLED=0
+      - GOFIPS140=v1.0.0
     ldflags:
       - "-X main.BuildDate={{.Date}}"
       - "-X main.GitCommit={{.Commit}}"

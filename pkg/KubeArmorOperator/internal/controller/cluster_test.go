@@ -6,11 +6,11 @@ package controller
 import (
 	"testing"
 
+	opv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/api/operator.kubearmor.com/v1"
+	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/common"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	opv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/api/operator.kubearmor.com/v1"
-	"github.com/kubearmor/KubeArmor/pkg/KubeArmorOperator/common"
 )
 
 func TestUpdateEnvIfDefinedAndUpdated(t *testing.T) {
@@ -302,4 +302,71 @@ func TestUpdateImagesWithImageAndResources(t *testing.T) {
 	assert.Contains(t, updated, "kubearmor")
 	assert.Equal(t, "kubearmor/kubearmor:v2.0.0", common.KubeArmorImage)
 	assert.Equal(t, expectedRes, common.KubeArmorResources)
+}
+
+func TestApplyFipsEnv(t *testing.T) {
+	// Default (FIPS enabled): does not inject GODEBUG
+	env := []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
+	ApplyFipsEnv(&env, true)
+	assert.Len(t, env, 1)
+
+	// Disabling FIPS injects GODEBUG=fips140=off
+	ApplyFipsEnv(&env, false)
+	assert.Contains(t, env, corev1.EnvVar{Name: "GODEBUG", Value: "fips140=off"})
+
+	// Re-enabling FIPS removes the operator-managed GODEBUG=fips140=off
+	ApplyFipsEnv(&env, true)
+	assert.Len(t, env, 1)
+	assert.Equal(t, "FOO", env[0].Name)
+
+	// Preserves existing non-fips GODEBUG entries when disabling FIPS
+	envWithDebug := []corev1.EnvVar{{Name: "GODEBUG", Value: "http2debug=1"}}
+	ApplyFipsEnv(&envWithDebug, false)
+	assert.Equal(t, "http2debug=1,fips140=off", envWithDebug[0].Value)
+}
+
+func TestUpdateImagesEnableFips(t *testing.T) {
+	origFips := common.EnableFips
+	t.Cleanup(func() {
+		common.EnableFips = origFips
+	})
+	common.EnableFips = true
+
+	// Omitted EnableFips keeps FIPS enabled by default
+	updated := UpdateImages(&opv1.KubeArmorConfigSpec{})
+	assert.True(t, common.EnableFips)
+	assert.Empty(t, updated)
+
+	// Setting EnableFips=false disables FIPS and triggers rollout of all managed workloads
+	disable := false
+	updated = UpdateImages(&opv1.KubeArmorConfigSpec{EnableFips: &disable})
+	assert.False(t, common.EnableFips)
+	assert.Equal(t, []string{"kubearmor", "init", "relay", "controller"}, updated)
+
+	// Re-enabling FIPS triggers rollout again
+	enable := true
+	updated = UpdateImages(&opv1.KubeArmorConfigSpec{EnableFips: &enable})
+	assert.True(t, common.EnableFips)
+	assert.Equal(t, []string{"kubearmor", "init", "relay", "controller"}, updated)
+}
+
+func TestUpdateTlsDataDefaultAndToggle(t *testing.T) {
+	origTls := common.EnableTls
+	t.Cleanup(func() {
+		common.EnableTls = origTls
+	})
+	common.EnableTls = true
+
+	// Omitted Tls.Enable keeps TLS enabled by default
+	assert.False(t, UpdateTlsData(&opv1.KubeArmorConfigSpec{}))
+	assert.True(t, common.EnableTls)
+
+	// Explicitly disabling TLS updates EnableTls to false
+	disable := false
+	assert.True(t, UpdateTlsData(&opv1.KubeArmorConfigSpec{Tls: opv1.Tls{Enable: &disable}}))
+	assert.False(t, common.EnableTls)
+
+	// Omitting Tls.Enable restores default (true)
+	assert.True(t, UpdateTlsData(&opv1.KubeArmorConfigSpec{}))
+	assert.True(t, common.EnableTls)
 }

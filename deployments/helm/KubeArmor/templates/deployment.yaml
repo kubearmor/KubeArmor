@@ -43,6 +43,10 @@ spec:
           value: {{ quote .Values.kubearmorRelay.enableStdoutAlerts }}
         - name: ENABLE_STDOUT_MSGS
           value: {{ quote .Values.kubearmorRelay.enableStdoutMsg }}
+        {{- if not .Values.fips.enabled }}
+        - name: GODEBUG
+          value: "fips140=off"
+        {{- end }}
         ports:
         - containerPort: 32767
         {{- with .Values.kubearmorRelay.resources }}
@@ -98,6 +102,11 @@ spec:
         - /manager
         image: {{printf "%s:%s" .Values.kubearmorController.image.repository .Values.kubearmorController.image.tag}}
         imagePullPolicy: {{ .Values.kubearmorController.imagePullPolicy }}
+        {{- if not .Values.fips.enabled }}
+        env:
+        - name: GODEBUG
+          value: "fips140=off"
+        {{- end }}
         livenessProbe:
           httpGet:
             path: /healthz

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"crypto/fips140"
 	"errors"
 	"path/filepath"
 
@@ -30,6 +31,8 @@ var Cmd = &cobra.Command{
 		config.Level.SetLevel(level)
 		log, _ := config.Build()
 		o.Logger = log.Sugar()
+		o.Logger.Infof("FIPS-140: enabled=%v, enforced=%v, version=%s",
+			fips140.Enabled(), fips140.Enforced(), fips140.Version())
 		o.K8sClient = k8s.NewClient(*o.Logger, o.KubeConfig)
 		o.ExtClient = k8s.NewExtClient(*o.Logger, o.KubeConfig)
 		o.Opv1Client = k8s.NewOpv1Client(*o.Logger, o.KubeConfig)

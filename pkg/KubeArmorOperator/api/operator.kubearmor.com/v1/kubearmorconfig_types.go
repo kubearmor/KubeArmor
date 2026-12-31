@@ -36,8 +36,8 @@ type ImageSpec struct {
 
 type Tls struct {
 
-	// +kubebuilder:default:=false
-	Enable bool `json:"enable,omitempty"`
+	// +kubebuilder:default:=true
+	Enable *bool `json:"enable,omitempty"`
 
 	RelayExtraDnsNames []string `json:"extraDnsNames,omitempty"`
 
@@ -132,6 +132,9 @@ type KubeArmorConfigSpec struct {
 	DropResourceFromProcessLogs bool `json:"dropResourceFromProcessLogs,omitempty"`
 
 	MatchArgs bool `json:"matchArgs,omitempty"`
+
+	// +kubebuilder:default:=true
+	EnableFips *bool `json:"enableFips,omitempty"`
 }
 
 // KubeArmorConfigStatus defines the observed state of KubeArmorConfig

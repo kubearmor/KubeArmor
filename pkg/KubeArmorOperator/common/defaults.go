@@ -112,7 +112,7 @@ var (
 	KubeArmorArgs []string = []string{
 		"-gRPC=32767",
 		"-procfsMount=/host/procfs",
-		"-tlsEnabled=false",
+		"-tlsEnabled=true",
 	}
 	KubeArmorImage            string                        = "docker.io/kubearmor/kubearmor:stable"
 	KubeArmorImagePullPolicy  string                        = "Always"
@@ -133,7 +133,7 @@ var (
 
 	KubeArmorRelayName string   = "kubearmor-relay"
 	KubeArmorRelayArgs []string = []string{
-		"-tlsEnabled=false",
+		"-tlsEnabled=true",
 	}
 	KubeArmorRelayImage            string                        = "docker.io/kubearmor/kubearmor-relay-server:latest"
 	KubeArmorRelayImagePullPolicy  string                        = "Always"
@@ -162,7 +162,7 @@ var (
 	SeccompInitProfile = "kubearmor-init-seccomp.json"
 
 	// tls
-	EnableTls                      bool     = false
+	EnableTls                      bool     = true
 	ExtraDnsNames                  []string = []string{"localhost"}
 	ExtraIpAddresses               []string = []string{"127.0.0.1"}
 	KubeArmorCaSecretName          string   = "kubearmor-ca"
@@ -178,6 +178,9 @@ var (
 
 	//Match Args
 	MatchArgs bool = true
+
+	// FIPS 140-3 mode (enabled by default; set enableFips: false in KubeArmorConfig to disable)
+	EnableFips bool = true
 
 	// recommend policies
 	RecommendedPolicies opv1.RecommendedPolicies = opv1.RecommendedPolicies{
@@ -601,6 +604,11 @@ func init() {
 		HostPID = true
 	}
 	EnableOCIHooks = GetOCIHooks()
+	EnableFips = GetDefaultEnableFips()
+}
+
+func GetDefaultEnableFips() bool {
+	return !strings.Contains(os.Getenv("GODEBUG"), "fips140=off")
 }
 
 func GetOCIHooks() bool {
