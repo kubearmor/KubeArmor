@@ -4,15 +4,17 @@
 package networkpolicyenforcer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"net"
 	"os"
-	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	kl "github.com/kubearmor/KubeArmor/KubeArmor/common"
@@ -21,7 +23,11 @@ import (
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
 
 	"github.com/florianl/go-nflog/v2"
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
 	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -53,6 +59,9 @@ type NetworkPolicyEnforcer struct {
 	Rules     []NetworkRule
 	RulesLock *sync.RWMutex
 
+	// lasting netlink connection used to program nftables (guarded by RulesLock)
+	nftConn *nftables.Conn
+
 	cancelNflog context.CancelFunc
 
 	ticker     *time.Ticker
@@ -74,7 +83,9 @@ type NetworkPolicyEnforcer struct {
 
 	ActiveRules  []NetworkRule
 	ActiveQuotas []QuotaObj
-	Initialized  bool
+	// ActiveChainPolicy is the base chain policy (accept/drop) of the last successful apply
+	ActiveChainPolicy string
+	Initialized       bool
 
 	// Quota Log Silencer
 	// Key: "<podIP>-<logPrefix>", Value: struct{}{}
@@ -90,14 +101,16 @@ func NewNetworkPolicyEnforcer(logger *fd.Feeder) (*NetworkPolicyEnforcer, error)
 		return nil, fmt.Errorf("requires root privileges")
 	}
 
-	// Check if the nft command is available in the system PATH
-	if _, err := exec.LookPath("nft"); err != nil {
-		return nil, fmt.Errorf("nft command not found in $PATH")
+	// Open a lasting netlink connection to nftables, closed in DestroyNetworkPolicyEnforcer
+	nftConn, err := newNFTConn()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open nftables connection: %w", err)
 	}
 
 	ne := &NetworkPolicyEnforcer{}
 
 	ne.Logger = logger
+	ne.nftConn = nftConn
 
 	ne.Rules = []NetworkRule{}
 	ne.RulesLock = &sync.RWMutex{}
@@ -140,6 +153,30 @@ func NewNetworkPolicyEnforcer(logger *fd.Feeder) (*NetworkPolicyEnforcer, error)
 	ne.UpdateNetworkSecurityPolicies([]tp.NetworkSecurityPolicy{}, []tp.EndPoint{}, map[string]tp.Container{})
 
 	return ne, nil
+}
+
+// nftSockBufSize is the netlink socket buffer size for nftables. The whole ruleset
+// is sent as one batch and the kernel queues an ack per message, so the default
+// buffers overflow with a few hundred rules (nft raises them the same way).
+const nftSockBufSize = 64 << 20
+
+// newNFTConn opens a lasting nftables connection with enlarged socket buffers
+func newNFTConn() (*nftables.Conn, error) {
+	return nftables.New(nftables.AsLasting(), nftables.WithSockOptions(func(c *netlink.Conn) error {
+		rc, err := c.SyscallConn()
+		if err != nil {
+			return err
+		}
+		// best effort: *FORCE bypasses net.core.{w,r}mem_max but needs CAP_NET_ADMIN,
+		// otherwise fall back to the regular (capped) options
+		return rc.Control(func(fd uintptr) {
+			for _, opt := range [][2]int{{unix.SO_SNDBUFFORCE, unix.SO_SNDBUF}, {unix.SO_RCVBUFFORCE, unix.SO_RCVBUF}} {
+				if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, opt[0], nftSockBufSize) != nil {
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, opt[1], nftSockBufSize)
+				}
+			}
+		})
+	}))
 }
 
 func getProtocolName(p uint8) string {
@@ -275,9 +312,10 @@ func (ne *NetworkPolicyEnforcer) buildKubeArmorLog(info packetInfo, prefix strin
 		targetIP = info.dstIP
 	}
 
-	// KubeArmor appends 'pod', 'policy', or 'host' at parts[3].
+	// KubeArmor appends 'pod', 'policy', 'host' or 'node' at parts[3].
+	// 'node' (host rule on forwarded traffic) also maps the pod, so the alert shows which pod it was.
 	isPodPolicy := false
-	if len(parts) > 3 && (parts[3] == "pod" || parts[3] == "policy") {
+	if len(parts) > 3 && (parts[3] == "pod" || parts[3] == "policy" || parts[3] == "node") {
 		isPodPolicy = true
 	}
 
@@ -462,13 +500,38 @@ func (ne *NetworkPolicyEnforcer) monitorLoggedPackets() {
 	}
 }
 
+// nodeAddrs returns the addresses of the node's interfaces (KubeArmor runs in the host network)
+func nodeAddrs() map[string]bool {
+	ips := map[string]bool{}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ips
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok {
+			ips[ipNet.IP.String()] = true
+		}
+	}
+	return ips
+}
+
+// maxEntriesPerList caps the entries of one from/to or ports list. google/nftables v0.3.0 sends the
+// elements of a set in one netlink attribute (16-bit length), so larger lists are silently cut short
+// in the kernel. Fixed upstream (google/nftables#303), but not yet in a tagged release.
+const maxEntriesPerList = 1000
+
 // UpdateNetworkSecurityPolicies Function
 func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.NetworkSecurityPolicy, endpoints []tp.EndPoint, containers map[string]tp.Container) {
+
+	// hostNetwork pods report a node address as their pod IP, but their traffic is host traffic:
+	// they are left out, so host alerts aren't attributed to them and forward rules don't match them
+	nodeIPs := nodeAddrs()
+	isPodIP := func(ip string) bool { return ip != "" && !nodeIPs[ip] }
 
 	ne.EndPointsLock.Lock()
 	ne.EndPoints = make(map[string]tp.EndPoint)
 	for _, ep := range endpoints {
-		if ep.PodIP != "" {
+		if isPodIP(ep.PodIP) {
 			ne.EndPoints[ep.PodIP] = ep
 		}
 	}
@@ -488,20 +551,57 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 	neededTimers := map[string]uint32{}
 	matchedPods := make(map[string]bool)
 
+	// IPs of the pods on this node: host rules applied to forwarded traffic match only
+	// traffic from (egress) or to (ingress) these pods. Sorted so the rules are stable.
+	var localPodIPs []string
+	for _, ep := range endpoints {
+		if isPodIP(ep.PodIP) {
+			localPodIPs = append(localPodIPs, ep.PodIP)
+		}
+	}
+	slices.Sort(localPodIPs)
+	localPodIPs = slices.Compact(localPodIPs)
+
 	// generate Rules
 	for _, policy := range secPolicies {
-
-		if strings.EqualFold(policy.Spec.Action, "Allow") {
-			hasAllowPolicy = true
-		}
 
 		policyName, _ := policy.Metadata["policyName"]
 
 		isPodPolicy := len(policy.Spec.Selector.Identities) > 0
 
+		// only host policies switch the host chains to the default posture
+		if !isPodPolicy && strings.EqualFold(policy.Spec.Action, "Allow") {
+			hasAllowPolicy = true
+		}
+
 		policyLevel := "pod"
 		if strings.EqualFold(policy.Spec.Level, "policy") {
 			policyLevel = "policy"
+		}
+
+		if isPodPolicy && policy.Spec.ApplyOnForward {
+			ne.Logger.Warnf("Policy %s uses 'applyOnForward' but targets pods — it is only applicable to host policies (nodeSelector) and will be ignored.", policyName)
+		}
+
+		// forwardRules copies a host rule to the FORWARD chains (traffic routed through the node,
+		// e.g. pods) when the policy sets applyOnForward. Only Block/Audit rules with a CIDR or a port:
+		// a rule with neither would match all forwarded traffic.
+		forwardRules := func(direction string, peers []tp.NetworkPeer, ports []tp.PortType, ifaces []string, action, limit, duration string, idx int) {
+			if isPodPolicy || !policy.Spec.ApplyOnForward || len(localPodIPs) == 0 {
+				return
+			}
+			hasCIDR := slices.ContainsFunc(peers, func(p tp.NetworkPeer) bool { return p.IPBlock != nil && p.IPBlock.CIDR != "" })
+			hasPort := slices.ContainsFunc(ports, func(p tp.PortType) bool { return p.Port != "" })
+			switch {
+			case limit != "" && duration != "":
+				ne.Logger.Warnf("Policy %s %s[%d]: quota rules are not applied to forwarded traffic.", policyName, strings.ToLower(direction), idx)
+			case !strings.EqualFold(action, "Block") && !strings.EqualFold(action, "Audit"):
+				ne.Logger.Warnf("Policy %s %s[%d]: only Block and Audit rules are applied to forwarded traffic.", policyName, strings.ToLower(direction), idx)
+			case !hasCIDR && !hasPort:
+				ne.Logger.Warnf("Policy %s %s[%d]: rules applied to forwarded traffic need a CIDR or a port.", policyName, strings.ToLower(direction), idx)
+			default:
+				newRules = append(newRules, generateRules(direction, peers, ports, ifaces, action, policyName, "", "", idx, &allQuotas, localPodIPs, false, "node")...)
+			}
 		}
 
 		// Edge case: level:Policy is meaningless on host policies (nodeSelector)
@@ -534,12 +634,18 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 			if ingress.Action != "" {
 				action = ingress.Action
 			}
-			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
-			newRules = append(newRules, rules...)
-
 			if isPodPolicy && (ingress.Limit == "" || ingress.Duration == "") {
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
+				continue
 			}
+			if len(ingress.From) > maxEntriesPerList || len(ingress.Ports) > maxEntriesPerList {
+				ne.Logger.Warnf("Policy %s ingress[%d] has %d CIDRs and %d ports, more than the limit of %d per list; the rule is not applied.", policyName, idx, len(ingress.From), len(ingress.Ports), maxEntriesPerList)
+				continue
+			}
+
+			rules := generateRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, policyName, ingress.Limit, ingress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
+			newRules = append(newRules, rules...)
+			forwardRules("Ingress", ingress.From, ingress.Ports, ingress.Interface, action, ingress.Limit, ingress.Duration, idx)
 
 			if ingress.Limit != "" && ingress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(ingress.Limit)
@@ -574,12 +680,18 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 			if egress.Action != "" {
 				action = egress.Action
 			}
-			rules := generateRules("Egress", egress.To, egress.Ports, egress.Interface, action, policyName, egress.Limit, egress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
-			newRules = append(newRules, rules...)
-
 			if isPodPolicy && (egress.Limit == "" || egress.Duration == "") {
 				ne.Logger.Warnf("Policy %s targets Pods but has no limit/duration.", policyName)
+				continue
 			}
+			if len(egress.To) > maxEntriesPerList || len(egress.Ports) > maxEntriesPerList {
+				ne.Logger.Warnf("Policy %s egress[%d] has %d CIDRs and %d ports, more than the limit of %d per list; the rule is not applied.", policyName, idx, len(egress.To), len(egress.Ports), maxEntriesPerList)
+				continue
+			}
+
+			rules := generateRules("Egress", egress.To, egress.Ports, egress.Interface, action, policyName, egress.Limit, egress.Duration, idx, &allQuotas, podIPs, isPodPolicy, policyLevel)
+			newRules = append(newRules, rules...)
+			forwardRules("Egress", egress.To, egress.Ports, egress.Interface, action, egress.Limit, egress.Duration, idx)
 
 			if egress.Limit != "" && egress.Duration != "" {
 				parsedLimit, err := parseLimitToNFT(egress.Limit)
@@ -662,9 +774,9 @@ func (ne *NetworkPolicyEnforcer) UpdateNetworkSecurityPolicies(secPolicies []tp.
 
 	ne.Rules = newRules
 
-	if err := ne.applyNFTables(hasAllowPolicy, allQuotas); err != nil {
+	if applied, err := ne.applyNFTables(hasAllowPolicy, allQuotas); err != nil {
 		ne.Logger.Errf("Failed to apply network policies: %v", err)
-	} else {
+	} else if applied {
 		for podName := range matchedPods {
 			ne.Logger.Printf("Successfully updated and applied network security rule for pod %s", podName)
 		}
@@ -759,7 +871,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 	}
 
 	logLevelStr := " host"
-	if isPodPolicy {
+	if isPodPolicy || policyLevel == "node" { // "node": host rule applied to forwarded traffic
 		logLevelStr = " " + policyLevel
 	}
 	logPrefix := policyName + " " + direction + " " + action + logLevelStr
@@ -823,9 +935,25 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		protoPorts[proto] = append(protoPorts[proto], finalPort)
 	}
 
+	// nodePodMatch gives a "node" rule (host rule on forwarded traffic) its direction:
+	// egress = from this node's pods, ingress = to them. The FORWARD hook has no direction itself.
+	nodePodMatch := func(addrFamily string, pods []string) []string {
+		if policyLevel != "node" || isPodPolicy || len(pods) == 0 {
+			return nil
+		}
+		dir := "daddr"
+		if direction == "Egress" {
+			dir = "saddr"
+		}
+		if len(pods) == 1 {
+			return []string{fmt.Sprintf("%s %s %s", addrFamily, dir, pods[0])}
+		}
+		return []string{fmt.Sprintf("%s %s { %s }", addrFamily, dir, strings.Join(pods, ", "))}
+	}
+
 	buildRule := func(tableFamily, addrFamily string, cidrs []string, pods []string) {
 		var chains []string
-		if isPodPolicy {
+		if isPodPolicy || policyLevel == "node" {
 			chains = []string{"FORWARD"}
 		} else {
 			if direction == "Ingress" {
@@ -932,6 +1060,8 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 				}
 			}
 
+			parts = append(parts, nodePodMatch(addrFamily, pods)...)
+
 			// CIDR (Peers) — use addrFamily prefix so it works in both ip and inet tables
 			if len(cidrs) > 0 {
 				dir := "saddr"
@@ -961,8 +1091,9 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 			return
 		}
 
-		// Build rule per protocol
-		for proto, ports := range protoPorts {
+		// Build rule per protocol (sorted, so rule order is the same on every call)
+		for _, proto := range slices.Sorted(maps.Keys(protoPorts)) {
+			ports := protoPorts[proto]
 			var parts []string
 
 			// Interface
@@ -978,6 +1109,8 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 					parts = append(parts, fmt.Sprintf("%s { %s }", op, strings.Join(ifaceSet, ", ")))
 				}
 			}
+
+			parts = append(parts, nodePodMatch(addrFamily, pods)...)
 
 			// CIDR (Peers) — use addrFamily prefix so it works in both ip and inet tables
 			if len(cidrs) > 0 {
@@ -1020,7 +1153,10 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 	skipV4 := !hasQuota && hasCIDRs && len(ipv4CIDRs) == 0
 	skipV6 := !hasQuota && hasCIDRs && len(ipv6CIDRs) == 0
 
-	if !skipV4 && (!isPodPolicy || len(podIPv4s) > 0) {
+	// pod rules and "node" rules need pods of the family
+	needsPods := isPodPolicy || policyLevel == "node"
+
+	if !skipV4 && (!needsPods || len(podIPv4s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table
 			buildRule("inet", "ip", ipv4CIDRs, podIPv4s)
@@ -1030,7 +1166,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		}
 	}
 
-	if !skipV6 && (!isPodPolicy || len(podIPv6s) > 0) {
+	if !skipV6 && (!needsPods || len(podIPv6s) > 0) {
 		if hasQuota || isPodPolicy {
 			// Pod rules (quota or not) go to inet table.
 			// For Host policies with quotas, we only compile the global quota once in the IPv4/inet block above,
@@ -1047,7 +1183,29 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 	return rules
 }
 
-func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []QuotaObj) error {
+// rulesEqual reports whether two rule sets are equal, including order,
+// since nft evaluates rules in a chain top to bottom.
+func rulesEqual(a, b []NetworkRule) bool {
+	return slices.Equal(a, b)
+}
+
+// quotasEqual reports whether two quota sets are equal, ignoring order and
+// duplicates (a policy-level quota is listed once per IP family of its pods).
+func quotasEqual(a, b []QuotaObj) bool {
+	toMap := func(qs []QuotaObj) map[string]string {
+		m := make(map[string]string, len(qs))
+		for _, q := range qs {
+			m[q.Name] = q.Limit
+		}
+		return m
+	}
+	return maps.Equal(toMap(a), toMap(b))
+}
+
+// applyNFTables applies the current rules via netlink (google/nftables). It returns
+// applied=false (and no error) when nothing changed since the last successful apply,
+// in which case nothing is sent to the kernel.
+func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []QuotaObj) (bool, error) {
 	chainPolicy := "accept"
 	if hasAllowPolicy {
 		if cfg.GlobalCfg.HostDefaultNetworkPosture == "audit" {
@@ -1055,6 +1213,20 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 		} else {
 			chainPolicy = "drop"
 		}
+	}
+
+	// Tables removed from outside (e.g. `nft flush ruleset`): forget the applied state, so everything
+	// is rebuilt below, including the quotas (their counters were lost with the table)
+	if ne.Initialized && !ne.tablesExist() {
+		ne.Logger.Warnf("nftables kubearmor tables were removed externally, re-applying all rules")
+		ne.Initialized = false
+		ne.ActiveQuotas = nil
+	}
+
+	// Nothing changed since the last successful apply: avoid re-applying
+	if ne.Initialized && chainPolicy == ne.ActiveChainPolicy &&
+		rulesEqual(ne.Rules, ne.ActiveRules) && quotasEqual(quotas, ne.ActiveQuotas) {
+		return false, nil
 	}
 
 	// 1. Compute Quota change
@@ -1085,186 +1257,520 @@ func (ne *NetworkPolicyEnforcer) applyNFTables(hasAllowPolicy bool, quotas []Quo
 		}
 	}
 
-	// 2. We still declaratively rebuild Host and Pod rules
-	var ipv4Input, ipv4Output, ipv6Input, ipv6Output, inetForward, inetInput, inetOutput []string
-	for _, r := range ne.Rules {
-		if r.TableFamily == "ip" {
-			if r.Chain == "INPUT" {
-				ipv4Input = append(ipv4Input, r.RuleContent)
-			} else {
-				ipv4Output = append(ipv4Output, r.RuleContent)
-			}
-		} else if r.TableFamily == "ip6" {
-			if r.Chain == "INPUT" {
-				ipv6Input = append(ipv6Input, r.RuleContent)
-			} else {
-				ipv6Output = append(ipv6Output, r.RuleContent)
-			}
-		} else if r.TableFamily == "inet" {
-			if r.Chain == "FORWARD" {
-				inetForward = append(inetForward, r.RuleContent)
-			} else if r.Chain == "INPUT" {
-				inetInput = append(inetInput, r.RuleContent)
-			} else {
-				inetOutput = append(inetOutput, r.RuleContent)
-			}
+	// 2. Convert all rules to expressions before queueing anything,
+	// so an invalid rule never leaves a partial batch on the connection
+	ipT := &nftables.Table{Family: nftables.TableFamilyIPv4, Name: "kubearmor"}
+	ip6T := &nftables.Table{Family: nftables.TableFamilyIPv6, Name: "kubearmor"}
+	inetT := &nftables.Table{Family: nftables.TableFamilyINet, Name: "kubearmor"}
+
+	hostPolicy := nftables.ChainPolicyAccept
+	if chainPolicy == "drop" {
+		hostPolicy = nftables.ChainPolicyDrop
+	}
+	podPolicy := nftables.ChainPolicyAccept
+
+	chains := map[string]*nftables.Chain{} // key: "<family> <chain>", e.g. "ip INPUT"
+	newChain := func(t *nftables.Table, family, name string, hook *nftables.ChainHook, prio int32, policy *nftables.ChainPolicy) *nftables.Chain {
+		ch := &nftables.Chain{Name: name, Table: t, Type: nftables.ChainTypeFilter, Hooknum: hook, Priority: nftables.ChainPriorityRef(nftables.ChainPriority(prio)), Policy: policy}
+		chains[family+" "+name] = ch
+		return ch
+	}
+	hostChains := []*nftables.Chain{
+		newChain(ipT, "ip", "INPUT", nftables.ChainHookInput, 0, &hostPolicy),
+		newChain(ipT, "ip", "OUTPUT", nftables.ChainHookOutput, 0, &hostPolicy),
+		newChain(ip6T, "ip6", "INPUT", nftables.ChainHookInput, 0, &hostPolicy),
+		newChain(ip6T, "ip6", "OUTPUT", nftables.ChainHookOutput, 0, &hostPolicy),
+	}
+	// FORWARD chains for host rules applied to forwarded traffic, created only when needed.
+	// Always policy accept: the host default posture must never apply to forwarded traffic.
+	nodePolicy := nftables.ChainPolicyAccept
+	for _, t := range []*nftables.Table{ipT, ip6T} {
+		family := "ip"
+		if t == ip6T {
+			family = "ip6"
+		}
+		if slices.ContainsFunc(ne.Rules, func(r NetworkRule) bool { return r.TableFamily == family && r.Chain == "FORWARD" }) {
+			hostChains = append(hostChains, newChain(t, family, "FORWARD", nftables.ChainHookForward, 0, &nodePolicy))
 		}
 	}
-
-	const nftTemplate = `
-# 1. Ensure tables exist
-add table ip kubearmor
-add table ip6 kubearmor
-add table inet kubearmor
-
-{{ if not .Initialized }}
-# 1a. First run: Wipe inet table to ensure a clean slate
-delete table inet kubearmor
-add table inet kubearmor
-{{ end }}
-
-# 2. Delete Host tables to cleanly rebuild them
-delete table ip kubearmor
-delete table ip6 kubearmor
-
-# 3. Create fresh Host tables
-add table ip kubearmor
-add table ip6 kubearmor
-
-# 4. Host Chains
-add chain ip kubearmor INPUT { type filter hook input priority 0; policy {{.ChainPolicy}}; }
-add chain ip kubearmor OUTPUT { type filter hook output priority 0; policy {{.ChainPolicy}}; }
-add chain ip6 kubearmor INPUT { type filter hook input priority 0; policy {{.ChainPolicy}}; }
-add chain ip6 kubearmor OUTPUT { type filter hook output priority 0; policy {{.ChainPolicy}}; }
-
-# 5. Pod Chains (they persist, so we ensure they exist)
-add chain inet kubearmor FORWARD { type filter hook forward priority 1; policy accept; }
-add chain inet kubearmor INPUT { type filter hook input priority 1; policy accept; }
-add chain inet kubearmor OUTPUT { type filter hook output priority 1; policy accept; }
-
-# 6. Flush Pod Chains
-flush chain inet kubearmor FORWARD
-flush chain inet kubearmor INPUT
-flush chain inet kubearmor OUTPUT
-
-add rule inet kubearmor INPUT  iifname "lo" accept
-add rule inet kubearmor OUTPUT oifname "lo" accept
-
-# 7. Apply Quota Deletions (Delta)
-{{- range .InetQuotasToDelete }}
-delete quota inet kubearmor {{.Name}}
-{{- end }}
-
-# 8. Apply Quota Additions (Delta)
-{{- range .InetQuotasToAdd }}
-add quota inet kubearmor {{.Name}} over {{.Limit}}
-{{- end }}
-
-# 9. Rebuild Pod Rules (Declarative)
-{{- range .InetForward }}
-add rule inet kubearmor FORWARD {{ . }}
-{{- end }}
-{{- range .InetInput }}
-add rule inet kubearmor INPUT {{ . }}
-{{- end }}
-{{- range .InetOutput }}
-add rule inet kubearmor OUTPUT {{ . }}
-{{- end }}
-
-# 10. Rebuild Host Rules
-table ip kubearmor {
-	chain INPUT {
-		iifname "lo" accept
-		ct state { established, related } accept
-		{{- range .IPv4Input }}
-		{{ . }}
-		{{- end }}
-	}
-	chain OUTPUT {
-		oifname "lo" accept
-		ct state { established, related } accept
-		{{- range .IPv4Output }}
-		{{ . }}
-		{{- end }}
-	}
-}
-
-table ip6 kubearmor {
-	chain INPUT {
-		iifname "lo" accept
-		ct state { established, related } accept
-		{{- range .IPv6Input }}
-		{{ . }}
-		{{- end }}
-	}
-	chain OUTPUT {
-		oifname "lo" accept
-		ct state { established, related } accept
-		{{- range .IPv6Output }}
-		{{ . }}
-		{{- end }}
-	}
-}
-`
-	data := struct {
-		Initialized        bool
-		ChainPolicy        string
-		InetQuotasToAdd    []QuotaObj
-		InetQuotasToDelete []QuotaObj
-		IPv4Input          []string
-		IPv4Output         []string
-		IPv6Input          []string
-		IPv6Output         []string
-		InetForward        []string
-		InetInput          []string
-		InetOutput         []string
-	}{
-		Initialized:        ne.Initialized,
-		ChainPolicy:        chainPolicy,
-		InetQuotasToAdd:    inetQuotasToAdd,
-		InetQuotasToDelete: inetQuotasToDelete,
-		IPv4Input:          ipv4Input,
-		IPv4Output:         ipv4Output,
-		IPv6Input:          ipv6Input,
-		IPv6Output:         ipv6Output,
-		InetForward:        inetForward,
-		InetInput:          inetInput,
-		InetOutput:         inetOutput,
+	podChains := []*nftables.Chain{
+		newChain(inetT, "inet", "FORWARD", nftables.ChainHookForward, 1, &podPolicy),
+		newChain(inetT, "inet", "INPUT", nftables.ChainHookInput, 1, &podPolicy),
+		newChain(inetT, "inet", "OUTPUT", nftables.ChainHookOutput, 1, &podPolicy),
 	}
 
-	// Update Delta Engine Cache
+	// static rules first (same as before), followed by the generated rules
+	type chainRule struct {
+		chain   *nftables.Chain
+		content string
+	}
+	ruleList := []chainRule{
+		{chains["inet INPUT"], `iifname "lo" accept`},
+		{chains["inet OUTPUT"], `oifname "lo" accept`},
+	}
+	for _, family := range []string{"ip", "ip6"} {
+		ruleList = append(ruleList,
+			chainRule{chains[family+" INPUT"], `iifname "lo" accept`},
+			chainRule{chains[family+" INPUT"], `ct state { established, related } accept`},
+			chainRule{chains[family+" OUTPUT"], `oifname "lo" accept`},
+			chainRule{chains[family+" OUTPUT"], `ct state { established, related } accept`},
+		)
+		if ch, ok := chains[family+" FORWARD"]; ok {
+			ruleList = append(ruleList, chainRule{ch, `ct state { established, related } accept`})
+		}
+	}
+	for _, r := range ne.Rules {
+		ch, ok := chains[r.TableFamily+" "+r.Chain]
+		if !ok {
+			return false, fmt.Errorf("unknown chain %s %s", r.TableFamily, r.Chain)
+		}
+		ruleList = append(ruleList, chainRule{ch, r.RuleContent})
+	}
+
+	type builtRule struct {
+		rule *nftables.Rule
+		sets []anonSet
+	}
+	var builtRules []builtRule
+	setID := uint32(0)
+	for _, r := range ruleList {
+		exprs, sets, err := nftRuleExprs(r.chain.Table, r.content, &setID)
+		if err != nil {
+			return false, fmt.Errorf("invalid rule %q: %w", r.content, err)
+		}
+		builtRules = append(builtRules, builtRule{&nftables.Rule{Table: r.chain.Table, Chain: r.chain, Exprs: exprs}, sets})
+	}
+
+	var quotaObjs []*nftables.QuotaObj
+	for _, q := range inetQuotasToAdd {
+		limit, err := strconv.ParseUint(strings.TrimSuffix(q.Limit, " bytes"), 10, 64)
+		if err != nil {
+			return false, fmt.Errorf("invalid quota limit %q: %w", q.Limit, err)
+		}
+		quotaObjs = append(quotaObjs, &nftables.QuotaObj{Table: inetT, Name: q.Name, Bytes: limit, Over: true})
+	}
+
+	// 3. Queue the batch (same steps as the previous nft script)
+	c := ne.nftConn
+	if c == nil {
+		return false, fmt.Errorf("nftables connection is not initialized")
+	}
+
+	// Ensure tables exist, so the deletes below never fail
+	c.AddTable(ipT)
+	c.AddTable(ip6T)
+	c.AddTable(inetT)
+
+	// First run: wipe inet table to ensure a clean slate
+	if !ne.Initialized {
+		c.DelTable(inetT)
+		c.AddTable(inetT)
+	}
+
+	// Delete and recreate host tables to cleanly rebuild them
+	c.DelTable(ipT)
+	c.DelTable(ip6T)
+	c.AddTable(ipT)
+	c.AddTable(ip6T)
+
+	// Host chains are new, pod chains persist (add is a no-op if they exist) and get flushed
+	for _, ch := range hostChains {
+		c.AddChain(ch)
+	}
+	for _, ch := range podChains {
+		c.AddChain(ch)
+		c.FlushChain(ch)
+	}
+
+	// Quota delta
+	for _, q := range inetQuotasToDelete {
+		c.DeleteObject(&nftables.QuotaObj{Table: inetT, Name: q.Name})
+	}
+	for _, q := range quotaObjs {
+		c.AddObj(q)
+	}
+
+	// Rules (with their anonymous sets)
+	for _, br := range builtRules {
+		for _, s := range br.sets {
+			if err := c.AddSet(s.set, s.elems); err != nil {
+				return false, err
+			}
+		}
+		c.AddRule(br.rule)
+	}
+
+	// 4. Send everything to the kernel in a single atomic transaction
+	if err := c.Flush(); err != nil {
+		return false, fmt.Errorf("nftables apply error: %w", err)
+	}
+
+	// Update Delta Engine Cache (only after a successful apply)
 	ne.ActiveRules = make([]NetworkRule, len(ne.Rules))
 	copy(ne.ActiveRules, ne.Rules)
 	ne.ActiveQuotas = make([]QuotaObj, len(quotas))
 	copy(ne.ActiveQuotas, quotas)
+	ne.ActiveChainPolicy = chainPolicy
 	ne.Initialized = true
 
-	t := template.Must(template.New("nft").Parse(nftTemplate))
+	return true, nil
+}
 
-	tmpFile, err := os.CreateTemp("", "ka-nft-rules-*.nft")
+// tablesExist reports whether the ip, ip6 and inet kubearmor tables all exist.
+// Without a connection, or if the tables can't be listed, they are assumed to exist.
+func (ne *NetworkPolicyEnforcer) tablesExist() bool {
+	if ne.nftConn == nil {
+		return true
+	}
+	tables, err := ne.nftConn.ListTables()
 	if err != nil {
-		return err
+		ne.Logger.Warnf("failed to list nftables tables: %v", err)
+		return true
 	}
-	defer os.Remove(tmpFile.Name())
-
-	if err := t.Execute(tmpFile, data); err != nil {
-		if closeError := tmpFile.Close(); closeError != nil {
-			return closeError
+	found := 0
+	for _, t := range tables {
+		if t.Name == "kubearmor" && (t.Family == nftables.TableFamilyIPv4 || t.Family == nftables.TableFamilyIPv6 || t.Family == nftables.TableFamilyINet) {
+			found++
 		}
-		return err
+	}
+	return found == 3
+}
+
+// anonSet is an anonymous set (e.g. `{ 80, 443 }`) used by a rule
+type anonSet struct {
+	set   *nftables.Set
+	elems []nftables.SetElement
+}
+
+// valRange is an inclusive [from, to] range of big-endian values;
+// mask is set for prefixes (CIDRs, "eth*") so they are matched like nft does
+type valRange struct {
+	from, to, mask []byte
+}
+
+// tokenizeNFTRule splits a rule string into tokens; quoted strings and braces are single tokens
+func tokenizeNFTRule(s string) []string {
+	var toks []string
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == ' ' || c == ',':
+			i++
+		case c == '{' || c == '}':
+			toks = append(toks, string(c))
+			i++
+		case c == '"':
+			j := i + 1
+			for ; j < len(s) && s[j] != '"'; j++ {
+				if s[j] == '\\' {
+					j++ // skip escaped char
+				}
+			}
+			j = min(j+1, len(s))
+			toks = append(toks, s[i:j])
+			i = j
+		default:
+			j := i
+			for j < len(s) && !strings.ContainsRune(" ,{}\"", rune(s[j])) {
+				j++
+			}
+			toks = append(toks, s[i:j])
+			i = j
+		}
+	}
+	return toks
+}
+
+// nftRuleExprs converts a rule string (as built by generateRules, e.g.
+// `ip saddr 10.0.0.1 tcp dport { 80, 443 } log prefix "x" group 0 drop`)
+// into nftables expressions, plus any anonymous sets the rule needs.
+func nftRuleExprs(t *nftables.Table, rule string, setID *uint32) ([]expr.Any, []anonSet, error) {
+	toks := tokenizeNFTRule(rule)
+	i := 0
+	next := func() string {
+		if i >= len(toks) {
+			return ""
+		}
+		i++
+		return toks[i-1]
+	}
+	// values reads a single value or a `{ a, b }` list
+	values := func() []string {
+		v := next()
+		if v == "" {
+			return nil // missing value
+		}
+		if v != "{" {
+			return []string{v}
+		}
+		var vals []string
+		for v = next(); v != "}" && v != ""; v = next() {
+			vals = append(vals, v)
+		}
+		return vals
 	}
 
-	if err := tmpFile.Close(); err != nil {
-		return err
+	var exprs []expr.Any
+	var sets []anonSet
+
+	// addSet adds an anonymous interval set and a lookup of register 1 in it.
+	// IDs/names are set here so the lookup can reference the set within the same batch
+	addSet := func(keyType nftables.SetDatatype, elems []nftables.SetElement) {
+		*setID++
+		s := &nftables.Set{Table: t, ID: *setID, Name: "__set%d", Anonymous: true, Constant: true, Interval: true, KeyType: keyType}
+		sets = append(sets, anonSet{set: s, elems: elems})
+		exprs = append(exprs, &expr.Lookup{SourceRegister: 1, SetName: s.Name, SetID: s.ID})
 	}
 
-	// Apply using nft -f
-	cmd := exec.Command("nft", "-f", tmpFile.Name()) // #nosec G204
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("nft apply error: %v\nnft apply output: %s", err, string(output))
+	// match loads a value into register 1 and compares it against vals:
+	// one value -> cmp/range, multiple values -> anonymous interval set lookup
+	match := func(load []expr.Any, keyType nftables.SetDatatype, vals []string, parse func(string) (valRange, error)) error {
+		var ranges []valRange
+		for _, v := range vals {
+			r, err := parse(v)
+			if err != nil {
+				return err
+			}
+			if bytes.Compare(r.from, r.to) > 0 {
+				return fmt.Errorf("invalid range %q", v)
+			}
+			ranges = append(ranges, r)
+		}
+		if len(ranges) == 0 {
+			return fmt.Errorf("missing value")
+		}
+		exprs = append(exprs, load...)
+		if len(ranges) > 1 {
+			addSet(keyType, intervalElems(ranges))
+			return nil
+		}
+		r := ranges[0]
+		switch {
+		case bytes.Equal(r.from, r.to):
+			exprs = append(exprs, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: r.from})
+		case r.mask != nil && keyType == nftables.TypeIFName:
+			// "eth*": compare only the name prefix
+			exprs = append(exprs, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: bytes.TrimRight(r.from, "\x00")})
+		case r.mask != nil:
+			exprs = append(exprs,
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: uint32(len(r.mask)), Mask: r.mask, Xor: make([]byte, len(r.mask))},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: r.from})
+		default:
+			exprs = append(exprs, &expr.Range{Op: expr.CmpOpEq, Register: 1, FromData: r.from, ToData: r.to})
+		}
+		return nil
 	}
 
-	return nil
+	for i < len(toks) {
+		var err error
+		switch tok := next(); tok {
+		case "iifname", "oifname":
+			key := expr.MetaKeyIIFNAME
+			if tok == "oifname" {
+				key = expr.MetaKeyOIFNAME
+			}
+			vals := values()
+			if slices.Contains(vals, `"*"`) {
+				// "*" matches every interface, so skip the match (an empty prefix is rejected by the kernel)
+				break
+			}
+			err = match([]expr.Any{&expr.Meta{Key: key, Register: 1}}, nftables.TypeIFName, vals, parseIfname)
+
+		case "ip", "ip6":
+			// saddr offset/len within the IPv4/IPv6 header; daddr follows saddr
+			size, offset, proto, keyType := 4, uint32(12), byte(unix.NFPROTO_IPV4), nftables.TypeIPAddr
+			if tok == "ip6" {
+				size, offset, proto, keyType = 16, 8, unix.NFPROTO_IPV6, nftables.TypeIP6Addr
+			}
+			switch dir := next(); dir {
+			case "saddr":
+			case "daddr":
+				offset += uint32(size)
+			default:
+				return nil, nil, fmt.Errorf("unsupported %s selector %q", tok, dir)
+			}
+			load := []expr.Any{
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: uint32(size)},
+			}
+			err = match(load, keyType, values(), func(v string) (valRange, error) { return parseAddr(v, size) })
+
+		case "tcp", "udp", "sctp":
+			proto := map[string]byte{"tcp": unix.IPPROTO_TCP, "udp": unix.IPPROTO_UDP, "sctp": unix.IPPROTO_SCTP}[tok]
+			if sel := next(); sel != "dport" {
+				return nil, nil, fmt.Errorf("unsupported %s selector %q", tok, sel)
+			}
+			load := []expr.Any{
+				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2}, // dport
+			}
+			err = match(load, nftables.TypeInetService, values(), func(v string) (valRange, error) { return parsePort(tok, v) })
+
+		case "ct":
+			// only `ct state { established, related }` is used
+			if sel := next(); sel != "state" {
+				return nil, nil, fmt.Errorf("unsupported ct selector %q", sel)
+			}
+			// matched as a bitmask: (state & bits) != 0
+			states := map[string]uint32{"established": expr.CtStateBitESTABLISHED, "related": expr.CtStateBitRELATED}
+			var bits uint32
+			for _, v := range values() {
+				bit, ok := states[v]
+				if !ok {
+					return nil, nil, fmt.Errorf("unsupported ct state %q", v)
+				}
+				bits |= bit
+			}
+			exprs = append(exprs,
+				&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(bits), Xor: make([]byte, 4)},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+			)
+
+		case "quota":
+			// `quota name "<name>"` references a named quota object
+			if next() != "name" {
+				return nil, nil, fmt.Errorf("expected quota name")
+			}
+			var name string
+			if name, err = strconv.Unquote(next()); err == nil {
+				exprs = append(exprs, &expr.Objref{Type: unix.NFT_OBJECT_QUOTA, Name: name})
+			}
+
+		case "log":
+			// `log prefix "<prefix>" group <n>`
+			var prefix string
+			var group uint64
+			if next() != "prefix" {
+				return nil, nil, fmt.Errorf("expected log prefix")
+			}
+			if prefix, err = strconv.Unquote(next()); err != nil {
+				break
+			}
+			if next() != "group" {
+				return nil, nil, fmt.Errorf("expected log group")
+			}
+			if group, err = strconv.ParseUint(next(), 10, 16); err != nil {
+				break
+			}
+			exprs = append(exprs, &expr.Log{Key: 1<<unix.NFTA_LOG_PREFIX | 1<<unix.NFTA_LOG_GROUP, Group: uint16(group), Data: []byte(prefix)})
+
+		case "accept":
+			exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictAccept})
+		case "drop":
+			exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
+		default:
+			return nil, nil, fmt.Errorf("unsupported token %q", tok)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return exprs, sets, nil
+}
+
+// parseAddr parses an IP or CIDR into an inclusive address range
+func parseAddr(v string, size int) (valRange, error) {
+	if !strings.Contains(v, "/") {
+		v = fmt.Sprintf("%s/%d", v, size*8)
+	}
+	_, n, err := net.ParseCIDR(v)
+	if err != nil {
+		return valRange{}, err
+	}
+	if len(n.IP) != size {
+		return valRange{}, fmt.Errorf("address family mismatch for %q", v)
+	}
+	to := make([]byte, size)
+	for i := range to {
+		to[i] = n.IP[i] | ^n.Mask[i]
+	}
+	return valRange{from: n.IP, to: to, mask: n.Mask}, nil
+}
+
+// parsePort parses a port, a port range ("80-90") or a service name
+func parsePort(proto, v string) (valRange, error) {
+	lookup := func(s string) ([]byte, error) {
+		p, err := net.LookupPort(proto, s) // numbers, or names from /etc/services (like nft)
+		if err != nil {
+			return nil, err
+		}
+		return binaryutil.BigEndian.PutUint16(uint16(p)), nil
+	}
+	if lo, hi, ok := strings.Cut(v, "-"); ok {
+		from, err1 := lookup(lo)
+		to, err2 := lookup(hi)
+		if err1 == nil && err2 == nil {
+			return valRange{from: from, to: to}, nil
+		}
+	}
+	p, err := lookup(v)
+	return valRange{from: p, to: p}, err
+}
+
+// parseIfname parses a quoted interface name; a trailing '*' matches by prefix (like nft)
+func parseIfname(v string) (valRange, error) {
+	name, err := strconv.Unquote(v)
+	if err != nil {
+		return valRange{}, err
+	}
+	if len(name) >= unix.IFNAMSIZ {
+		return valRange{}, fmt.Errorf("interface name %q too long", name)
+	}
+	prefix, wildcard := strings.CutSuffix(name, "*")
+	from, to := make([]byte, unix.IFNAMSIZ), make([]byte, unix.IFNAMSIZ)
+	copy(from, prefix)
+	copy(to, prefix)
+	if !wildcard {
+		return valRange{from: from, to: to}, nil
+	}
+	mask := make([]byte, unix.IFNAMSIZ)
+	for i := range to {
+		if i < len(prefix) {
+			mask[i] = 0xff
+		} else {
+			to[i] = 0xff
+		}
+	}
+	return valRange{from: from, to: to, mask: mask}, nil
+}
+
+// intervalElems converts ranges into interval set elements, merging overlaps (the kernel rejects them)
+func intervalElems(ranges []valRange) []nftables.SetElement {
+	sort.Slice(ranges, func(i, j int) bool { return bytes.Compare(ranges[i].from, ranges[j].from) < 0 })
+	var elems []nftables.SetElement
+	for i := 0; i < len(ranges); i++ {
+		from, to := ranges[i].from, ranges[i].to
+		for i+1 < len(ranges) {
+			end, overflow := nextKey(to)
+			if !overflow && bytes.Compare(ranges[i+1].from, end) > 0 {
+				break
+			}
+			if bytes.Compare(ranges[i+1].to, to) > 0 {
+				to = ranges[i+1].to
+			}
+			i++
+		}
+		elems = append(elems, nftables.SetElement{Key: from})
+		// interval end is exclusive; omitted when the range reaches the max value
+		if end, overflow := nextKey(to); !overflow {
+			elems = append(elems, nftables.SetElement{Key: end, IntervalEnd: true})
+		}
+	}
+	return elems
+}
+
+// nextKey returns b+1 (big-endian) and whether it overflowed
+func nextKey(b []byte) ([]byte, bool) {
+	out := append([]byte(nil), b...)
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i]++
+		if out[i] != 0 {
+			return out, false
+		}
+	}
+	return out, true
 }
 
 func (ne *NetworkPolicyEnforcer) setupQuotaTimer(quotaName string, durationSeconds uint32) {
@@ -1293,8 +1799,15 @@ func (ne *NetworkPolicyEnforcer) setupQuotaTimer(quotaName string, durationSecon
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				// Reset the quota counter
-				if err := exec.Command("nft", "reset", "quota", "inet", "kubearmor", quotaName).Run(); err != nil { // #nosec G204
+				// Reset the quota counter (RulesLock serializes use of the shared netlink connection)
+				ne.RulesLock.Lock()
+				if ctx.Err() != nil { // cancelled while waiting for the lock, e.g. on shutdown
+					ne.RulesLock.Unlock()
+					return
+				}
+				_, err := ne.nftConn.ResetObject(&nftables.QuotaObj{Table: &nftables.Table{Family: nftables.TableFamilyINet, Name: "kubearmor"}, Name: quotaName})
+				ne.RulesLock.Unlock()
+				if err != nil {
 					ne.Logger.Warnf("failed to reset nftables quota %s: %v", quotaName, err)
 				}
 				// Pre-gather all sanitized pod IPs
@@ -1391,11 +1904,22 @@ func (ne *NetworkPolicyEnforcer) DestroyNetworkPolicyEnforcer() error {
 		ne.cancelNflog()
 	}
 
-	// cleanup nftables tables
-	for _, family := range []string{"ip", "ip6", "inet"} {
-		cmd := exec.Command("nft", "delete", "table", family, "kubearmor") // #nosec G204
-		_ = cmd.Run()                                                      // Ignore error if table doesn't exist
+	// cleanup nftables tables and close the lasting connection
+	ne.RulesLock.Lock()
+	if ne.nftConn != nil {
+		for _, family := range []nftables.TableFamily{nftables.TableFamilyIPv4, nftables.TableFamilyIPv6, nftables.TableFamilyINet} {
+			t := &nftables.Table{Family: family, Name: "kubearmor"}
+			ne.nftConn.AddTable(t) // add first, so the delete doesn't fail if the table doesn't exist
+			ne.nftConn.DelTable(t)
+		}
+		if err := ne.nftConn.Flush(); err != nil {
+			ne.Logger.Warnf("failed to delete nftables tables: %v", err)
+		}
+		if err := ne.nftConn.CloseLasting(); err != nil {
+			ne.Logger.Warnf("failed to close nftables connection: %v", err)
+		}
 	}
+	ne.RulesLock.Unlock()
 
 	ne = nil
 	return nil

@@ -41,6 +41,7 @@ spec:
       endPort: [port number]
 
   action: [Audit|Allow|Block]
+  applyOnForward: [true|false]             # --> optional
 ```
 
 ## Policy Spec Description
@@ -130,6 +131,10 @@ Now, we will briefly explain how to define a host security policy.
       endPort: [port number]
   ```
 
+  > **Note:** `from`, `iface` and `ports` in one entry must all match. If `from` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
+
+  > **Note:** `from` can list at most 1000 CIDRs and `ports` at most 1000 ports per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries, or use `endPort` for a range of ports.
+
 * Egress
 
   Similarly in the Egress section, there are three types of matches: to, iface and ports. You can define destination IP address ranges (IPv4 and IPv6) using the to. A list of network interfaces can be defined using iface. Destination port and protocol can be defined using ports. Port (string) can be defined using name or number, protocol using name and an optional endPort can be defined to specify a port range (from port to endPort).
@@ -146,6 +151,10 @@ Now, we will briefly explain how to define a host security policy.
       endPort: [port number]
   ```
 
+  > **Note:** `to`, `iface` and `ports` in one entry must all match. If `to` lists only IPv4 (or only IPv6) CIDRs, the entry does not match traffic of the other IP family.
+
+  > **Note:** `to` can list at most 1000 CIDRs and `ports` at most 1000 ports per entry. Kubernetes rejects a policy with more, and KubeArmor skips such an entry with a warning, e.g. for policies applied without Kubernetes. Split larger lists across several entries, or use `endPort` for a range of ports.
+
 * Action
 
   The action could be Audit, Allow or Block.
@@ -153,6 +162,39 @@ Now, we will briefly explain how to define a host security policy.
   ```text
     action: [Allow|Audit|Block]
   ```
+
+* ApplyOnForward
+
+  By default, host policy rules apply only to the node's own traffic. Pods have their own network namespace, so their traffic is forwarded through the node and does not pass the host rules. With `applyOnForward: true`, the Block and Audit rules of the policy are also applied to the forwarded traffic of the pods on the node: egress rules to traffic from these pods, ingress rules to traffic to them.
+
+  ```text
+    applyOnForward: [true|false]
+  ```
+
+  ```yaml
+  apiVersion: security.kubearmor.com/v1
+  kind: KubeArmorNetworkPolicy
+  metadata:
+    name: block-metadata-for-node
+  spec:
+    nodeSelector:
+      matchLabels:
+        kubernetes.io/hostname: node-1
+    applyOnForward: true
+    action: Block
+    egress:
+    - to:
+      - ipBlock:
+          cidr: 169.254.169.254/32
+  ```
+
+  * Only host policies (`nodeSelector`) support it; it is ignored with a warning on pod policies (`selector`).
+  * Only Block and Audit rules with a CIDR or a port are applied to forwarded traffic. Allow rules, quota rules and rules with neither a CIDR nor a port are skipped with a warning. The default posture does not apply to forwarded traffic.
+  * A port-only rule also matches traffic inside the cluster, e.g. blocking port 53 breaks DNS for the pods. Add `to`/`from` CIDRs to limit a rule to external addresses.
+  * Rules for forwarded traffic use the level `node` in their log prefix, e.g. `block-metadata-for-node Egress Block node`. Their alerts show the pod that sent (egress) or received (ingress) the packet.
+  * hostNetwork pods use the node's network, so their traffic is host traffic and is matched by the host rules, not as pod traffic.
+
+  > **Note:** `applyOnForward` needs pod traffic to pass through the host's netfilter (nftables) forward hook. With CNIs that route pod traffic around netfilter, e.g. Cilium with eBPF host routing, it has no effect.
 
 * Per-rule Overrides
 

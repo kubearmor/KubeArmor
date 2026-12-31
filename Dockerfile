@@ -65,7 +65,7 @@ RUN CGO_ENABLED=0 go test -covermode=atomic -coverpkg=./... -c . -o kubearmor-te
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS kubearmor
 
 RUN apk upgrade --no-cache && \
-    apk add --no-cache apparmor apparmor-utils bash nftables
+    apk add --no-cache apparmor apparmor-utils bash
 
 COPY --from=builder /usr/src/KubeArmor/KubeArmor/kubearmor /KubeArmor/kubearmor
 COPY --from=builder /usr/src/KubeArmor/BPF/*.o /opt/kubearmor/BPF/
@@ -106,7 +106,7 @@ LABEL name="kubearmor" \
                   at the system level."
 
 RUN microdnf -y update && \
-    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils procps libcap nftables && \
+    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils procps libcap && \
     microdnf clean all
 
 RUN groupadd --gid 1000 default \
@@ -143,7 +143,7 @@ LABEL name="kubearmor" \
                   at the system level."
 
 RUN microdnf -y update && \
-    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils procps libcap nftables && \
+    microdnf -y install --nodocs --setopt=install_weak_deps=0 --setopt=keepcache=0 shadow-utils procps libcap && \
     microdnf clean all
 
 RUN groupadd --gid 1000 default \

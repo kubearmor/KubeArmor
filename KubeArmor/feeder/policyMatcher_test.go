@@ -207,3 +207,39 @@ func TestUpdateMatchedPolicyFromSourcePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateMatchedPolicyNetworkFirewallMetadata(t *testing.T) {
+	fd := newHostPolicyFeeder(t, nil, tp.DefaultPosture{})
+	fd.UpdateNetworkSecurityPolicies("ADDED", []tp.NetworkSecurityPolicy{{
+		Metadata: map[string]string{"policyName": "net"},
+		Spec: tp.NetworkSecuritySpec{
+			Egress: []tp.EgressType{{Severity: 8, Tags: []string{"network"}, Message: "blocked egress", Action: "Block"}},
+		},
+	}})
+
+	tests := []struct {
+		name     string
+		resource string
+		pod      bool
+		wantType string
+	}{
+		{name: "host alert", resource: "net Egress Block host", wantType: "MatchedHostPolicy"},
+		{name: "forwarded traffic alert with pod metadata", resource: "net Egress Block node", pod: true, wantType: "MatchedPolicy"},
+		{name: "pod quota alert with pod metadata", resource: "net Egress Block pod 5MB", pod: true, wantType: "MatchedPolicy"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			log := tp.Log{Operation: "NetworkFirewall", Resource: tt.resource, Result: "Permission denied", Type: "MatchedPolicy", PolicyName: "net", Action: "Block"}
+			if tt.pod {
+				log.NamespaceName, log.PodName, log.ContainerID = "default", "app-1", "abc"
+			}
+
+			got := fd.UpdateMatchedPolicy(log)
+			if got.Severity != "8" || got.Tags != "network" || got.Message != "blocked egress" || got.Type != tt.wantType {
+				t.Errorf("got Severity=%q Tags=%q Message=%q Type=%q, want 8, network, blocked egress, %s",
+					got.Severity, got.Tags, got.Message, got.Type, tt.wantType)
+			}
+		})
+	}
+}
