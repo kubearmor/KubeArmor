@@ -1104,7 +1104,7 @@ Adversaries can potentially use information related to services, remote hosts, a
 ## Policy
 ### Discovery tools
 ```yaml
-Version: security.kubearmor.com/v1
+apiVersion: security.kubearmor.com/v1
 kind: KubeArmorPolicy
 metadata:
   name: harden-dvwa-web-network-service-scanning
