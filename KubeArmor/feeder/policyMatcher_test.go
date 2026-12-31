@@ -60,6 +60,33 @@ func hostPolicy(name string, dirs []tp.FileDirectoryType, protocols []tp.Network
 	}
 }
 
+func TestUpdateMatchedPolicyAuditedHostProcessPattern(t *testing.T) {
+	policy := tp.HostSecurityPolicy{
+		Metadata: map[string]string{"policyName": "block-sleep"},
+		Spec: tp.HostSecuritySpec{
+			Process: tp.ProcessType{MatchPatterns: []tp.ProcessPatternType{
+				{Pattern: "/usr/bin/sleep", Action: "Block"},
+			}},
+		},
+	}
+	fd := newHostPolicyFeeder(t, nil, tp.DefaultPosture{})
+	fd.Node.PolicyEnabled = tp.KubeArmorPolicyAudited
+	fd.UpdateHostSecurityPolicies("ADDED", []tp.HostSecurityPolicy{policy})
+
+	got := fd.UpdateMatchedPolicy(tp.Log{
+		Operation: "Process",
+		Source:    "/usr/bin/bash",
+		Resource:  "/usr/bin/sleep",
+		Data:      "syscall=SYS_EXECVE",
+		Result:    "Passed",
+	})
+
+	if got.PolicyName != "block-sleep" || got.Action != "Audit (Block)" {
+		t.Errorf("got PolicyName=%q Action=%q, want PolicyName=%q Action=%q",
+			got.PolicyName, got.Action, "block-sleep", "Audit (Block)")
+	}
+}
+
 func fileLog(proc, resource, flags, result, tty string) tp.Log {
 	return tp.Log{
 		Operation:         "File",
