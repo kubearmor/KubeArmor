@@ -13,6 +13,7 @@ import (
 
 	cfg "github.com/kubearmor/KubeArmor/KubeArmor/config"
 	tp "github.com/kubearmor/KubeArmor/KubeArmor/types"
+	secv1 "github.com/kubearmor/KubeArmor/pkg/KubeArmorController/api/security.kubearmor.com/v1"
 )
 
 // ======================= //
@@ -430,6 +431,27 @@ func (fd *Feeder) newMatchPolicy(policyEnabled int, policyName, src string, mp a
 	return match
 }
 
+// isMonitoredSyscall reports whether the eBPF system monitor emits syscall
+// events for the given syscall. The list lives in the controller API package
+// so the controller (policy status) and the feeder (warnings) never drift.
+func isMonitoredSyscall(syscallName string) bool {
+	return secv1.IsMonitoredSyscall(syscallName)
+}
+
+func (fd *Feeder) warnUnmonitoredSyscalls(policyName string, syscalls []string, warned map[string]struct{}) {
+	for _, name := range syscalls {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" || isMonitoredSyscall(key) {
+			continue
+		}
+		if _, seen := warned[key]; seen {
+			continue
+		}
+		warned[key] = struct{}{}
+		fd.Warnf("Policy %s references syscall %q which is not monitored by the eBPF system monitor and will not generate syscall alerts", policyName, name)
+	}
+}
+
 // sortFromSourceFirst moves process, file, network and capabilities rules with fromSource ahead of the
 // global rules, keeping the order otherwise. The enforcers check rules scoped to the source of an event
 // before the global ones, so UpdateMatchedPolicy evaluates them in the same order and a global rule
@@ -700,11 +722,14 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			}
 		}
 
+		warnedSyscalls := make(map[string]struct{})
+
 		// MatchSyscalls
 		for _, syscallRule := range secPolicy.Spec.Syscalls.MatchSyscalls {
 			if len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchType{
 				Tags:     syscallRule.Tags,
@@ -752,6 +777,7 @@ func (fd *Feeder) UpdateSecurityPolicies(action string, endPoint tp.EndPoint) {
 			if len(syscallRule.Path) == 0 || len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchPathType{
 				Tags:     syscallRule.Tags,
@@ -1072,11 +1098,14 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			}
 		}
 
+		warnedSyscalls := make(map[string]struct{})
+
 		// MatchSyscalls
 		for _, syscallRule := range secPolicy.Spec.Syscalls.MatchSyscalls {
 			if len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchType{
 				Tags:     syscallRule.Tags,
@@ -1124,6 +1153,7 @@ func (fd *Feeder) UpdateHostSecurityPolicies(action string, secPolicies []tp.Hos
 			if len(syscallRule.Path) == 0 || len(syscallRule.Syscalls) == 0 {
 				continue
 			}
+			fd.warnUnmonitoredSyscalls(policyName, syscallRule.Syscalls, warnedSyscalls)
 			fromSource := ""
 			syscall := tp.SyscallMatchPathType{
 				Tags:     syscallRule.Tags,

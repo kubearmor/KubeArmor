@@ -2431,6 +2431,10 @@ func (dm *KubeArmorDaemon) WatchSecurityPolicies(timeout time.Duration) cache.In
 			},
 			UpdateFunc: func(oldObj, newObj any) {
 				if policy, ok := newObj.(*ksp.KubeArmorPolicy); ok {
+					// skip status-only/metadata-only updates; only spec changes bump generation
+					if oldPolicy, ok := oldObj.(*ksp.KubeArmorPolicy); ok && oldPolicy.Generation > 0 && oldPolicy.Generation == policy.Generation {
+						return
+					}
 					secPolicy, err := dm.CreateSecurityPolicy(KubeArmorPolicy, *policy)
 					if err != nil {
 						return
@@ -2538,6 +2542,10 @@ func (dm *KubeArmorDaemon) WatchClusterSecurityPolicies(timeout time.Duration) c
 			},
 			UpdateFunc: func(oldObj, newObj any) {
 				if policy, ok := newObj.(*ksp.KubeArmorClusterPolicy); ok {
+					// skip status-only/metadata-only updates; only spec changes bump generation
+					if oldPolicy, ok := oldObj.(*ksp.KubeArmorClusterPolicy); ok && oldPolicy.Generation > 0 && oldPolicy.Generation == policy.Generation {
+						return
+					}
 					secPolicy, err := dm.CreateSecurityPolicy(KubeArmorClusterPolicy, *policy)
 					if err != nil {
 						return
@@ -3222,6 +3230,10 @@ func (dm *KubeArmorDaemon) WatchHostSecurityPolicies(timeout time.Duration) cach
 			},
 			UpdateFunc: func(oldObj, newObj any) {
 				if policy, ok := newObj.(*ksp.KubeArmorHostPolicy); ok {
+					// skip status-only/metadata-only updates; only spec changes bump generation
+					if oldPolicy, ok := oldObj.(*ksp.KubeArmorHostPolicy); ok && oldPolicy.Generation > 0 && oldPolicy.Generation == policy.Generation {
+						return
+					}
 					secPolicy, err := dm.CreateHostSecurityPolicy(*policy)
 					if err != nil {
 						return
