@@ -1470,7 +1470,8 @@ func (fd *Feeder) UpdateMatchedPolicy(log tp.Log) tp.Log {
 
 		key := cfg.GlobalCfg.Host
 
-		if log.NamespaceName != "" && log.PodName != "" {
+		// network policies are stored under the node, also when the alert carries pod metadata
+		if log.NamespaceName != "" && log.PodName != "" && log.Operation != "NetworkFirewall" {
 			key = log.NamespaceName + "_" + log.PodName
 		}
 

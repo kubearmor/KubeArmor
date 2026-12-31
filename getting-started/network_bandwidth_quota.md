@@ -53,7 +53,7 @@ Resource: EGRESS
 Operation: NetworkFirewall
 Action: Block
 Data: SourceIP=10.42.0.233 SourcePort=0 DestinationIP=8.8.8.8 DestinationPort=0 Protocol=ICMP QuotaLevel=pod QuotaLimit=2MB
-EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLevel:pod QuotaLimit:2MB SourceIP:10.42.0.233 SourcePort=0]
+EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLevel:pod QuotaLimit:2MB SourceIP:10.42.0.233 SourcePort:0]
 Enforcer: NetworkPolicyEnforcer
 Result: Permission denied
 ExecEvent: map[]
@@ -109,7 +109,7 @@ Resource: EGRESS
 Operation: NetworkFirewall
 Action: Block
 Data: SourceIP=10.42.0.233 SourcePort=0 DestinationIP=8.8.8.8 DestinationPort=0 Protocol=ICMP QuotaLevel=policy QuotaLimit=2MB
-EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLevel:policy QuotaLimit:2MB SourceIP:10.42.0.233 SourcePort=0]
+EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLevel:policy QuotaLimit:2MB SourceIP:10.42.0.233 SourcePort:0]
 Enforcer: NetworkPolicyEnforcer
 Result: Permission denied
 ExecEvent: map[]
@@ -125,7 +125,7 @@ UID: 0
 <summary><b>3. Host-Level Quota Policy (Global Node Limits)</b></summary>
 
 *   **Identification**: Automatically detected if the policy defines a `nodeSelector` (targeting standard host-level/global rules on the Node itself) rather than a pod `selector`.
-*   **Behavior**: Applies bandwidth limits globally to the host node. Since it operates directly in the host namespace, it does not use or reference container-specific levels (no `QuotaLevel=pod` or `QuotaLevel=policy` is printed or logged).
+*   **Behavior**: Applies bandwidth limits globally to the host node. Since it operates directly in the host namespace, alerts report `QuotaLevel=host` instead of the container-specific `pod` or `policy` levels.
 *   **Use Case**: Prevent host nodes from exceeding a specific data transfer threshold for audit or rate-limiting purposes.
 
 **Host Policy Example:**
@@ -145,7 +145,7 @@ spec:
 ```
 
 **Corresponding Telemetry Alert Log:**
-When the 4MB limit is crossed on the host, KubeArmor generates a telemetry alert showing only the **`QuotaLimit=4MB`** (with no pod or policy levels, as host policies are node-wide):
+When the 4MB limit is crossed on the host, KubeArmor generates a telemetry alert showing that the enforcement **`QuotaLevel` is set to `host`** (host policies are node-wide):
 
 ```text
 == Alert / 2026-05-25 04:50:02.614033 ==
@@ -156,8 +156,8 @@ PolicyName: host-egress-quota
 Resource: EGRESS
 Operation: NetworkFirewall
 Action: Audit
-Data: SourceIP=192.168.1.16 SourcePort=0 DestinationIP=8.8.8.8 DestinationPort=0 Protocol=ICMP QuotaLimit=4MB
-EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLimit:4MB SourceIP:192.168.1.16 SourcePort=0]
+Data: SourceIP=192.168.1.16 SourcePort=0 DestinationIP=8.8.8.8 DestinationPort=0 Protocol=ICMP QuotaLevel=host QuotaLimit=4MB
+EventData: map[DestinationIP:8.8.8.8 DestinationPort:0 Protocol:ICMP QuotaLevel:host QuotaLimit:4MB SourceIP:192.168.1.16 SourcePort:0]
 Enforcer: NetworkPolicyEnforcer
 Result: Passed
 ExecEvent: map[]
@@ -167,18 +167,18 @@ UID: 0
 ```
 
 **Under-the-Hood generated nftables rule at Host Level:**
-When this host-level policy is applied, KubeArmor automatically generates and installs raw kernel-enforced `nftables` rules directly inside the host node's default network chains. It creates a named quota in the global `inet` table and hooks the action inside the host `OUTPUT` filter chain:
+When this host-level policy is applied, KubeArmor automatically generates and installs raw kernel-enforced `nftables` rules in the host node's network namespace. It creates a named quota in the `inet` table and hooks the action inside that table's `OUTPUT` chain (as shown by `nft list table inet kubearmor`):
 
 ```nftables
-# 1. Global Named Quota addition inside inet table
-add quota inet kubearmor quota_host_egress_quota_Egress_0 { over 4 mbytes }
+table inet kubearmor {
+    quota quota_host_egress_quota_Egress_0 {
+        over 4 mbytes
+    }
 
-# 2. Host-Level Egress Audit & Log rules inside ip table OUTPUT chain
-table ip kubearmor {
     chain OUTPUT {
+        type filter hook output priority filter + 1; policy accept;
         oifname "lo" accept
-        ct state { established, related } accept
-        quota name "quota_host_egress_quota_Egress_0" log prefix "host-egress-quota Egress Audit 4MB" group 0 accept
+        quota name "quota_host_egress_quota_Egress_0" log prefix "host-egress-quota Egress Audit host 4MB" group 0 accept
         accept
     }
 }

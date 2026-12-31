@@ -53,13 +53,6 @@ spec:
             type: object
           spec:
             description: KubeArmorNetworkPolicySpec defines the desired state of KubeArmorNetworkPolicy
-            x-kubernetes-validations:
-              - rule: "!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions)) && has(self.nodeSelector))"
-                message: "A policy cannot target both containers and host nodes"
-              - rule: "!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions))) || !has(self.ingress) || self.ingress.all(i, has(i.limit) && has(i.duration))"
-                message: "Container policies strictly support only bandwidth quota rules; all ingress rules must declare both 'limit' and 'duration' only"
-              - rule: "!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions))) || !has(self.egress) || self.egress.all(e, has(e.limit) && has(e.duration))"
-                message: "Container policies strictly support only bandwidth quota rules; all egress rules must declare both 'limit' and 'duration' only"
             properties:
               action:
                 enum:
@@ -67,16 +60,14 @@ spec:
                 - Audit
                 - Block
                 type: string
-              level:
+              applyOnForward:
                 description: |-
-                  Level defines the quota enforcement level.
-                  Accepts "pod" or "policy". Defaults to "pod" if not specified.
-                enum:
-                - pod
-                - policy
-                - Pod
-                - Policy
-                type: string
+                  ApplyOnForward also applies the Block and Audit rules of a host policy (nodeSelector)
+                  to the forwarded traffic of the pods on the node: egress rules to traffic from them,
+                  ingress rules to traffic to them. Rules need a CIDR or a port; port-only rules also
+                  match traffic inside the cluster (e.g. blocking port 53 breaks pod DNS).
+                  Allow and quota rules are not applied to forwarded traffic.
+                type: boolean
               egress:
                 items:
                   description: EgressType Structure
@@ -105,6 +96,8 @@ spec:
                     message:
                       type: string
                     ports:
+                      description: Ports lists the destination ports of the rule,
+                        at most 1000 entries.
                       items:
                         description: PortType Structure
                         properties:
@@ -127,6 +120,7 @@ spec:
                         required:
                         - port
                         type: object
+                      maxItems: 1000
                       type: array
                     severity:
                       type: integer
@@ -135,6 +129,8 @@ spec:
                         type: string
                       type: array
                     to:
+                      description: To lists the destination CIDRs of the rule, at
+                        most 1000 entries.
                       items:
                         description: NetworkPeer Structure
                         properties:
@@ -149,6 +145,7 @@ spec:
                         required:
                         - ipBlock
                         type: object
+                      maxItems: 1000
                       type: array
                   type: object
                 type: array
@@ -168,6 +165,8 @@ spec:
                         Accepts formats like "2h", "30m", "45s".
                       type: string
                     from:
+                      description: From lists the source CIDRs of the rule, at most
+                        1000 entries.
                       items:
                         description: NetworkPeer Structure
                         properties:
@@ -182,6 +181,7 @@ spec:
                         required:
                         - ipBlock
                         type: object
+                      maxItems: 1000
                       type: array
                     iface:
                       items:
@@ -196,6 +196,8 @@ spec:
                     message:
                       type: string
                     ports:
+                      description: Ports lists the destination ports of the rule,
+                        at most 1000 entries.
                       items:
                         description: PortType Structure
                         properties:
@@ -218,6 +220,7 @@ spec:
                         required:
                         - port
                         type: object
+                      maxItems: 1000
                       type: array
                     severity:
                       type: integer
@@ -227,6 +230,16 @@ spec:
                       type: array
                   type: object
                 type: array
+              level:
+                description: |-
+                  Level defines the quota enforcement level.
+                  Accepts "pod" or "policy". Defaults to "pod" if not specified.
+                enum:
+                - Pod
+                - Policy
+                - pod
+                - policy
+                type: string
               message:
                 type: string
               nodeSelector:
@@ -270,6 +283,18 @@ spec:
                   type: string
                 type: array
             type: object
+            x-kubernetes-validations:
+            - message: A policy cannot target both containers and host nodes.
+              rule: '!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions))
+                && has(self.nodeSelector))'
+            - message: Container policies strictly support only bandwidth quota rules;
+                all ingress rules must declare both 'limit' and 'duration' only
+              rule: '!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions)))
+                || !has(self.ingress) || self.ingress.all(i, has(i.limit) && has(i.duration))'
+            - message: Container policies strictly support only bandwidth quota rules;
+                all egress rules must declare both 'limit' and 'duration' only
+              rule: '!(has(self.selector) && (has(self.selector.matchLabels) || has(self.selector.matchExpressions)))
+                || !has(self.egress) || self.egress.all(e, has(e.limit) && has(e.duration))'
           status:
             description: KubeArmorNetworkPolicyStatus defines the observed state of
               KubeArmorNetworkPolicy
