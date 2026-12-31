@@ -33,4 +33,17 @@ Pods with additional capabilities are supported across all runtimes, hence appar
 On **containerd** runtime, we are able to use apparmor profiles to secure privileged pods. 
 However on **cri-o** and **docker** runtimes, they do not allow us to set any apparmor profile for privileged pods.
 
+## Profile naming and upgrading existing workloads
+
+KubeArmor names generated container AppArmor profiles as `kubearmor-<namespace>-<owner>-<container>-<hash>` (with a 12-character SHA-256 suffix of namespace, owner, and container, bounded to 255 bytes) so distinct workloads cannot collide on a single profile file.
+
+- **Standard (`kubearmor-controller`) deployments:** Existing pods keep their existing `container.apparmor.security.beta.kubernetes.io/<container>` annotation until recreated; running `kubectl rollout restart` on the workload lets newly created pods pick up the hashed profile name automatically.
+- **Workloads previously annotated via `-annotateResources=true`:** When KubeArmor runs without `kubearmor-controller` and `-annotateResources=true` is enabled, KubeArmor patches `container.apparmor.security.beta.kubernetes.io/<container>` directly into the workload's pod template (`.spec.template.metadata.annotations`, or `.spec.jobTemplate.spec.template.metadata.annotations` for `CronJob`). Existing annotations are preserved across upgrades, so a `rollout restart` alone continues inheriting the old profile name. To migrate an affected workload, remove the stale annotation from its pod template before rolling out:
+
+  ```bash
+  kubectl patch deployment <name> -n <namespace> --type=json \
+    -p='[{"op":"remove","path":"/spec/template/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1<container>"}]'
+  ```
+
+  For multi-container pods, include one `remove` operation per container annotation. New pods created afterward will receive the hashed profile name (either from `kubearmor-controller` at admission, or from KubeArmor re-annotating the workload if `-annotateResources=true` is enabled).
 
