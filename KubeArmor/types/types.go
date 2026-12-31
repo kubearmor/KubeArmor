@@ -342,6 +342,11 @@ type MatchPolicy struct {
 	Recursive    bool
 	Pts          *bool
 
+	// SourceDir is set when Source is a directory (fromSource.dir)
+	SourceDir bool
+	// SourceRecursive is set when SourceDir also matches nested directories
+	SourceRecursive bool
+
 	Regexp *regexp.Regexp
 	Native bool
 
@@ -392,8 +397,14 @@ type SelectorType struct {
 
 // MatchSourceType Structure
 type MatchSourceType struct {
-	Path string `json:"path,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Dir       string `json:"dir,omitempty"`
+	Recursive bool   `json:"recursive,omitempty"`
 }
+
+// MaxSourceDirLen is the length of the longest directory, with its trailing slash, that can be
+// matched as a fromSource dir (SOURCE_DIR_MAX_LEN in BPF/shared.h); longer ones are skipped
+const MaxSourceDirLen = 197
 
 // ProcessPathType Structure
 type ProcessPathType struct {
