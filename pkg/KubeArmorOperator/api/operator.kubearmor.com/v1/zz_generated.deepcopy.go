@@ -200,7 +200,6 @@ func (in *KubeArmorConfigSpec) DeepCopyInto(out *KubeArmorConfigSpec) {
 	in.KubeArmorInitImage.DeepCopyInto(&out.KubeArmorInitImage)
 	in.KubeArmorRelayImage.DeepCopyInto(&out.KubeArmorRelayImage)
 	in.KubeArmorControllerImage.DeepCopyInto(&out.KubeArmorControllerImage)
-	in.KubeRbacProxyImage.DeepCopyInto(&out.KubeRbacProxyImage)
 	in.Tls.DeepCopyInto(&out.Tls)
 	out.Adapters = in.Adapters
 }
