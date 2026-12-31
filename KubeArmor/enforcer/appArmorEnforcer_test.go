@@ -265,3 +265,162 @@ func TestHostAppArmorProfile(t *testing.T) {
 	}
 	t.Log("[PASS] Destroyed logger")
 }
+
+func TestAppArmorAllowedArgsSkipped(t *testing.T) {
+	prevDebug := cfg.GlobalCfg.Debug
+	cfg.GlobalCfg.Debug = false
+	defer func() {
+		cfg.GlobalCfg.Debug = prevDebug
+	}()
+
+	enforcers := []struct {
+		name string
+		ae   *AppArmorEnforcer
+	}{
+		{name: "nil logger", ae: &AppArmorEnforcer{}},
+		{name: "non-nil logger", ae: &AppArmorEnforcer{Logger: &feeder.Feeder{}}},
+	}
+
+	for _, enf := range enforcers {
+		t.Run(enf.name+"/block path with allowedArgs is skipped", func(t *testing.T) {
+			policies := []tp.SecurityPolicy{
+				{
+					Spec: tp.SecuritySpec{
+						Process: tp.ProcessType{
+							MatchPaths: []tp.ProcessPathType{
+								{
+									Path:        "/usr/bin/echo",
+									AllowedArgs: []string{"allowed_token"},
+									Action:      "Block",
+								},
+							},
+						},
+					},
+				},
+			}
+
+			count, prof := enf.ae.GenerateProfileBody(policies, tp.DefaultPosture{FileAction: "audit"}, false)
+			if count != 0 {
+				t.Fatalf("expected 0 rules, got %d", count)
+			}
+			if len(prof.ProcessPaths) != 0 {
+				t.Fatalf("expected empty ProcessPaths, got %+v", prof.ProcessPaths)
+			}
+			if len(prof.FromSource) != 0 {
+				t.Fatalf("expected empty FromSource, got %+v", prof.FromSource)
+			}
+			if !prof.File {
+				t.Fatalf("expected prof.File to remain true")
+			}
+		})
+
+		t.Run(enf.name+"/block execName with allowedArgs is skipped", func(t *testing.T) {
+			policies := []tp.SecurityPolicy{
+				{
+					Spec: tp.SecuritySpec{
+						Process: tp.ProcessType{
+							MatchPaths: []tp.ProcessPathType{
+								{
+									ExecName:    "echo",
+									AllowedArgs: []string{"allowed_token"},
+									Action:      "Block",
+								},
+							},
+						},
+					},
+				},
+			}
+
+			count, prof := enf.ae.GenerateProfileBody(policies, tp.DefaultPosture{FileAction: "audit"}, false)
+			if count != 0 || len(prof.ProcessPaths) != 0 {
+				t.Fatalf("expected execName rule with allowedArgs to be skipped, got count=%d ProcessPaths=%+v", count, prof.ProcessPaths)
+			}
+		})
+
+		t.Run(enf.name+"/allow with allowedArgs does not flip prof.File to default-deny", func(t *testing.T) {
+			policies := []tp.SecurityPolicy{
+				{
+					Spec: tp.SecuritySpec{
+						Process: tp.ProcessType{
+							MatchPaths: []tp.ProcessPathType{
+								{
+									Path:        "/usr/bin/echo",
+									AllowedArgs: []string{"allowed_token"},
+									Action:      "Allow",
+								},
+							},
+						},
+					},
+				},
+			}
+
+			count, prof := enf.ae.GenerateProfileBody(policies, tp.DefaultPosture{FileAction: "block"}, false)
+			if count != 0 {
+				t.Fatalf("expected 0 rules, got %d", count)
+			}
+			if !prof.File {
+				t.Fatalf("expected prof.File to remain true so profile does not switch to empty allowlist/default-deny")
+			}
+			if len(prof.ProcessPaths) != 0 {
+				t.Fatalf("expected empty ProcessPaths, got %+v", prof.ProcessPaths)
+			}
+		})
+
+		t.Run(enf.name+"/fromSource with allowedArgs creates no subprofile", func(t *testing.T) {
+			policies := []tp.SecurityPolicy{
+				{
+					Spec: tp.SecuritySpec{
+						Process: tp.ProcessType{
+							MatchPaths: []tp.ProcessPathType{
+								{
+									Path:        "/usr/bin/echo",
+									AllowedArgs: []string{"allowed_token"},
+									FromSource:  []tp.MatchSourceType{{Path: "/bin/bash"}},
+									Action:      "Allow",
+								},
+							},
+						},
+					},
+				},
+			}
+
+			count, prof := enf.ae.GenerateProfileBody(policies, tp.DefaultPosture{FileAction: "block"}, false)
+			if count != 0 || len(prof.FromSource) != 0 || !prof.File {
+				t.Fatalf("expected FromSource rule with allowedArgs to be skipped cleanly, got count=%d FromSource=%+v File=%v", count, prof.FromSource, prof.File)
+			}
+		})
+
+		t.Run(enf.name+"/mixed policy keeps supported rules and skips allowedArgs rule", func(t *testing.T) {
+			policies := []tp.SecurityPolicy{
+				{
+					Spec: tp.SecuritySpec{
+						Process: tp.ProcessType{
+							MatchPaths: []tp.ProcessPathType{
+								{
+									Path:   "/usr/bin/curl",
+									Action: "Block",
+								},
+								{
+									Path:        "/usr/bin/echo",
+									AllowedArgs: []string{"allowed_token"},
+									Action:      "Block",
+								},
+							},
+						},
+					},
+				},
+			}
+
+			count, prof := enf.ae.GenerateProfileBody(policies, tp.DefaultPosture{FileAction: "audit"}, false)
+			if count != 1 {
+				t.Fatalf("expected 1 rule, got %d", count)
+			}
+			if rule, ok := prof.ProcessPaths["/usr/bin/curl"]; !ok || !rule.Deny {
+				t.Fatalf("expected /usr/bin/curl deny rule to be present, got %+v", prof.ProcessPaths)
+			}
+			if _, ok := prof.ProcessPaths["/usr/bin/echo"]; ok {
+				t.Fatalf("expected /usr/bin/echo rule with allowedArgs to be skipped, got %+v", prof.ProcessPaths)
+			}
+		})
+	}
+}
