@@ -103,10 +103,6 @@ type KubeArmorConfigSpec struct {
 
 	KubeArmorControllerImage ImageSpec `json:"kubearmorControllerImage,omitempty"`
 
-	// +kubebuilder:deprecatedversion:warning="kube-rbac-proxy has been deprecated with controller authz"
-	// Deprecated: This type would be removed in one of the upcoming releases.
-	KubeRbacProxyImage ImageSpec `json:"kubeRbacProxyImage,omitempty"`
-
 	Tls Tls `json:"tls,omitempty"`
 
 	EnableStdOutLogs bool `json:"enableStdOutLogs,omitempty"`

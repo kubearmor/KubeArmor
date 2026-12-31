@@ -105,11 +105,6 @@ spec:
     kubearmorControllerImage:
         image: [image-repo:tag]                                # DEFAULT - kubearmor/kubearmor-controller:latest
         imagePullPolicy: [image pull policy]                   # DEFAULT - Always
-
-    # kube-rbac-proxy image and pull policy
-    kubeRbacProxyImage:
-        image: [image-repo:tag]                                # DEFAULT - gcr.io/kubebuilder/kube-rbac-proxy:v0.15.0
-        imagePullPolicy: [image pull policy]                   # DEFAULT - Always
 ```
 
 ### Global scheduling and environment configuration
