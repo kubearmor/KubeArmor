@@ -59,9 +59,14 @@ func GetProtocolFromType(proto int32) string {
 }
 
 func fetchProtocol(resource string) string {
-	if strings.Contains(resource, "protocol=TCP") || (strings.Contains(resource, "SOCK_STREAM") && strings.Contains(resource, "protocol=HOPOPT")) {
+	// protocol=HOPOPT (0) means "default protocol for the socket type"; it only
+	// implies TCP/UDP for IP sockets, not for e.g. AF_UNIX sockets. The domain is
+	// only looked up for HOPOPT, since this runs on every network event.
+	ipDefault := hasField(resource, "protocol=HOPOPT") &&
+		(hasField(resource, "domain=AF_INET") || hasField(resource, "domain=AF_INET6"))
+	if strings.Contains(resource, "protocol=TCP") || (ipDefault && strings.Contains(resource, "SOCK_STREAM")) {
 		return "tcp"
-	} else if strings.Contains(resource, "protocol=UDP") || (strings.Contains(resource, "SOCK_DGRAM") && strings.Contains(resource, "protocol=HOPOPT")) {
+	} else if strings.Contains(resource, "protocol=UDP") || (ipDefault && strings.Contains(resource, "SOCK_DGRAM")) {
 		return "udp"
 	} else if strings.Contains(resource, "protocol=IPv6-ICMP") {
 		return "icmpv6"
@@ -85,6 +90,23 @@ func fetchProtocol(resource string) string {
 		return "packet"
 	}
 	return resource
+}
+
+// hasField reports whether field appears in resource as a whole space-separated
+// field, without allocating.
+func hasField(resource, field string) bool {
+	for i := 0; i <= len(resource); {
+		j := strings.Index(resource[i:], field)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(field)
+		if (start == 0 || resource[start-1] == ' ') && (end == len(resource) || resource[end] == ' ') {
+			return true
+		}
+		i = start + 1
+	}
+	return false
 }
 
 // getOperationAndCapabilityFromName Function
