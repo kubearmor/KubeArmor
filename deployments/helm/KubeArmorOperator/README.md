@@ -66,6 +66,9 @@ spec:
     # optionally drop the Resource field (full cmdline) from process visibility logs
     dropResourceFromProcessLogs: false                         # DEFAULT - false
 
+    # match process arguments in policy rules (allowedArgs)
+    matchArgs: [true|false]                                    # DEFAULT - true
+
     # enabling NRI
     # Naming convention for kubearmor daemonset in case of NRI will be effective only when initially NRI is available & enabled. 
     # In case snitch service account token is already present before its deployment, the naming convention won't show NRI, 
