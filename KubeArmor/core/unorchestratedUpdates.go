@@ -292,15 +292,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateContainerSecurityPolicy(event tp.K8sKub
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchDNSQueries)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Capabilities.MatchCapabilities)
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		dm.Logger.Warnf("Failed to apply policy %s. Invalid action %q (expected Allow, Audit, or Block).", event.Object.Metadata.Name, secPolicy.Spec.Action)
+		return pb.PolicyStatus_Invalid
 	}
 
 	// add identities

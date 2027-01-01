@@ -1402,15 +1402,10 @@ func (dm *KubeArmorDaemon) CreateSecurityPolicy(policyType string, securityPolic
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchDNSQueries)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Capabilities.MatchCapabilities)
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		return secPolicy, fmt.Errorf("invalid action %q for policy %s (expected Allow, Audit, or Block)", secPolicy.Spec.Action, name)
 	}
 
 	// add severities, tags, messages, and actions
@@ -1824,15 +1819,10 @@ func (dm *KubeArmorDaemon) CreateHostSecurityPolicy(securityPolicy any) (secPoli
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchDNSQueries)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Capabilities.MatchCapabilities)
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		return secPolicy, fmt.Errorf("invalid action %q for policy %s (expected Allow, Audit, or Block)", secPolicy.Spec.Action, name)
 	}
 
 	// add severities, tags, messages, and actions
@@ -2289,15 +2279,10 @@ func (dm *KubeArmorDaemon) CreateNetworkSecurityPolicy(securityPolicy any) (secP
 	secPolicy.Metadata = map[string]string{}
 	secPolicy.Metadata["policyName"] = name
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		return secPolicy, fmt.Errorf("invalid action %q for policy %s (expected Allow, Audit, or Block)", secPolicy.Spec.Action, name)
 	}
 
 	// add severities, tags, messages, and actions
@@ -2648,15 +2633,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateHostSecurityPolicy(event tp.K8sKubeArmo
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Network.MatchDNSQueries)
 	kl.ObjCommaExpandFirstDupOthers(&secPolicy.Spec.Capabilities.MatchCapabilities)
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		dm.Logger.Warnf("Failed to apply policy %s. Invalid action %q (expected Allow, Audit, or Block).", event.Object.Metadata.Name, secPolicy.Spec.Action)
+		return pb.PolicyStatus_Invalid
 	}
 
 	// add identities
@@ -3334,15 +3315,11 @@ func (dm *KubeArmorDaemon) ParseAndUpdateNetworkSecurityPolicy(event tp.K8sKubeA
 		return pb.PolicyStatus_Failure
 	}
 
-	switch secPolicy.Spec.Action {
-	case "allow":
-		secPolicy.Spec.Action = "Allow"
-	case "audit":
-		secPolicy.Spec.Action = "Audit"
-	case "block":
-		secPolicy.Spec.Action = "Block"
-	case "":
-		secPolicy.Spec.Action = "Block" // by default
+	if normalized, ok := kl.ValidateAction(secPolicy.Spec.Action); ok {
+		secPolicy.Spec.Action = normalized
+	} else {
+		dm.Logger.Warnf("Failed to apply policy %s. Invalid action %q (expected Allow, Audit, or Block).", event.Object.Metadata.Name, secPolicy.Spec.Action)
+		return pb.PolicyStatus_Invalid
 	}
 
 	// add identities
