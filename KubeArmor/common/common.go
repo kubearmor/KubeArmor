@@ -741,6 +741,18 @@ func NormalizeIP(ipStr string) string {
 	}
 }
 
+// IsValidPolicyName checks that a policy name is usable as a single file name
+// component, e.g. under cfg.PolicyDir where non-k8s policies are backed up.
+// Path separators and parent directory references are rejected so that a policy
+// name cannot point the daemon at a file outside that directory.
+func IsValidPolicyName(name string) bool {
+	if name == "" {
+		return false
+	}
+
+	return !strings.Contains(name, "/") && !strings.Contains(name, "\\") && !strings.Contains(name, "..")
+}
+
 // errUnsafePathToRemove error
 var errUnsafePathToRemove = errors.New("unsafe path to remove")
 
