@@ -589,8 +589,6 @@ func MatchIdentities(identities, superIdentities []string) bool {
 
 // MatchExpIdentities Function
 func MatchExpIdentities(selector tp.SelectorType, superIdentities []string) bool {
-	matched := false
-
 	identities := selector.MatchExpIdentities
 	nonIdentities := selector.NonIdentities
 
@@ -599,26 +597,28 @@ func MatchExpIdentities(selector tp.SelectorType, superIdentities []string) bool
 		return true
 	}
 
-	for _, identity := range identities {
-		if ContainsElement(superIdentities, identity) {
-			matched = true
-			break
+	// In: if required identities are specified, at least one must be present.
+	if len(identities) > 0 {
+		inMatched := false
+		for _, identity := range identities {
+			if ContainsElement(superIdentities, identity) {
+				inMatched = true
+				break
+			}
+		}
+		if !inMatched {
+			return false
 		}
 	}
 
-	for i, nonIdentity := range nonIdentities {
+	// NotIn: none of the excluded identities may be present.
+	for _, nonIdentity := range nonIdentities {
 		if ContainsElement(superIdentities, nonIdentity) {
-			matched = false
-			break
-		}
-		if i == len(nonIdentities)-1 {
-			// if nonIdentities are not matched, then return true
-			matched = true
+			return false
 		}
 	}
 
-	// otherwise, return false
-	return matched
+	return true
 }
 
 // WriteToFile writes given string to file as JSON
