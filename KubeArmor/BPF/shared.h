@@ -207,6 +207,25 @@ struct
   __uint(pinning, LIBBPF_PIN_BY_NAME);
 } kubearmor_events SEC(".maps");
 
+struct
+{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, u32);
+  __type(value, u64);
+  __uint(pinning, LIBBPF_PIN_BY_NAME);
+} kubearmor_dropped_events SEC(".maps");
+
+static __always_inline void record_dropped_event(void)
+{
+  u32 key = 0;
+  u64 *cnt = bpf_map_lookup_elem(&kubearmor_dropped_events, &key);
+  if (cnt)
+  {
+    *cnt += 1;
+  }
+}
+
 #define RULE_EXEC 1 << 0
 #define RULE_WRITE 1 << 1
 #define RULE_READ 1 << 2
@@ -657,6 +676,7 @@ static __always_inline bool should_drop_alerts_per_container(struct outer_key ok
     if (!event_data)
     {
       // Failed to reserve
+      record_dropped_event();
       return true;
     }
     init_context(event_data);
@@ -1295,6 +1315,7 @@ ringbuf:
   if (!task_info)
   {
     // Failed to reserve, doing policy enforcement without alert
+    record_dropped_event();
     if (retval == -EPERM)
       return -EPERM;
     return 0;

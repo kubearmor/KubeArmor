@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/common"
@@ -60,6 +61,25 @@ func parseDataString(data string) map[string]string {
 // ============ //
 // == Global == //
 // ============ //
+
+// DefaultDropReportInterval is the default interval for reporting dropped events.
+const DefaultDropReportInterval = 5 * time.Second
+
+// NewDroppedEventLog constructs a SystemEvent log for dropped events or alerts.
+func NewDroppedEventLog(source, resource string, count uint64) tp.Log {
+	timestamp, updatedTime := kl.GetDateTimeNow()
+	return tp.Log{
+		Timestamp:   timestamp,
+		UpdatedTime: updatedTime,
+		Type:        "SystemEvent",
+		Operation:   "EventsDropped",
+		Source:      source,
+		Resource:    resource,
+		Data:        fmt.Sprintf("source=%s dropped=%d", source, count),
+		Message:     fmt.Sprintf("Dropped %d events from %s", count, source),
+		Result:      "Passed",
+	}
+}
 
 // Running flag
 var Running bool
@@ -219,8 +239,15 @@ type BaseFeeder struct {
 	// True if feeder and its workers are working
 	Running bool
 
-	// Number of dropped logs
-	DroppedLogs uint64
+	// Number of dropped alerts and logs since last report
+	droppedAlerts atomic.Uint64
+	droppedLogs   atomic.Uint64
+
+	// Drop reporter lifecycle
+	dropReportInterval time.Duration
+	stopDropReporter   chan struct{}
+	stopDropOnce       sync.Once
+	dropReporterWg     sync.WaitGroup
 
 	// LogServer //
 
@@ -270,7 +297,11 @@ type Feeder struct {
 }
 
 // NewFeeder Function
-func NewFeeder(node *tp.Node, nodeLock **sync.RWMutex) (feeder *Feeder) {
+func NewFeeder(node *tp.Node, nodeLock **sync.RWMutex) *Feeder {
+	return newFeederWithInterval(node, nodeLock, DefaultDropReportInterval)
+}
+
+func newFeederWithInterval(node *tp.Node, nodeLock **sync.RWMutex, dropInterval time.Duration) (feeder *Feeder) {
 	fd := &Feeder{}
 
 	defer func() {
@@ -412,11 +443,67 @@ func NewFeeder(node *tp.Node, nodeLock **sync.RWMutex) (feeder *Feeder) {
 
 	fd.ContainerNsKey = make(map[string]common.OuterKey)
 
+	if dropInterval <= 0 {
+		dropInterval = DefaultDropReportInterval
+	}
+	fd.dropReportInterval = dropInterval
+	fd.stopDropReporter = make(chan struct{})
+	fd.startDropReporter()
+
 	return fd
+}
+
+func (fd *Feeder) startDropReporter() {
+	interval := fd.dropReportInterval
+	if interval <= 0 {
+		interval = DefaultDropReportInterval
+	}
+	fd.WgServer.Add(1)
+	fd.dropReporterWg.Add(1)
+	go func() {
+		defer fd.dropReporterWg.Done()
+		defer fd.WgServer.Done()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-fd.stopDropReporter:
+				fd.flushDroppedEvents()
+				return
+			case <-ticker.C:
+				fd.flushDroppedEvents()
+			}
+		}
+	}()
+}
+
+func (fd *Feeder) flushDroppedEvents() {
+	if fd.droppedAlerts.Load() > 0 {
+		if droppedAlerts := fd.droppedAlerts.Swap(0); droppedAlerts > 0 {
+			kg.Warnf("Dropped %d alert(s) due to busy alert channel", droppedAlerts)
+			fd.PushLog(NewDroppedEventLog("feeder_alerts", "alert_channel", droppedAlerts))
+		}
+	}
+	if fd.droppedLogs.Load() > 0 {
+		if droppedLogs := fd.droppedLogs.Swap(0); droppedLogs > 0 {
+			kg.Warnf("Dropped %d telemetry log(s) due to busy log channel", droppedLogs)
+			fd.PushLog(NewDroppedEventLog("feeder_logs", "log_channel", droppedLogs))
+		}
+	}
 }
 
 // DestroyFeeder Function
 func (fd *BaseFeeder) DestroyFeeder() error {
+	// stop drop reporter and wait for exit before closing LogFile
+	fd.stopDropOnce.Do(func() {
+		if fd.stopDropReporter != nil {
+			close(fd.stopDropReporter)
+		}
+	})
+	fd.dropReporterWg.Wait()
+
 	// stop gRPC service
 	fd.Running = false
 
@@ -904,10 +991,17 @@ func (fd *Feeder) PushLog(log tp.Log) {
 		defer fd.EventStructs.AlertLock.Unlock()
 		counter := 0
 		lenAlert := len(fd.EventStructs.AlertStructs)
+		droppedThisAlert := false
 		for uid := range fd.EventStructs.AlertStructs {
 			select {
 			case fd.EventStructs.AlertStructs[uid].Broadcast <- &pbAlert:
 			default:
+				if log.Operation != "EventsDropped" {
+					fd.droppedAlerts.Add(1)
+				} else if !droppedThisAlert {
+					droppedThisAlert = true
+					kg.Warnf("alert channel busy, EventsDropped notification dropped.")
+				}
 				counter++
 				if counter == lenAlert {
 					// Default on the last uid in Alterstruct means the Alert isn't pushed into Broadcast
@@ -930,14 +1024,11 @@ func (fd *Feeder) PushLog(log tp.Log) {
 			select {
 			case fd.EventStructs.LogStructs[uid].Broadcast <- pbLog:
 			default:
+				fd.droppedLogs.Add(1)
 				counter++
 				if counter == lenlog {
 					// Default on the last uid in Logstuct means the log isn't pushed into Broadcast
-					fd.DroppedLogs++
-					if fd.DroppedLogs%10000 == 0 {
-						kg.Debugf("log channel busy, 10000 logs dropped.")
-						fd.DroppedLogs = 0
-					}
+					kg.Debugf("log channel busy, log dropped.")
 				}
 			}
 		}

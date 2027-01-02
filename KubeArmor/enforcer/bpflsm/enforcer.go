@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -59,6 +60,10 @@ type BPFEnforcer struct {
 	Probes map[string]link.Link
 
 	Monitor *mon.SystemMonitor
+
+	stopDropPoller chan struct{}
+	stopDropOnce   sync.Once
+	dropPollerWg   sync.WaitGroup
 }
 
 // NewBPFEnforcer instantiates a objects for setting up BPF LSM Enforcement
@@ -311,8 +316,10 @@ func NewBPFEnforcer(node tp.Node, pinpath string, logger *fd.Feeder, monitor *mo
 		return be, err
 	}
 	be.EventsChannel = make(chan []byte, mon.SyscallChannelSize)
+	be.stopDropPoller = make(chan struct{})
 
 	go be.TraceEvents()
+	be.startDropPoller(fd.DefaultDropReportInterval)
 
 	if cfg.GlobalCfg.HostPolicy {
 		be.AddHostToMap()
@@ -510,11 +517,88 @@ func (be *BPFEnforcer) UpdateHostSecurityPolicies(secPolicies []tp.HostSecurityP
 
 }
 
+func (be *BPFEnforcer) startDropPoller(interval time.Duration) {
+	if interval <= 0 {
+		interval = fd.DefaultDropReportInterval
+	}
+	if be.stopDropPoller == nil {
+		be.stopDropPoller = make(chan struct{})
+	}
+
+	var prevCounts []uint64
+	if be.obj.KubearmorDroppedEvents != nil {
+		if err := be.obj.KubearmorDroppedEvents.Lookup(uint32(0), &prevCounts); err != nil {
+			if be.Logger != nil {
+				be.Logger.Warnf("failed to seed dropped events snapshot: %v", err)
+			}
+			prevCounts = nil
+		}
+	}
+
+	be.dropPollerWg.Add(1)
+	go func() {
+		defer be.dropPollerWg.Done()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		var perCPUCounts []uint64
+		for {
+			select {
+			case <-be.stopDropPoller:
+				prevCounts, perCPUCounts = be.pollDroppedEvents(prevCounts, perCPUCounts)
+				return
+			case <-ticker.C:
+				prevCounts, perCPUCounts = be.pollDroppedEvents(prevCounts, perCPUCounts)
+			}
+		}
+	}()
+}
+
+func (be *BPFEnforcer) pollDroppedEvents(prevCounts, perCPUCounts []uint64) ([]uint64, []uint64) {
+	if be.obj.KubearmorDroppedEvents == nil {
+		return prevCounts, perCPUCounts
+	}
+	if err := be.obj.KubearmorDroppedEvents.Lookup(uint32(0), &perCPUCounts); err != nil {
+		return prevCounts, perCPUCounts
+	}
+	if len(prevCounts) != len(perCPUCounts) {
+		next := make([]uint64, len(perCPUCounts))
+		copy(next, perCPUCounts)
+		return next, perCPUCounts
+	}
+
+	var delta uint64
+	for i, cur := range perCPUCounts {
+		if cur >= prevCounts[i] {
+			delta += cur - prevCounts[i]
+		} else {
+			delta += cur
+		}
+		prevCounts[i] = cur
+	}
+
+	if delta > 0 && be.Logger != nil {
+		be.Logger.Warnf("Dropped %d BPF ringbuf events", delta)
+		be.Logger.PushLog(fd.NewDroppedEventLog("bpf_ringbuf", "kubearmor_events", delta))
+	}
+
+	return prevCounts, perCPUCounts
+}
+
 // DestroyBPFEnforcer cleans up the objects for BPF LSM Enforcer
 func (be *BPFEnforcer) DestroyBPFEnforcer() error {
 	if be == nil {
 		return nil
 	}
+
+	be.stopDropOnce.Do(func() {
+		if be.stopDropPoller != nil {
+			close(be.stopDropPoller)
+		}
+	})
+	be.dropPollerWg.Wait()
+
 	var errBPFCleanUp error
 
 	if err := be.obj.Close(); err != nil {
@@ -595,6 +679,17 @@ func (be *BPFEnforcer) DestroyBPFEnforcer() error {
 			errBPFCleanUp = errors.Join(errBPFCleanUp, err)
 		}
 		if err := be.Events.Close(); err != nil {
+			be.Logger.Err(err.Error())
+			errBPFCleanUp = errors.Join(errBPFCleanUp, err)
+		}
+	}
+
+	if be.obj.KubearmorDroppedEvents != nil {
+		if err := be.obj.KubearmorDroppedEvents.Unpin(); err != nil {
+			be.Logger.Err(err.Error())
+			errBPFCleanUp = errors.Join(errBPFCleanUp, err)
+		}
+		if err := be.obj.KubearmorDroppedEvents.Close(); err != nil {
 			be.Logger.Err(err.Error())
 			errBPFCleanUp = errors.Join(errBPFCleanUp, err)
 		}
