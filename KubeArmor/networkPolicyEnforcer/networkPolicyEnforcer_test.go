@@ -315,6 +315,88 @@ func TestGenerateRules(t *testing.T) {
 				{TableFamily: "inet", Chain: "OUTPUT", RuleContent: "accept"},
 			},
 		},
+		{
+			name:        "Host IPv6-only with invalid duration skipped",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}}},
+			action:      "Block",
+			policyName:  "hq-bad-dur",
+			limit:       "10MB",
+			duration:    "bad",
+			policyLevel: "host",
+			expected:    nil,
+		},
+		{
+			name:      "Host dual-stack with invalid duration skipped",
+			direction: "Egress",
+			peers: []tp.NetworkPeer{
+				{IPBlock: &tp.IPBlock{CIDR: "10.0.0.0/8"}},
+				{IPBlock: &tp.IPBlock{CIDR: "2001:db8::/32"}},
+			},
+			action:      "Block",
+			policyName:  "hq-dual-bad",
+			limit:       "10MB",
+			duration:    "bad",
+			policyLevel: "host",
+			expected:    nil,
+		},
+		{
+			name:        "Host global quota with zero duration skipped",
+			direction:   "Egress",
+			action:      "Block",
+			policyName:  "hq-zero-dur",
+			limit:       "10MB",
+			duration:    "0s",
+			policyLevel: "host",
+			expected:    nil,
+		},
+		{
+			name:        "Host global quota with sub-second duration skipped",
+			direction:   "Egress",
+			action:      "Block",
+			policyName:  "hq-subsec-dur",
+			limit:       "10MB",
+			duration:    "500ms",
+			policyLevel: "host",
+			expected:    nil,
+		},
+		{
+			name:        "Pod quota with invalid limit skipped",
+			direction:   "Egress",
+			action:      "Block",
+			policyName:  "pq-bad-lim",
+			limit:       "10XB",
+			duration:    "1h",
+			podIPs:      []string{"10.42.0.5"},
+			isPodPolicy: true,
+			policyLevel: "pod",
+			expected:    nil,
+		},
+		{
+			name:        "Pod quota with invalid duration skipped",
+			direction:   "Egress",
+			action:      "Block",
+			policyName:  "pq-bad-dur",
+			limit:       "10MB",
+			duration:    "bad",
+			podIPs:      []string{"10.42.0.5"},
+			isPodPolicy: true,
+			policyLevel: "pod",
+			expected:    nil,
+		},
+		{
+			name:        "Host CIDR rule with limit and empty duration omits quota suffix",
+			direction:   "Egress",
+			peers:       []tp.NetworkPeer{{IPBlock: &tp.IPBlock{CIDR: "10.0.0.0/8"}}},
+			action:      "Block",
+			policyName:  "no-dur",
+			limit:       "10MB",
+			duration:    "",
+			policyLevel: "host",
+			expected: []NetworkRule{
+				{TableFamily: "ip", Chain: "OUTPUT", RuleContent: "ip daddr 10.0.0.0/8 log prefix \"no-dur Egress Block host\" group 0 drop"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -324,6 +406,9 @@ func TestGenerateRules(t *testing.T) {
 
 			if len(rules) != len(tt.expected) {
 				t.Fatalf("expected %d rules, got %d", len(tt.expected), len(rules))
+			}
+			if len(tt.expected) == 0 && len(quotas) != 0 {
+				t.Fatalf("expected no quotas, got %v", quotas)
 			}
 
 			for i, r := range rules {
@@ -799,5 +884,25 @@ func TestUpdateNetworkSecurityPoliciesSkipsNodeIPs(t *testing.T) {
 	want := NetworkRule{TableFamily: "ip", Chain: "FORWARD", RuleContent: `ip saddr 10.42.0.5 ip daddr 1.1.1.0/24 log prefix "fwd Egress Block node" group 0 drop`}
 	if !slices.Contains(ne.Rules, want) {
 		t.Errorf("expected forward rule %v without the node address, got %v", want, ne.Rules)
+	}
+}
+
+func TestUpdateNetworkSecurityPoliciesSkipsInvalidQuota(t *testing.T) {
+	ne := &NetworkPolicyEnforcer{Logger: &fd.Feeder{}, RulesLock: &sync.RWMutex{}, QuotasLock: &sync.Mutex{}, EndPointsLock: &sync.RWMutex{}}
+	policy := tp.NetworkSecurityPolicy{
+		Metadata: map[string]string{"policyName": "pod-bad-quota"},
+		Spec: tp.NetworkSecuritySpec{
+			Selector: tp.SelectorType{Identities: []string{"app=web"}},
+			Action:   "Block",
+			Egress:   []tp.EgressType{{Limit: "10XB", Duration: "1h"}},
+		},
+	}
+	endpoints := []tp.EndPoint{{EndPointName: "web", PodIP: "10.42.0.5", Identities: []string{"app=web"}}}
+	ne.UpdateNetworkSecurityPolicies([]tp.NetworkSecurityPolicy{policy}, endpoints, nil)
+
+	for _, r := range ne.Rules {
+		if r.TableFamily == "inet" && r.Chain == "FORWARD" {
+			t.Fatalf("invalid pod quota must not emit a FORWARD rule, got %v", r)
+		}
 	}
 }
