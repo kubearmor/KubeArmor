@@ -849,6 +849,18 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		return rules // Podpolicy but no matching pods.
 	}
 
+	hasQuota := false
+	parsedLimitStr := ""
+	if limit != "" && duration != "" {
+		parsedDuration, durErr := parseDurationToSeconds(duration)
+		parsed, limErr := parseLimitToNFT(limit)
+		if durErr != nil || parsedDuration == 0 || limErr != nil {
+			return nil
+		}
+		hasQuota = true
+		parsedLimitStr = parsed
+	}
+
 	// Allow -> accept (no log)
 	// Block -> log + drop
 	// Audit -> log + accept
@@ -875,7 +887,7 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 		logLevelStr = " " + policyLevel
 	}
 	logPrefix := policyName + " " + direction + " " + action + logLevelStr
-	if limit != "" {
+	if hasQuota {
 		logPrefix = logPrefix + " " + limit
 	}
 
@@ -963,19 +975,6 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 			}
 		}
 
-		// shift this block to helper function
-		hasQuota := false
-		parsedLimitStr := ""
-		if limit != "" && duration != "" {
-			parsedDuration, _ := parseDurationToSeconds(duration)
-			if parsedDuration > 0 {
-				parsed, err := parseLimitToNFT(limit)
-				if err == nil {
-					hasQuota = true
-					parsedLimitStr = parsed
-				}
-			}
-		}
 		// Quotas strictly enforce overall traffic boundaries and ignore specific ports/CIDRs.
 		if hasQuota {
 			if isPodPolicy {
@@ -1142,8 +1141,6 @@ func generateRules(direction string, peers []tp.NetworkPeer, ports []tp.PortType
 			}
 		}
 	}
-
-	hasQuota := limit != "" && duration != ""
 
 	// If the rule specifies CIDRs only for one address family, don't emit a
 	// CIDR-less (match-all) rule for the other family; it would otherwise
