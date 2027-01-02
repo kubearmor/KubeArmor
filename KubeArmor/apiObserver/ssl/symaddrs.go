@@ -16,6 +16,7 @@ package ssl
 import (
 	"debug/elf"
 	"fmt"
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/elfutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,7 +252,7 @@ func versionStringFromELF(libPath string) (string, error) {
 		return "", fmt.Errorf("%s has no .rodata section", libPath)
 	}
 
-	raw, err := sec.Data()
+	raw, err := elfutil.ReadSection(sec, elfutil.MaxRodataSize)
 	if err != nil {
 		return "", fmt.Errorf("reading .rodata from %s: %w", libPath, err)
 	}

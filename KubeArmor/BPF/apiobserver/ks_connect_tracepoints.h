@@ -44,12 +44,18 @@ struct ks_sys_exit_accept4_ctx {
 
 static __always_inline void ks_handle_enter_accept(struct ks_sys_enter_accept4_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid(id >> 32))
+    return;
   struct ks_accept_info info = { .addrlen = ctx->addrlen };
   bpf_map_update_elem(&ks_accept_syscall_context, &id, &info, BPF_ANY);
 }
 
 static __always_inline void ks_handle_exit_accept(struct ks_sys_exit_accept4_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+
+  /* Only tracked processes ever insert into ks_accept_syscall_context. */
+  if (!ks_is_tracked_tgid(id >> 32))
+    return;
 
   if (ctx->ret < 0) {
     bpf_map_delete_elem(&ks_accept_syscall_context, &id);
@@ -132,6 +138,8 @@ struct ks_sys_exit_connect_ctx {
 SEC("tracepoint/syscalls/sys_enter_connect")
 int ks_sys_enter_connect(struct ks_sys_enter_connect_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid(id >> 32))
+    return 0;
   struct ks_connect_info info = { .fd = ctx->fd, .addrlen = ctx->addrlen };
   bpf_map_update_elem(&ks_connect_syscall_info, &id, &info, BPF_ANY);
   return 0;
@@ -140,6 +148,8 @@ int ks_sys_enter_connect(struct ks_sys_enter_connect_ctx *ctx) {
 SEC("tracepoint/syscalls/sys_exit_connect")
 int ks_sys_exit_connect(struct ks_sys_exit_connect_ctx *ctx) {
   __u64 id = bpf_get_current_pid_tgid();
+  if (!ks_is_tracked_tgid(id >> 32))
+    return 0;
 
   /* Note: don't check ret != 0 because async connect returns EINPROGRESS. */
   struct ks_connect_info *info_ptr =

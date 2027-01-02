@@ -66,6 +66,16 @@ struct {
     __type(value, struct ka_pkt);
 } ka_pkt_heap SEC(".maps");
 
+/* Separate scratch for the other direction: an ingress softirq can run on
+ * top of an in-flight egress program on the same CPU (and vice versa), so
+ * the two directions must never share one buffer. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, int);
+    __type(value, struct ka_pkt);
+} ka_pkt_heap_egress SEC(".maps");
+
 /* Per-CPU monotonic packet ID counter (no global spin lock).
  * Userspace reassembles chunks in per-CPU maps, so per-CPU IDs are unique. */
 struct {
@@ -153,7 +163,9 @@ static __always_inline int ka_is_empty_tcp_ack(struct __sk_buff *skb)
 /*
  * ka_save_packet — slice a raw skb into ka_pkt chunks and emit variable-length
  * perf records (header + actual chunk payload bytes only).
- * Uses per-CPU ka_pkt_heap directly (cgroup_skb runs in non-preemptible BH).
+ * Uses a per-CPU heap per direction (ka_pkt_heap for ingress,
+ * ka_pkt_heap_egress for egress) so nested softirq programs cannot clobber
+ * each other's in-flight chunk state.
  */
 static __noinline int ka_save_packet(struct __sk_buff *skb, __u64 cgroup_id,
                                      __u8 direction)
@@ -173,7 +185,11 @@ static __noinline int ka_save_packet(struct __sk_buff *skb, __u64 cgroup_id,
     __u64 packet_id = ++(*pid_ptr);
 
     /* Grab per-CPU scratch buffer directly (no hash clone needed). */
-    struct ka_pkt *p = bpf_map_lookup_elem(&ka_pkt_heap, &zero);
+    struct ka_pkt *p;
+    if (direction == PKT_DIR_SENT)
+        p = bpf_map_lookup_elem(&ka_pkt_heap_egress, &zero);
+    else
+        p = bpf_map_lookup_elem(&ka_pkt_heap, &zero);
     if (!p)
         return 1;
 

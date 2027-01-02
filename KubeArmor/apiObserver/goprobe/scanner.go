@@ -19,6 +19,7 @@ import (
 	"syscall"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/elfutil"
 	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 
 	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/ssl"
@@ -32,12 +33,65 @@ type cachedScanResult struct {
 	grpcVer    string
 	tlsOffsets *GoTlsOffsets
 	inode      uint64 // used to detect binary replacement
+	size       int64  // file size at scan time (validated on cache hit)
+	mtimeNs    int64  // mtime at scan time (validated on cache hit)
 }
 
-// binaryCache is an LRU cache keyed by inode.
+// cacheKey identifies a binary across filesystems. Inode numbers are only
+// unique per device, so keying on inode alone lets two different binaries
+// (e.g. on different overlayfs mounts) collide and reuse the wrong offsets.
+type cacheKey struct {
+	dev uint64
+	ino uint64
+}
+
+// fileID is the stat-derived identity used to key and validate cache entries.
+type fileID struct {
+	key     cacheKey
+	size    int64
+	mtimeNs int64
+}
+
+// statFileID stats path and returns its identity.
+func statFileID(path string) (fileID, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil || st.Ino == 0 {
+		return fileID{}, false
+	}
+	return fileID{
+		key:     cacheKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}, // #nosec G115
+		size:    int64(st.Size),
+		mtimeNs: st.Mtim.Nano(),
+	}, true
+}
+
+// cacheGet returns a cached result only if the file is unchanged since it
+// was scanned; a stale entry is evicted.
+func cacheGet(fid fileID) (*cachedScanResult, bool) {
+	return cacheGetKey(fid.key, fid)
+}
+
+func cacheGetKey(k cacheKey, fid fileID) (*cachedScanResult, bool) {
+	c, ok := binaryCache.Get(k)
+	if !ok {
+		return nil, false
+	}
+	if c.size != fid.size || c.mtimeNs != fid.mtimeNs {
+		binaryCache.Remove(k)
+		return nil, false
+	}
+	return c, true
+}
+
+func cacheAdd(fid fileID, res *cachedScanResult) {
+	res.size, res.mtimeNs = fid.size, fid.mtimeNs
+	binaryCache.Add(fid.key, res)
+}
+
+// binaryCache is an LRU cache keyed by (dev, inode), validated by size+mtime.
 // Capacity 1024 is used to handle large clusters where each pod/container
 // might have unique inodes for its binaries, preventing expensive ELF parsing thrashing.
-var binaryCache, _ = lru.New[uint64, *cachedScanResult](1024)
+var binaryCache, _ = lru.New[cacheKey, *cachedScanResult](1024)
 
 // pathCache is a secondary LRU keyed by hostPath (the on-disk binary path as seen
 // from the host's /proc/<pid>/root). It maps hostPath → the inode of the last
@@ -48,7 +102,7 @@ var binaryCache, _ = lru.New[uint64, *cachedScanResult](1024)
 // re-parse the ELF for every restart. pathCache lets ScanBinary detect this case
 // by checking whether the same path was already scanned under a different inode,
 // aliasing the new inode to the existing cachedScanResult without re-opening the ELF.
-var pathCache, _ = lru.New[string, uint64](1024)
+var pathCache, _ = lru.New[string, cacheKey](1024)
 
 // LocType mirrors BPF enum go_location_type.
 const (
@@ -179,8 +233,14 @@ func ScanBinary(pid uint32, hostPath string, inode uint64) *GoUProbeTarget {
 		return nil
 	}
 
-	// Check the binary scan cache (keyed by inode — O(1) fast path).
-	if cached, ok := binaryCache.Get(inode); ok {
+	// Identify the binary by (dev, ino) and validate size/mtime on cache hits.
+	fid, ok := statFileID(hostPath)
+	if !ok || fid.key.ino != inode {
+		return nil // stat failed or the path no longer refers to this inode
+	}
+
+	// Check the binary scan cache (keyed by dev+inode — O(1) fast path).
+	if cached, ok := cacheGet(fid); ok {
 		if cached.symbols == nil {
 			return nil // negative cache: known non-Go or non-gRPC binary
 		}
@@ -197,16 +257,18 @@ func ScanBinary(pid uint32, hostPath string, inode uint64) *GoUProbeTarget {
 	// Path-based dedup: container restarts on overlayfs assign a new inode to the
 	// same binary content, causing a binaryCache miss even though we already parsed
 	// the ELF. Check whether we scanned the same hostPath under a previous inode.
-	if prevInode, ok := pathCache.Get(hostPath); ok && prevInode != inode {
-		if cached, ok2 := binaryCache.Get(prevInode); ok2 {
+	if prevKey, ok := pathCache.Get(hostPath); ok && prevKey != fid.key {
+		// cacheGetKey validates size+mtime, so a different binary that merely
+		// lives at the same path is never aliased.
+		if cached, ok2 := cacheGetKey(prevKey, fid); ok2 {
 			// Alias the new inode to the existing result — no ELF re-open needed.
-			binaryCache.Add(inode, cached)
-			pathCache.Add(hostPath, inode) // update to the current inode
+			cacheAdd(fid, cached)
+			pathCache.Add(hostPath, fid.key) // update to the current key
 			if cached.symbols == nil {
 				return nil
 			}
 			kg.Debugf("ScanBinary path-cache hit: path=%s old_inode=%d new_inode=%d — skipping ELF re-parse",
-				hostPath, prevInode, inode)
+				hostPath, prevKey.ino, inode)
 			return &GoUProbeTarget{
 				PID:          pid,
 				BinaryPath:   hostPath,
@@ -220,8 +282,8 @@ func ScanBinary(pid uint32, hostPath string, inode uint64) *GoUProbeTarget {
 
 	// Quick check: is it a Go binary?
 	if !isGoBinary(hostPath) {
-		binaryCache.Add(inode, &cachedScanResult{symbols: nil}) // negative cache
-		pathCache.Add(hostPath, inode)
+		cacheAdd(fid, &cachedScanResult{symbols: nil}) // negative cache
+		pathCache.Add(hostPath, fid.key)
 		return nil
 	}
 
@@ -234,8 +296,8 @@ func ScanBinary(pid uint32, hostPath string, inode uint64) *GoUProbeTarget {
 	syms, err := resolveSymbols(ef, hostPath)
 	_ = ef.Close() // #nosec G104 -- best-effort close of read-only ELF fd
 	if err != nil || len(syms) == 0 {
-		binaryCache.Add(inode, &cachedScanResult{symbols: nil}) // negative cache
-		pathCache.Add(hostPath, inode)
+		cacheAdd(fid, &cachedScanResult{symbols: nil}) // negative cache
+		pathCache.Add(hostPath, fid.key)
 		return nil
 	}
 
@@ -265,14 +327,14 @@ func ScanBinary(pid uint32, hostPath string, inode uint64) *GoUProbeTarget {
 
 	// Store in cache for future scan cycles. Also record in pathCache so that
 	// a container restart (new inode, same binary content) hits the fast path.
-	binaryCache.Add(inode, &cachedScanResult{
+	cacheAdd(fid, &cachedScanResult{
 		symbols:    syms,
 		offTable:   offTable,
 		grpcVer:    grpcVer,
 		tlsOffsets: tlsOffsets,
 		inode:      inode,
 	})
-	pathCache.Add(hostPath, inode)
+	pathCache.Add(hostPath, fid.key)
 
 	return &GoUProbeTarget{
 		PID:          pid,
@@ -337,19 +399,14 @@ func ScanProc() ([]GoUProbeTarget, error) {
 	var targets []GoUProbeTarget
 	for hostPath, pids := range binMap {
 		// Resolve inode early — needed for both cache validation and BPF map key.
-		var inode uint64
-		if fi, err := os.Stat(hostPath); err == nil {
-			if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
-				inode = stat.Ino
-			}
-		}
-
-		if inode == 0 {
+		fid, fidOK := statFileID(hostPath)
+		if !fidOK {
 			continue // stat failed, can't safely cache or identify
 		}
+		inode := fid.key.ino
 
 		// Check the binary scan cache.
-		if cached, ok := binaryCache.Get(inode); ok {
+		if cached, ok := cacheGet(fid); ok {
 			if cached.symbols == nil {
 				continue // negative cache: known non-Go or non-gRPC binary
 			}
@@ -368,7 +425,7 @@ func ScanProc() ([]GoUProbeTarget, error) {
 
 		// Quick check: is it a Go binary?
 		if !isGoBinary(hostPath) {
-			binaryCache.Add(inode, &cachedScanResult{symbols: nil}) // negative cache
+			cacheAdd(fid, &cachedScanResult{symbols: nil}) // negative cache
 			continue
 		}
 
@@ -412,7 +469,7 @@ func ScanProc() ([]GoUProbeTarget, error) {
 		}
 
 		// Store in cache for future scan cycles.
-		binaryCache.Add(inode, &cachedScanResult{
+		cacheAdd(fid, &cachedScanResult{
 			symbols:    syms,
 			offTable:   offTable,
 			grpcVer:    grpcVer,
@@ -501,7 +558,11 @@ func resolveSymbols(ef *elf.File, path string) (map[string]uint64, error) {
 func resolveSymbolsFromPclntab(ef *elf.File, path string) (map[string]uint64, error) {
 	var pclndata []byte
 	if sec := ef.Section(".gopclntab"); sec != nil {
-		pclndata, _ = sec.Data()
+		var rerr error
+		pclndata, rerr = elfutil.ReadSection(sec, elfutil.MaxPclntabSize)
+		if rerr != nil {
+			return nil, fmt.Errorf("read .gopclntab from %s: %w", path, rerr)
+		}
 	}
 	var textAddr uint64
 	if sec := ef.Section(".text"); sec != nil {
@@ -513,7 +574,11 @@ func resolveSymbolsFromPclntab(ef *elf.File, path string) (map[string]uint64, er
 
 	var symtabdat []byte
 	if sec := ef.Section(".gosymtab"); sec != nil {
-		symtabdat, _ = sec.Data()
+		var rerr error
+		symtabdat, rerr = elfutil.ReadSection(sec, elfutil.MaxPclntabSize)
+		if rerr != nil {
+			return nil, fmt.Errorf("read .gosymtab from %s: %w", path, rerr)
+		}
 	}
 
 	lineTab := gosym.NewLineTable(pclndata, textAddr)

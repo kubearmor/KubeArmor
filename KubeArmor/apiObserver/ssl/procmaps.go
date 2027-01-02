@@ -90,6 +90,11 @@ func IsInfraProcess(pid int) bool {
 	if err != nil {
 		return false
 	}
+	// A process inside a pod/container can name its binary anything, so the
+	// name only counts for host processes (not in a container cgroup).
+	if IsContainerPID(pid) {
+		return false
+	}
 	basename := filepath.Base(exe)
 	for _, name := range infraBinaries {
 		if basename == name {
@@ -274,4 +279,33 @@ func ListContainerPIDs() ([]int, error) {
 		}
 	}
 	return pids, nil
+}
+
+// containerCgroupMarkers identify per-container cgroup paths. Host service
+// units such as "system.slice/containerd.service" deliberately do not match.
+var containerCgroupMarkers = []string{
+	"kubepods",
+	"/docker/",
+	"docker-",
+	"cri-containerd",
+	"crio-",
+	"/libpod-",
+}
+
+// IsContainerPID reports whether the PID runs inside a container cgroup.
+func IsContainerPID(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("%s/%d/cgroup", ProcRoot, pid)) // #nosec G304 -- ProcRoot + integer PID
+	if err != nil {
+		return false
+	}
+	return cgroupIsContainer(string(data))
+}
+
+func cgroupIsContainer(cgroup string) bool {
+	for _, m := range containerCgroupMarkers {
+		if strings.Contains(cgroup, m) {
+			return true
+		}
+	}
+	return false
 }

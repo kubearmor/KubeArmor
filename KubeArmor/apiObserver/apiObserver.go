@@ -1296,7 +1296,7 @@ func (ao *APIObserver) goTLSScannerFunc(snap ProcSnapshot) error {
 	}
 
 	// Exclude Docker and Containerd from being uprobed.
-	if strings.Contains(target.BinaryPath, "dockerd") || strings.Contains(target.BinaryPath, "containerd") {
+	if ssl.IsInfraProcess(int(target.PID)) {
 		return nil
 	}
 
@@ -1333,7 +1333,7 @@ func (ao *APIObserver) goTLSScannerFunc(snap ProcSnapshot) error {
 			return nil
 		default:
 		}
-		l, err := attachUprobeWithFallback(ex, "", prog, addr)
+		l, err := attachUprobeWithFallback(ex, target.BinaryPath, "", prog, addr)
 		if err != nil {
 			ao.Logger.Warnf("Failed to attach uprobe %s at 0x%x on %s: %v",
 				shortID, addr, target.BinaryPath, err)
@@ -1516,7 +1516,7 @@ func (ao *APIObserver) attachSSLProbesForMatch(m ssl.SSLLibMatch) []link.Link {
 		if sp.prog == nil {
 			continue
 		}
-		if l, err := attachUprobeWithFallback(ex, sp.sym, sp.prog, 0); err == nil {
+		if l, err := attachUprobeWithFallback(ex, "", sp.sym, sp.prog, 0); err == nil {
 			links = append(links, l)
 		} else if isStaticSSL {
 			if addr, ok := syms.Address(sp.sym); ok {
@@ -1543,7 +1543,7 @@ func (ao *APIObserver) attachSSLProbePair(
 	var links []link.Link
 
 	if entryProg != nil {
-		if l, err := attachUprobeWithFallback(ex, sym, entryProg, 0); err == nil {
+		if l, err := attachUprobeWithFallback(ex, "", sym, entryProg, 0); err == nil {
 			links = append(links, l)
 		} else if resolveAddr {
 			if addr, ok := syms.Address(sym); ok {
@@ -1603,7 +1603,7 @@ func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.
 	// Attach write return probes.
 	if offsets.GoWriteOffset != nil {
 		for _, exitOff := range offsets.GoWriteOffset.Exits {
-			l, err := attachUprobeWithFallback(ex, "", ao.objs.KaUprobeGoTlsWriteEx, exitOff)
+			l, err := attachUprobeWithFallback(ex, target.BinaryPath, "", ao.objs.KaUprobeGoTlsWriteEx, exitOff)
 			if err != nil {
 				ao.Logger.Warnf("Go TLS write_ex at 0x%x on %s: %v", exitOff, target.BinaryPath, err)
 				continue
@@ -1618,7 +1618,7 @@ func (ao *APIObserver) attachGoTlsRetProbes(ex *link.Executable, target goprobe.
 	readCount := 0
 	if offsets.GoReadOffset != nil {
 		for _, exitOff := range offsets.GoReadOffset.Exits {
-			l, err := attachUprobeWithFallback(ex, "", ao.objs.KaUprobeGoTlsReadEx, exitOff)
+			l, err := attachUprobeWithFallback(ex, target.BinaryPath, "", ao.objs.KaUprobeGoTlsReadEx, exitOff)
 			if err != nil {
 				ao.Logger.Warnf("Go TLS read_ex at 0x%x on %s: %v", exitOff, target.BinaryPath, err)
 				continue
@@ -2072,6 +2072,7 @@ const eNOTSUPP = syscall.Errno(524)
 
 func attachUprobeWithFallback(
 	ex *link.Executable,
+	binPath string,
 	sym string,
 	prog *ebpf.Program,
 	addr uint64,
@@ -2086,20 +2087,26 @@ func attachUprobeWithFallback(
 		return l, nil
 	}
 
-	// Retry at addr+1 only when:
+	// Retry at the NEXT INSTRUCTION BOUNDARY (never addr+1, which can land
+	// mid-instruction) only when:
 	//   (a) we have an explicit address to offset from (addr != 0), AND
-	//   (b) the kernel rejected the address as a trap/NOP sled (errno 524).
+	//   (b) the kernel rejected the address as a trap/NOP sled (errno 524), AND
+	//   (c) the instruction at addr can be decoded from binPath.
 	// When addr==0, cilium/ebpf resolves by symbol name; we have no known
 	// base address to offset from, so retrying makes no sense.
 	isNotSupp := errors.Is(err, eNOTSUPP) ||
 		strings.Contains(err.Error(), "errno 524")
 
-	if addr != 0 && isNotSupp {
-		l2, err2 := ex.Uprobe(sym, prog, &link.UprobeOptions{Address: addr + 1})
+	if addr != 0 && isNotSupp && binPath != "" {
+		next, derr := nextInstructionAddr(binPath, addr)
+		if derr != nil {
+			return nil, fmt.Errorf("%w (no safe retry: %v)", err, derr)
+		}
+		l2, err2 := ex.Uprobe(sym, prog, &link.UprobeOptions{Address: next})
 		if err2 == nil {
 			return l2, nil
 		}
-		// Return the original error — it's more informative than addr+1 failure.
+		// Return the original error — it's more informative than the retry failure.
 	}
 
 	return nil, err

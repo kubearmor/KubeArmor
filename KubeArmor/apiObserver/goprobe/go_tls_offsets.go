@@ -18,6 +18,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/elfutil"
 	kg "github.com/kubearmor/KubeArmor/KubeArmor/log"
 	"io"
 	"os"
@@ -386,6 +387,10 @@ func findGoSymbolOffsets(fpath string, offsets map[string]*GoTlsExtendedOffset) 
 		symStartIdx := sym.Value - textSection.Addr
 		symEndIdx := symStartIdx + sym.Size
 
+		if sym.Size > elfutil.MaxSymbolSize {
+			kg.Warnf("Symbol exceeds size cap, skipping symbol=%s size=%d", sym.Name, sym.Size)
+			continue
+		}
 		if symEndIdx > uint64(textSection.Size-1) {
 			kg.Warnf("Symbol too large, skipping symbol=%s endIdx=%d textSize=%d",
 				sym.Name, symEndIdx, textSection.Size)

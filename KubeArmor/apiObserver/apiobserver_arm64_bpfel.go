@@ -114,6 +114,7 @@ const (
 	apiObserverMapKaExcludedCgroupIds        = "ka_excluded_cgroup_ids"
 	apiObserverMapKaFoundPidEvents           = "ka_found_pid_events"
 	apiObserverMapKaPktHeap                  = "ka_pkt_heap"
+	apiObserverMapKaPktHeapEgress            = "ka_pkt_heap_egress"
 	apiObserverMapKaPktId                    = "ka_pkt_id"
 	apiObserverMapKaPktsBuffer               = "ka_pkts_buffer"
 	apiObserverMapKaSettings                 = "ka_settings"
@@ -276,6 +277,7 @@ type apiObserverMapSpecs struct {
 	KaExcludedCgroupIds        *ebpf.MapSpec `ebpf:"ka_excluded_cgroup_ids"`
 	KaFoundPidEvents           *ebpf.MapSpec `ebpf:"ka_found_pid_events"`
 	KaPktHeap                  *ebpf.MapSpec `ebpf:"ka_pkt_heap"`
+	KaPktHeapEgress            *ebpf.MapSpec `ebpf:"ka_pkt_heap_egress"`
 	KaPktId                    *ebpf.MapSpec `ebpf:"ka_pkt_id"`
 	KaPktsBuffer               *ebpf.MapSpec `ebpf:"ka_pkts_buffer"`
 	KaSettings                 *ebpf.MapSpec `ebpf:"ka_settings"`
@@ -338,6 +340,7 @@ type apiObserverMaps struct {
 	KaExcludedCgroupIds        *ebpf.Map `ebpf:"ka_excluded_cgroup_ids"`
 	KaFoundPidEvents           *ebpf.Map `ebpf:"ka_found_pid_events"`
 	KaPktHeap                  *ebpf.Map `ebpf:"ka_pkt_heap"`
+	KaPktHeapEgress            *ebpf.Map `ebpf:"ka_pkt_heap_egress"`
 	KaPktId                    *ebpf.Map `ebpf:"ka_pkt_id"`
 	KaPktsBuffer               *ebpf.Map `ebpf:"ka_pkts_buffer"`
 	KaSettings                 *ebpf.Map `ebpf:"ka_settings"`
@@ -375,6 +378,7 @@ func (m *apiObserverMaps) Close() error {
 		m.KaExcludedCgroupIds,
 		m.KaFoundPidEvents,
 		m.KaPktHeap,
+		m.KaPktHeapEgress,
 		m.KaPktId,
 		m.KaPktsBuffer,
 		m.KaSettings,

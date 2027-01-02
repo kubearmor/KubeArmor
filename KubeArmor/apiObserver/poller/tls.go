@@ -87,6 +87,12 @@ func (p *TlsPoller) Stats() TlsPollerStats {
 	}
 }
 
+const (
+	tlsPollMinBackoff         = 10 * time.Millisecond
+	tlsPollMaxBackoff         = time.Second
+	tlsPollMaxConsecutiveErrs = 100
+)
+
 // poll is the main polling loop. Drains the perf buffer and dispatches
 // each chunk to the registered onChunk handler.
 func (p *TlsPoller) poll() {
@@ -97,20 +103,36 @@ func (p *TlsPoller) poll() {
 		if err := p.chunksReader.ReadInto(&emptyRecord); errors.Is(err, os.ErrDeadlineExceeded) {
 			break
 		} else if err != nil {
-			return
+			if errors.Is(err, perf.ErrClosed) {
+				return
+			}
+			log.Printf("TlsPoller: startup drain read error: %v", err)
+			break
 		}
 	}
 	p.chunksReader.SetDeadline(time.Time{})
 
+	consecutiveErrs := 0
+	backoff := tlsPollMinBackoff
 	for {
 		if err := p.chunksReader.ReadInto(&p.reusableRecord); err != nil {
 			if errors.Is(err, perf.ErrClosed) {
 				return
 			}
-			// Transient I/O error — log and keep polling.
-			log.Printf("TlsPoller: perf read error (retrying): %v", err)
+			consecutiveErrs++
+			if consecutiveErrs >= tlsPollMaxConsecutiveErrs {
+				log.Printf("TlsPoller: giving up after %d consecutive perf read errors, TLS capture stopped: %v", consecutiveErrs, err)
+				return
+			}
+			log.Printf("TlsPoller: perf read error (%d/%d, retrying in %s): %v", consecutiveErrs, tlsPollMaxConsecutiveErrs, backoff, err)
+			time.Sleep(backoff)
+			if backoff *= 2; backoff > tlsPollMaxBackoff {
+				backoff = tlsPollMaxBackoff
+			}
 			continue
 		}
+		consecutiveErrs = 0
+		backoff = tlsPollMinBackoff
 
 		if p.reusableRecord.LostSamples != 0 {
 			atomic.AddUint64(&p.stats.ChunksLost, p.reusableRecord.LostSamples)

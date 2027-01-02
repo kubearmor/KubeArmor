@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubearmor/KubeArmor/KubeArmor/apiObserver/elfutil"
 	"github.com/kubearmor/KubeArmor/KubeArmor/log"
 )
 
@@ -118,11 +119,13 @@ func OffsetsForLib(libPath string) (GRPCCOffsets, error) {
 	// Filename string fallback: "libgrpc.so.1.60.3" → matches "1.60" substring
 	base := filepath.Base(libPath)
 	if offsets, ok := lookupByFilename(base); ok {
+		log.Warnf("gRPC-C: %s: version %q not in offset table; guessing offsets from filename (unverified, events may be wrong)", libPath, ver)
 		return offsets, nil
 	}
 	// Soname integer fallback: "libgrpc.so.53.0.0" → soname 53 → "1.64"
 	if mapped := versionFromFilename(libPath); mapped != "" {
 		if offsets, ok := lookupByVersion(mapped); ok {
+			log.Warnf("gRPC-C: %s: version %q not in offset table; guessing offsets for %s from soname (unverified, events may be wrong)", libPath, ver, mapped)
 			return offsets, nil
 		}
 	}
@@ -146,7 +149,7 @@ func versionStringFromELF(libPath string) (string, error) {
 	if sec == nil {
 		return "", fmt.Errorf("no .rodata in %s", libPath)
 	}
-	data, err := sec.Data()
+	data, err := elfutil.ReadSection(sec, elfutil.MaxRodataSize)
 	if err != nil {
 		return "", fmt.Errorf("read .rodata %s: %w", libPath, err)
 	}
